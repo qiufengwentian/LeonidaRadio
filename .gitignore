@@ -1,0 +1,3 @@
+# 本地临时文件和 Git 工作树
+/.tmp/
+/.worktrees/
