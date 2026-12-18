@@ -26,7 +26,7 @@ const verses=rows.map(row=>{
 let t=0,playing=true,last=performance.now(),active=-1;
 function paint(){
  window.paintPed?.(t);
- const idx=Math.floor(t/4)%8;
+ const idx=((Math.floor(t/4)%8)+8)%8;
  if(active!==idx){
  active=idx;verses.forEach(({el,lines},i)=>{
  el.dataset.offset=((i-idx+12)%8)-4;
@@ -78,6 +78,6 @@ document.addEventListener('keydown',e=>{
  if(!e.ctrlKey&&!e.altKey&&['a','b'].includes(e.key))setDemo({mode:e.key});
 });
 setDemo({});
-function tick(now){if(playing&&!document.hidden){t=(t+Math.min(.15,(now-last)/1000))%32;paint()}last=now;requestAnimationFrame(tick)}
+function tick(now){if(playing&&!document.hidden){t=(t+Math.max(0,Math.min(.15,(now-last)/1000)))%32;paint()}last=now;requestAnimationFrame(tick)}
 requestAnimationFrame(tick)
 })();
