@@ -47,6 +47,7 @@ window.setDemo=patch=>{
  Object.assign(d,config.normalize({...d,...patch}));
  const persisted=config.save(d);
  scene.className='scene mode-'+d.mode+(d.reverse?' reverse':'')+(d.language==='both'?'':' single')+(d.sweep?'':' steady');
+ scene.classList.toggle('custom-highlight',d.color!=='auto');
  scene.style.setProperty('--tracking',d.gap/27+'em');scene.style.setProperty('--zoom',d.scale);
  for(const {lines} of verses)for(const {line,lang,sung} of lines){
  line.hidden=d.language!=='both'&&d.language!==lang;sung.hidden=!d.sweep||(d.originalOnly&&lang==='zh');
