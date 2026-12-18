@@ -1,0 +1,40 @@
+name: 样稿回归测试
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo-regression:
+    name: 样稿自动回归（Chromium）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 安装锁定依赖
+        run: npm ci
+      - name: 安装匹配的 Chromium
+        run: npx playwright install --with-deps chromium
+      - name: 运行 tests/demo
+        run: npm run test:demo
+      - name: 保存失败产物
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-test-failures
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7

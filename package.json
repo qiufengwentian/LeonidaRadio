@@ -1,0 +1,12 @@
+{
+  "name": "leonida-radio",
+  "private": true,
+  "description": "Leonida Radio 综合样稿的自动回归测试",
+  "scripts": {
+    "test:demo": "playwright test",
+    "test:demo:install": "playwright install chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
