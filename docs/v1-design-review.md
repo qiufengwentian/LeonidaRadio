@@ -44,7 +44,9 @@ V1 交付全部已确认的核心功能，包括四类声音识别、两种歌�
 
 ## 相关记录
 
+- [设计协作与文档职责](./agents/design-workflow.md)
+- [样稿回归测试实施手册](./agents/verification.md)
 - [直接读取游戏播放状态](./adr/0001-game-playback-state.md)
 - [原生插件与游戏适配](./adr/0002-native-plugin-and-game-adaptation.md)
 - [插件与字幕更新边界](./adr/0003-manual-plugin-updates.md)
-- [交互样稿](./demo/studio/index.html)
+- [交互样稿及验证边界](./demo/studio/README.md)
