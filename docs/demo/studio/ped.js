@@ -49,7 +49,7 @@
     [1, '听见了，马上就来。'], [0, '走吧，沿着海岸回家。']
   ];
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-  let state = { ped: 'head' }, lastLine = -1, playhead = 0;
+  let state, lastLine = -1, playhead = 0;
   const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
   function draw() {
     const t = ((playhead % 32) + 32) % 32;
@@ -78,9 +78,8 @@
     caption.style.setProperty('--ped-left', clamp(x / 14.4, halfWidth + 3, 97 - halfWidth) + '%');
     caption.style.setProperty('--ped-top', (foot - 119) / 8.1 + '%');
   }
-  window.updatePed = d => { state = { ...state, ...d }; draw(); };
+  window.updatePed = d => { state = d; draw(); };
   window.paintPed = t => { if (Number.isFinite(t)) playhead = t; draw(); };
   caption.setAttribute('aria-live', 'polite');
   caption.setAttribute('aria-atomic', 'true');
-  window.updatePed(window.demo || state);
 })();

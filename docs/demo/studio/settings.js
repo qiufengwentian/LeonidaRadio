@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const defaults = { mode: 'a', reverse: false, language: 'both', sweep: true, originalOnly: false, color: 'auto', info: true, gap: -4, scale: .7, hud: true, mica: false, ped: 'head', radio: 'zh', police: 'zh', board: true };
+  const config = window.StudioConfig;
   const icons = {
     general: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8 9h8M8 15h8M10 7v4m4 2v4"/>',
     lyrics: '<path d="M9 17V5l11-2v12M9 8l11-2"/><ellipse cx="6" cy="17" rx="3" ry="2"/><ellipse cx="17" cy="15" rx="3" ry="2"/>',
@@ -17,20 +17,21 @@
   let active = 'general', lastFocus;
   let position;
   try { const saved=JSON.parse(localStorage.getItem('leonida-settings-position')); if(Number.isFinite(saved?.x)&&Number.isFinite(saved?.y))position=saved; } catch {}
-  const state = () => ({ ...defaults, ...window.demo });
+  const state = () => window.demo;
   const root = () => document.getElementById('settings');
   const emit = patch => {
-    if (typeof window.setDemo === 'function') window.setDemo(patch);
-    else window.demo = { ...state(), ...patch };
+    const persisted = window.setDemo(patch);
     const status = root()?.querySelector('.st-save');
-    if (status) status.innerHTML = `${svg('check')}已自动保存`;
+    if (status) status.innerHTML = persisted ? `${svg('check')}已自动保存` : '仅本次生效，无法保存';
   };
   const toggle = (key, title, description) => `<div class="st-row"><div><label for="st-${key}">${title}</label><p>${description}</p></div><input class="st-switch" id="st-${key}" type="checkbox" data-key="${key}" ${state()[key] ? 'checked' : ''} aria-label="${title}"></div>`;
   const select = (key, title, description, choices) => `<div class="st-row"><div><label for="st-${key}">${title}</label><p>${description}</p></div><select id="st-${key}" data-key="${key}">${choices.map(([value, text]) => `<option value="${value}" ${String(state()[key]) === value ? 'selected' : ''}>${text}</option>`).join('')}</select></div>`;
   const languages = [['zh','仅中文'], ['en','仅原文'], ['both','双语'], ['off','关闭']];
-  const range = (key,title,description,min,max,step,suffix='') => `<div class="st-row st-range-row"><div><label for="st-${key}">${title}</label><p>${description}</p></div><div class="st-slider"><output for="st-${key}">${state()[key]}${suffix}</output><input id="st-${key}" type="range" data-key="${key}" min="${min}" max="${max}" step="${step}" value="${state()[key]}" data-suffix="${suffix}" aria-label="${title}"></div></div>`;
+  const range = (key,title) => {
+    const {min,max,step,suffix}=config.ranges[key];
+    return `<div class="st-row st-range-row"><div><label for="st-${key}">${title}</label></div><div class="st-slider"><output for="st-${key}">${state()[key]}${suffix}</output><input id="st-${key}" type="range" data-key="${key}" min="${min}" max="${max}" step="${step}" value="${state()[key]}" data-suffix="${suffix}" aria-label="${title}"></div></div>`;
+  };
   const group = (title,content) => `<h3 class="st-group-label">${title}</h3><div class="st-group">${content}</div>`;
-  const keys = {general:['hud','scale'],lyrics:['mode','reverse','language','sweep','originalOnly','color','info','gap'],radio:['radio'],board:['police','board','mica'],ped:['ped'],font:['gap','scale']};
   const colors=[['auto','自动'],['#8de8ce','薄荷青'],['#f6cf83','暖金'],['#ff89bc','霓虹粉'],['#8acbff','天空蓝'],['#ffffff','纯白']];
   const colorValue=()=>/^#[0-9a-f]{6}$/i.test(state().color)?state().color.toLowerCase():'#8de8ce';
   function colorControl() {
@@ -42,12 +43,12 @@
   }
   function body() {
     switch(active) {
-      case 'general': return group('预览与显示',toggle('hud','全布局预览','同时展示各类字幕，关闭窗口查看效果。') + range('scale','歌词缩放','',.5,1,.05,'×'));
-      case 'lyrics': return '<div class="st-mini-preview"><span>NEON NIGHTS</span><strong>霓虹落在你肩头</strong><small>Neon falls upon your shoulder</small><i></i></div>' + group('歌词布局',select('mode','显示样式','',[['a','右侧 · 沉浸歌词'],['b','右侧 · 游戏 HUD']])+select('language','歌词语言','',languages.filter(x=>x[0]!=='off'))+toggle('reverse','原文在上','关闭时中文在上。')) + group('播放细节',sweepControl()+colorControl()+toggle('info','歌曲信息','歌名、歌手及电台。')+range('gap','中文字距','',-6,0,.25,' px'));
+      case 'general': return group('预览与显示',toggle('hud','全布局预览','同时展示各类字幕，关闭窗口查看效果。') + range('scale','歌词缩放'));
+      case 'lyrics': return '<div class="st-mini-preview"><span>NEON NIGHTS</span><strong>霓虹落在你肩头</strong><small>Neon falls upon your shoulder</small><i></i></div>' + group('歌词布局',select('mode','显示样式','',[['a','右侧 · 沉浸歌词'],['b','右侧 · 游戏 HUD']])+select('language','歌词语言','',languages.filter(x=>x[0]!=='off'))+toggle('reverse','原文在上','关闭时中文在上。')) + group('播放细节',sweepControl()+colorControl()+toggle('info','歌曲信息','歌名、歌手及电台。')+range('gap','中文字距'));
       case 'radio': return group('电台字幕',select('radio','显示语言','DJ、广告与电台对白。',languages));
       case 'board': return group('战术板',toggle('board','显示战术板','在左上角汇总本轮追捕情报。')+toggle('mica','云母面板','关闭时使用经典样式，开启后使用磨砂面板。')) + group('中下警频字幕',select('police','警频语言','在画面中下区域显示警用电台的当前对白。',languages)) + '<div class="st-note">战术板汇总追捕情报；警频字幕逐句显示当前通报。</div>';
       case 'ped': return group('行人对白',select('ped','显示位置','头顶字幕跟随说话者。',[['head','行人头顶'],['bottom','画面底部'],['off','关闭']]));
-      case 'font': return group('字体', '<div class="st-row"><label>首选字体</label><span class="st-font-name">Maple</span></div><div class="st-type-sample">霓虹落在你肩头<small>Neon falls upon your shoulder.</small></div>') + group('排版',range('scale','歌词缩放','',.5,1,.05,'×')+range('gap','中文字距','',-6,0,.25,' px'));
+      case 'font': return group('字体', '<div class="st-row"><label>首选字体</label><span class="st-font-name">Maple</span></div><div class="st-type-sample">霓虹落在你肩头<small>Neon falls upon your shoulder.</small></div>') + group('排版',range('scale','歌词缩放')+range('gap','中文字距'));
     }
   }
   function place(save=false) {
@@ -104,7 +105,7 @@
     el.querySelectorAll('[data-color]').forEach(button=>button.onclick=()=>{emit({color:button.dataset.color});syncColor();});
     el.querySelector('#st-custom-color')?.addEventListener('input',event=>{emit({color:event.target.value});syncColor();});
     el.querySelector('#st-sweep-mode')?.addEventListener('change',event=>{emit({sweep:event.target.value!=='off',originalOnly:event.target.value==='original'});});
-    el.querySelector('.st-reset').onclick=()=>{emit(Object.fromEntries(keys[active].map(k=>[k,defaults[k]])));render();};
+    el.querySelector('.st-reset').onclick=()=>{emit(config.resetGroup(active));const note=el.querySelector('.st-save').textContent;render();el.querySelector('.st-save').textContent=note;};
     makeDraggable(el);syncColor();place();
   }
   window.openSettings=()=>{const el=root();if(!el)return;if(!el.hidden)return;lastFocus=document.activeElement;render();el.hidden=false;place();el.querySelector('.st-close').focus();};

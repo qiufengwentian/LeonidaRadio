@@ -1,9 +1,7 @@
 (()=>{
 const $=q=>document.querySelector(q), all=q=>document.querySelectorAll(q), scene=$('.scene');
-const defaults={mode:'a',reverse:false,language:'both',sweep:true,originalOnly:false,color:'auto',info:true,gap:-4,scale:.7,hud:true,mica:false,ped:'head',radio:'zh',police:'zh',board:true,version:2};
-let saved={};try{saved=JSON.parse(localStorage.getItem('leonida.studio.v1'))}catch{}
-if(saved && saved.version!==2){delete saved.scale;delete saved.hud}
-const d=window.demo={...defaults,...saved};
+const config=window.StudioConfig;
+const d=window.demo=config.load();
 if(['#a','#b'].includes(location.hash))d.mode=location.hash.slice(1);
 const rows=[
 ['风从|海面|吹来','Wind |off |the water',[0,.23,.56,1]],
@@ -46,8 +44,8 @@ function caption(id,lang,zh,en){
  $(id).innerHTML=lang==='off'?'':lang==='en'?'<small>'+en+'</small>':zh+(lang==='both'?'<br><small>'+en+'</small>':'')
 }
 window.setDemo=patch=>{
- Object.assign(d,patch);d.scale=Math.max(.5,Math.min(1,Number(d.scale)||.7));
- try{localStorage.setItem('leonida.studio.v1',JSON.stringify(d))}catch{}
+ Object.assign(d,config.normalize({...d,...patch}));
+ const persisted=config.save(d);
  scene.className='scene mode-'+d.mode+(d.reverse?' reverse':'')+(d.language==='both'?'':' single')+(d.sweep?'':' steady');
  scene.style.setProperty('--tracking',d.gap/27+'em');scene.style.setProperty('--zoom',d.scale);
  for(const {lines} of verses)for(const {line,lang,sung} of lines){
@@ -61,6 +59,7 @@ window.setDemo=patch=>{
  caption('#radio',d.radio,'<span>DJ：</span> 今晚天晴，绕点远路回家吧。','Clear skies tonight. Take the long way home.');
  caption('#police',d.police,'<span>警频：</span> 发现嫌疑人，正沿海洋大道北行。','Suspect spotted heading north on Ocean Drive.');
  paint();
+ return persisted;
 };
 all('[data-mode]').forEach(b=>b.onclick=()=>setDemo({mode:b.dataset.mode}));
 $('#hud').onclick=()=>setDemo({hud:!d.hud});$('#swap').onclick=()=>setDemo({reverse:!d.reverse});
