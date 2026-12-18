@@ -16,4 +16,5 @@
 - [main.js](./main.js) 持有当前状态。控件通过 `window.setDemo(patch)` 提交变更，返回值表示能否保存。渲染使用规范化后的 `window.demo`。通过打开 `#a` 或 `#b` 可指定启动样式。
 - [settings.js](./settings.js) 管理控件和设置窗坐标。[layout.js](./layout.js) 管理独立的 HUD 布局坐标。重置设置分组不改变这两类位置。
 - [ped.js](./ped.js) 接收当前状态和播放秒数。头顶定位与画外回退共享主时间轴。不要为单独的字幕层新增另一套计时。
+- 自动回归套件位于 `tests/demo/`，在仓库根目录执行 `npm run test:demo`；安装、分组与失败产物说明见[测试实施手册](../../agents/verification.md)。
 - 字体仅覆盖样稿文字。修改台词时检查新增汉字，参考[字体样稿来源](../maple-font/README.md)。配置迁移与测试在隔离浏览器环境中执行，避免覆盖日常预览偏好。

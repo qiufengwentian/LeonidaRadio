@@ -1,6 +1,6 @@
 # 综合样稿回归测试实施与执行手册
 
-本次交付是执行文档，仓库尚未配置 npm 测试命令或 CI。可以直接做第一节的手动检查，也可以用第二节的 PowerShell 命令从本文提取一次性脚本。两者都不需要游戏、ViceHook 或原有的临时目录。插件实机验收另见[待验证场景](../design-discussion.md#待验证场景)。
+综合样稿的自动回归测试位于 `tests/demo/`，使用 `@playwright/test`，版本由 `package.json` 与 `package-lock.json` 锁定。样稿本身不需要构建，可以直接打开；不需要游戏、ViceHook 或原有的临时目录。CI 工作流在 `.github/workflows/demo-tests.yml`，运行与本地相同的命令。手动验收的目视项与自动脚本使用同一提交、同一组用例编号。
 
 ## 1. 手动验收
 
@@ -18,126 +18,41 @@
 | D08 | 打开设置，改变缩放、颜色和行人模式。刷新后重置字体分组 | 字距和缩放回到默认，颜色、行人选项保留。设置窗可拖动，Esc 关闭 |
 | D09 | 分别检查 1920×1080、2560×1440 和较窄窗口 | 观察文字裁切、设置窗滚动、字幕与歌词碰撞。记录实际视口和舞台尺寸，浏览器内的 16:9 舞台无法证明原生超宽屏兼容 |
 
-## 2. 在 Windows 上运行一次性自动检查
+## 2. 自动回归
 
-准备 Node.js 和 npm，以及默认位置安装的 Chrome 或 Edge。按需用环境变量 `STUDIO_BROWSER` 指定浏览器可执行文件。首次运行需要从 npm 获取 playwright-core。命令只在仓库的 `.tmp/studio-review` 下写入依赖和临时脚本，浏览器使用独立上下文，不覆盖仓库中的参考截图或日常浏览器设置。
-
-从仓库根目录运行以下 PowerShell。脚本从当前文档提取下方唯一的 JavaScript 代码块。运行前可先审阅代码。已安装指定版本依赖时可跳过安装。
+准备 Node.js 与 npm（CI 使用 Node 22）。在仓库根目录执行：
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$work = '.tmp/studio-review'
-New-Item -ItemType Directory -Force -Path $work | Out-Null
-$doc = Get-Content -LiteralPath 'docs/agents/verification.md' -Raw -Encoding UTF8
-$code = [regex]::Match($doc, '(?ms)^```javascript\r?\n(.*?)^```\r?$')
-if (-not $code.Success) { throw '未找到测试代码块' }
-Set-Content -LiteralPath "$work/review.cjs" -Value $code.Groups[1].Value -Encoding UTF8
-npm.cmd install --prefix $work --no-save --no-audit --no-fund --ignore-scripts playwright-core@1.66.0
-if ($LASTEXITCODE -ne 0) { throw '依赖安装失败，请检查 npm 源和网络' }
-node "$work/review.cjs"
-if ($LASTEXITCODE -ne 0) { throw '回归检查失败，请查看上方第一个错误' }
+npm ci
+npx playwright install chromium   # 首次或浏览器版本变化时执行；等价于 npm run test:demo:install
+npm run test:demo
 ```
 
-成功时末行显示 `PASS studio`，进程退出码为 0。断言失败、页面异常或缺失资源应产生非零退出码。脚本覆盖关键行为，仍需按第一节目视检查动画、云母和文字质量。
+- 依赖由 `package-lock.json` 锁定；`npx playwright install chromium` 安装与锁定版本匹配的 Chromium。已有本机 Chrome 时可设置 `DEMO_CHANNEL=chrome`（PowerShell：`$env:DEMO_CHANNEL='chrome'`）改用系统 Chrome 通道。
+- 只跑一组：`npx playwright test tests/demo/lyrics.spec.js`（或下表中的其它文件）。
+- 通过时退出码为 0，末行显示 `N passed`。断言失败、页面未捕获异常或资源加载失败都会产生非零退出码。不设置重试来掩盖偶发失败。
+- 默认视口 1440×930、无头 Chromium、独立浏览器上下文；只写入被忽略的 `test-results/`（失败截图、trace、error-context）与 `playwright-report/`（HTML 报告），不覆盖 `docs/demo/studio/*.png` 参考图或日常浏览器配置。
 
-```javascript
-const assert = require('node:assert/strict');
-const { existsSync } = require('node:fs');
-const { pathToFileURL } = require('node:url');
-const { chromium } = require('playwright-core');
+| 文件 | 覆盖 |
+| --- | --- |
+| `tests/demo/lyrics.spec.js` | D02、D03；F-01 纯白高亮回归（非自动配色压暗未唱层、自动配色与例外路径不变）；暂停无漂移 |
+| `tests/demo/pedestrians.spec.js` | D04 行人头顶跟随与画外回退；D05 三块字幕避让与关闭无残留 |
+| `tests/demo/layout.spec.js` | D06 云母材质与目击计时；D07 四模块拖动、保存、刷新恢复与复位 |
+| `tests/demo/settings.spec.js` | D01 缩放/字距范围与默认值；D08 自动保存、分组重置、设置窗拖动与 Esc；保存被拒提示 |
+| `tests/demo/config-migration.spec.js` | 旧版配置迁移保留无关偏好、刷新不重复迁移、v2 越界与非法值归一化 |
+| `tests/demo/resilience.spec.js` | Maple 子集缺字覆盖（歌词/歌曲信息/各类字幕）；字体加载失败时回退等宽且页面仍可交互 |
+| `tests/demo/responsive.spec.js` | 1920×1080、2560×1440、1100×720 下舞台保持 16:9 且不溢出、中下三块字幕不碰撞、设置窗可滚动触达重置按钮 |
+| `tests/demo/docs-links.spec.js` | 仓库 Markdown 的本地链接、图片与标题锚点均可解析 |
 
-async function run() {
-  const executablePath = [
-    process.env.STUDIO_BROWSER,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe'
-  ].find(p => p && existsSync(p));
-  assert(executablePath, '请设置 STUDIO_BROWSER 指向本机浏览器');
-  const browser = await chromium.launch({ executablePath });
-  const errors = [];
-  try {
-    const p = await browser.newPage({ viewport: { width: 1440, height: 930 } });
-    p.setDefaultTimeout(6000);
-    p.on('pageerror', e => errors.push(e.message));
-    p.on('requestfailed', req => errors.push(req.url()));
-    await p.goto(pathToFileURL('docs/demo/studio/index.html').href);
-    await p.click('#play');
-    await p.evaluate(() => document.fonts.ready.then(() => true));
-    const seek = t => p.evaluate(value => {
-      const slider = document.querySelector('#seek');
-      slider.value = String(value);
-      slider.dispatchEvent(new Event('input'));
-    }, t);
-    const box = css => p.locator(css).boundingBox();
-    const center = b => b.x + b.width / 2;
-    await p.click('#gear');
-    for (const id of ['general', 'font']) {
-      await p.click('[data-page="' + id + '"]');
-      assert.deepEqual(await p.locator('#st-scale').evaluate(s =>
-        [s.min,s.max,s.step,s.value].map(Number)), [.5,1,.05,.7], 'D01 ' + id);
-    }
-    await p.locator('#st-scale').press('ArrowRight');
-    await p.click('[data-page="lyrics"]');
-    await p.selectOption('#st-sweep-mode','original');
-    await p.click('[data-page="font"]');
-    await p.click('.st-reset');
-    assert.deepEqual(await p.evaluate(() =>
-      [demo.scale,demo.gap,demo.sweep,demo.originalOnly]), [.7,-4,true,true], 'D08');
-    await p.keyboard.press('Escape');
-    await seek(9.85);
-    await p.click('[data-mode="b"]');
-    assert.equal(await p.inputValue('#seek'), '9.85', 'D02');
-    const active = '[data-offset="0"] ';
-    assert(await p.locator(active + '.zh .sung').isHidden(), 'D03 中文仍在扫词');
-    assert(await p.locator(active + '.en .sung').isVisible(), 'D03 原文未扫词');
-    for (const [t,who,line] of [[2,'first','海边的风真舒服。'],
-        [6,'second','再往前走一小段吧。'],[25,'second','听见了，马上就来。']]) {
-      await seek(t);
-      const actor = await box('.ped-person.' + who);
-      const label = await box('#ped');
-      assert.equal(await p.textContent('#ped'),line,'D04 台词 ' + t);
-      assert(Math.abs(center(actor)-center(label)) < 22 &&
-        label.y+label.height <= actor.y+5, 'D04 头顶位置错误 ' + t);
-    }
-    await p.evaluate(() => setDemo({radio:'both',police:'both'}));
-    await seek(21);
-    const ped=await box('#ped'), radio=await box('#radio'), police=await box('#police');
-    assert(Math.abs(center(ped)-center(radio))<2 && ped.y+ped.height<radio.y &&
-      radio.y+radio.height<police.y, 'D05 回退或字幕避让失败');
-    await p.evaluate(() => setDemo({ped:'off'}));
-    assert.equal(await box('#ped'),null,'D05 关闭后残留');
-    const before=await box('#board');
-    await p.evaluate(() => setDemo({mica:true}));
-    assert.deepEqual(await box('#board'),before,'D06 切换材质改变布局');
-    assert.equal(await p.textContent('.intel-status time'),'2 秒前','D06 计时串位');
-    await p.getByText('编辑布局',{exact:true}).click();
-    await p.mouse.move(before.x+20,before.y+20);
-    await p.mouse.down();
-    await p.mouse.move(before.x+90,before.y+60,{steps:5});
-    await p.mouse.up();
-    assert((await box('#board')).x > before.x+60,'D07 拖动无效');
-    await p.getByText('恢复位置',{exact:true}).click();
-    assert.deepEqual(await box('#board'),before,'D07 恢复失败');
-    await p.evaluate(() => localStorage.setItem('leonida.studio.v1',
-      JSON.stringify({scale:1.5,hud:false,mode:'b',gap:-3.5})));
-    await p.reload();
-    const prefs=()=>p.evaluate(()=>[demo.scale,demo.hud,demo.mode,demo.gap]);
-    assert.deepEqual(await prefs(),[.7,false,'b',-3.5],'迁移覆盖了其他偏好');
-    await p.evaluate(()=>setDemo({scale:.8}));
-    await p.reload();
-    assert.deepEqual(await prefs(),[.8,false,'b',-3.5],'刷新后重复迁移');
-    assert.deepEqual(errors,[],'浏览器错误或资源缺失');
-    console.log('PASS studio');
-  } finally { await browser.close(); }
-}
-run().catch(error => { console.error(error); process.exitCode=1; });
-```
+自动检查覆盖关键行为、几何与样式断言；动画观感、云母材质观感、文字质量与设置窗视觉仍需按第一节目视检查。浏览器内的 16:9 舞台不能证明原生超宽屏（21:9/32:9）或 4K 兼容。
 
-## 3. 失败记录与正式化路径
+## 3. 失败记录、反例验证与边界
 
-- 记录提交 SHA、系统、浏览器版本、视口、缩放、用例编号、播放时间、期望和实际行为。截图附在记录旁，不覆盖参考图。默认值异常时先区分全新环境与旧配置迁移。
-- 浏览器启动失败先检查安装路径。出现选择器超时，核对当前 DOM，扫词使用 `#st-sweep-mode`。旧的 `.tmp/studio-test` 不随 Git 分发，旧脚本使用已移除的控件或错误期望，不能作为通过依据。
-- 后续正式化时把上面脚本拆入 `tests/demo/`，按歌词、行人、布局、设置及配置迁移分组，锁定依赖并在 CI 安装匹配的浏览器。迁移完成后本文仅保留正式命令和验收表，避免维护两份脚本。
-- 先在独立工作树验证反例。将发言人始终指向第一人时 D04 应失败，把迁移改为重置 HUD 时偏好保留检查应失败。恢复正常代码再全量执行。CI 应以断言和进程退出码判定结果，失败产物单独保存。
-- 自动化阶段额外覆盖暂停无漂移、不同视口、字体缺字和加载失败、设置保存被拒及文档链接。墙体遮挡、多人同声与真实音频映射留给离线事件测试和实机验收。
+- **失败记录**：记录提交 SHA、操作系统、浏览器版本、视口、页面缩放、用例编号、播放时间、期望与实际行为。失败截图、trace 与 error-context 由测试写入 `test-results/`，不要覆盖参考图。默认值异常时先区分全新环境与旧配置迁移。
+- **CI**：`.github/workflows/demo-tests.yml` 在推送到 `main`、Pull Request 与手动触发时执行 `npm ci` → `npx playwright install --with-deps chromium` → `npm run test:demo`，以断言与进程退出码判定；失败时把 `test-results/` 与 `playwright-report/` 作为独立 artifact 上传（保留 7 天）。
+- **反例验证**：在独立 Git 工作树中注入反例，确认对应用例因此失败，再还原并全量通过。正式化时已验证：
+  1. 把 `docs/demo/studio/ped.js` 的发言人恒改为第一人 → `pedestrians.spec.js` 的 D04 用例失败；
+  2. 把 `docs/demo/studio/config.js` 的旧版本迁移改为同时重置 `hud` → `config-migration.spec.js` 的旧配置迁移用例失败。
+  以后修改用例或样稿实现时，应在独立工作树重复这一流程，避免测试只是照抄实现。
+- **已自动覆盖的边界**：暂停无漂移、三种浏览器视口、字体缺字覆盖与加载失败回退、设置保存被拒、文档链接与锚点。
+- **仍留给后续验证**：墙体遮挡、多人同声与真实音频映射留给离线事件测试和实机验收；游戏内原生绘制、输入隔离与性能不在浏览器样稿结论内。样稿通过不等于游戏行为通过。
