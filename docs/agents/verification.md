@@ -49,7 +49,7 @@ npm run test:demo
 ## 3. 失败记录、反例验证与边界
 
 - **失败记录**：记录提交 SHA、操作系统、浏览器版本、视口、页面缩放、用例编号、播放时间、期望与实际行为。失败截图、trace 与 error-context 由测试写入 `test-results/`，不要覆盖参考图。默认值异常时先区分全新环境与旧配置迁移。
-- **CI**：`.github/workflows/demo-tests.yml` 在推送到 `main`、Pull Request 与手动触发时执行 `npm ci` → `npx playwright install --with-deps chromium` → `npm run test:demo`，以断言与进程退出码判定；失败时把 `test-results/` 与 `playwright-report/` 作为独立 artifact 上传（保留 7 天）。
+- **CI**：`.github/workflows/demo-tests.yml` 在推送到 `main`、Pull Request 与手动触发时执行 `npm ci` → `npx playwright install --with-deps chromium` → `npm run test:demo`，以断言与进程退出码判定；失败时把 `test-results/` 与 `playwright-report/` 作为独立 artifact 上传（保留 7 天）。本仓库是 SHA-256 对象格式，检出使用 `actions/checkout@v7.0.1`（旧版 v4 先以 SHA-1 初始化，会报 `couldn't find remote ref <sha>`）。
 - **反例验证**：在独立 Git 工作树中注入反例，确认对应用例因此失败，再还原并全量通过。正式化时已验证：
   1. 把 `docs/demo/studio/ped.js` 的发言人恒改为第一人 → `pedestrians.spec.js` 的 D04 用例失败；
   2. 把 `docs/demo/studio/config.js` 的旧版本迁移改为同时重置 `hud` → `config-migration.spec.js` 的旧配置迁移用例失败。
