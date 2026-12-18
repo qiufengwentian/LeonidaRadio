@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leonida Radio · 海岸夜行</title>
+<link rel="stylesheet" href="main.css"><link rel="stylesheet" href="a.css"><link rel="stylesheet" href="b.css"><link rel="stylesheet" href="settings.css">
+<link rel="stylesheet" href="board.css"><link rel="stylesheet" href="ped.css">
+<body>
+<header class="bar"><strong><i>▂▅▇▃</i> LEONIDA <b>RADIO</b></strong>
+<nav><button data-mode="a">A · 沉浸歌词</button><button data-mode="b">B · 游戏 HUD</button></nav>
+<button id="gear">设置　<kbd>Ctrl Alt 0</kbd></button></header>
+<main class="scene mode-a">
+<svg id="coast" viewBox="0 0 1440 810" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+<div id="song"><small>104.7 FM　 /　 AFTERGLOW</small><div>Coastline After Dark</div><em>The Midnight Palms</em></div>
+<div class="lyrics"></div>
+<section id="layout" hidden>
+<aside id="board"></aside>
+<div id="ped"></div><div id="radio"></div><div id="police"></div>
+</section></main>
+<footer class="bar"><button id="play" aria-label="暂停或播放">Ⅱ</button><time>00:00</time><input aria-label="播放进度" type="range" id="seek" min="0" max="32" step="0.01" value="0"><span>00:32</span><button id="hud">布局预览</button><button id="swap">交换双语</button><button id="full">全屏</button></footer>
+<div id="settings" hidden></div>
+<script src="coast.js"></script><script src="board.js"></script><script src="ped.js"></script><script src="main.js"></script><script src="settings.js"></script><script src="layout.js"></script>
+<script>if(location.hash==='#settings')openSettings()</script></body></html>

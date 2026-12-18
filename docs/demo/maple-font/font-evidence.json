@@ -1,0 +1,11 @@
+{
+  "upstream": "https://github.com/subframe7536/maple-font/releases/tag/v7.9",
+  "source_asset": "MapleMono-CN-unhinted.zip",
+  "font_family": [
+    "Maple Mono CN"
+  ],
+  "chinese_glyphs_checked": 117,
+  "missing_chinese_glyphs": [],
+  "source_sha256": "0fcc5139bfd5ab14ff989bb7dfd5236d0cafc10e60b9828569e6883613ab4085",
+  "subset_note": "Demo-only subset; includes the sample glyphs, not the full Chinese character set."
+}

@@ -1,0 +1,168 @@
+/* The reference card's geometry, scaled to a 330px-wide HUD at 1440px. */
+.scene #board {
+  position: absolute;
+  left: 4%;
+  top: 10%;
+  width: 22.916667cqw;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: #f0f1f5;
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-size: .985cqw;
+  line-height: 1.35;
+  font-weight: 500;
+  letter-spacing: .005em;
+  text-shadow: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+#board *, #board *::before, #board *::after { box-sizing: border-box; }
+#board strong { font-weight: 700; }
+#board .intel-card {
+  position: relative;
+  height: 12.59cqw;
+  overflow: hidden;
+  border-radius: .27cqw;
+  background: #0e1019f5;
+}
+
+#board .intel-status,
+#board .intel-place,
+#board .intel-person,
+#board .intel-unit {
+  position: absolute;
+  left: 1.025cqw;
+  right: 1.025cqw;
+  display: flex;
+  align-items: center;
+  gap: .77cqw;
+  height: 1.26cqw;
+  white-space: nowrap;
+}
+
+#board .intel-status { top: .83cqw; font-size: 1.04cqw; }
+#board .intel-status strong { letter-spacing: .045em; }
+#board time {
+  margin-left: auto;
+  flex: none;
+  color: #c6c7cf;
+  font-size: .86cqw;
+  font-weight: 400;
+  letter-spacing: -.025em;
+}
+
+#board .intel-dot {
+  position: relative;
+  display: block;
+  flex: 0 0 1.04cqw;
+  width: 1.04cqw;
+  height: 1.04cqw;
+}
+#board .intel-dot::before,
+#board .intel-dot::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  inset: .055cqw;
+  background: #ff85882b;
+}
+#board .intel-dot::after { inset: .3cqw; background: #ff8588; }
+#board .intel-place { top: 2.68cqw; }
+#board .intel-icon {
+  display: block;
+  flex: 0 0 1.04cqw;
+  width: 1.04cqw;
+  height: 1.14cqw;
+  overflow: visible;
+  color: #c4c7d1;
+  stroke: currentColor;
+  stroke-width: 2.8;
+  stroke-linecap: square;
+  stroke-linejoin: round;
+}
+
+#board .intel-threat {
+  position: absolute;
+  top: 4.22cqw;
+  left: 2.585cqw;
+  display: flex;
+  align-items: center;
+  height: 1.38cqw;
+  padding: 0 .5cqw;
+  border-radius: .16cqw;
+  color: #ffb4b5;
+  background: #6a292f9c;
+  font-size: .87cqw;
+}
+#board .intel-divider {
+  position: absolute;
+  left: 1.025cqw;
+  right: 1.025cqw;
+  height: .065cqw;
+  background: #8b91a03b;
+}
+#board .intel-divider--first { top: 6.14cqw; }
+#board .intel-person { top: 6.77cqw; }
+#board .intel-person strong { font-size: .96cqw; }
+#board .intel-clothing {
+  position: absolute;
+  left: 2.585cqw;
+  top: 8.37cqw;
+  display: flex;
+  align-items: center;
+  gap: .95cqw;
+  color: #bec1cc;
+  font-size: .87cqw;
+  white-space: nowrap;
+}
+#board .intel-clothing span { display: flex; align-items: center; gap: .37cqw; }
+#board .intel-swatch {
+  display: block;
+  width: .73cqw;
+  height: .73cqw;
+  border: .065cqw solid #c5d0d888;
+  border-radius: .22cqw;
+}
+#board .intel-swatch--dark { background: #2c3c4b; }
+#board .intel-swatch--blue { background: #427bae; }
+#board .intel-divider--second { top: 9.93cqw; }
+#board .intel-unit { top: 10.55cqw; }
+#board .intel-unit time { color: #98d8cc; }
+
+#board .intel-backup {
+  position: relative;
+  height: 2.63cqw;
+  margin-top: .49cqw;
+  border-radius: .27cqw;
+  display: flex;
+  align-items: center;
+  gap: .64cqw;
+  padding: 0 1.025cqw 0 .87cqw;
+  background: #25131bef;
+  color: #fff5f5;
+  font-size: 1.04cqw;
+}
+#board .intel-backup svg { width: 1.16cqw; height: 1.16cqw; flex: none; }
+#board .intel-backup strong { letter-spacing: .045em; }
+#board .intel-backup span {
+  margin-left: auto;
+  color: #ffc3c5;
+  font-size: .94cqw;
+  font-weight: 600;
+}
+
+.scene.mica #board .intel-card {
+  background: linear-gradient(128deg, #263041c9, #172132ca 65%, #262236c7);
+  box-shadow: inset 0 0 0 .055cqw #e6edff24, 0 .7cqw 2cqw #030a1424;
+  backdrop-filter: blur(24px) saturate(125%);
+  -webkit-backdrop-filter: blur(24px) saturate(125%);
+}
+.scene.mica #board .intel-backup {
+  background: linear-gradient(120deg, #552331bf, #302132cb);
+  box-shadow: inset 0 0 0 .055cqw #ffd9e924, 0 .6cqw 1.6cqw #030a1424;
+  backdrop-filter: blur(24px) saturate(125%);
+  -webkit-backdrop-filter: blur(24px) saturate(125%);
+}

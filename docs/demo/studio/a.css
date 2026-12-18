@@ -1,0 +1,128 @@
+/* A — a quiet, right-aligned lyric rail. Coordinates use the 1440 × 810 stage. */
+.scene.mode-a .lyrics {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: Maple, monospace;
+  -webkit-font-smoothing: antialiased;
+  mask-image: linear-gradient(to bottom, transparent 9%, #000 23%, #000 73%, transparent 91%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 9%, #000 23%, #000 73%, transparent 91%);
+}
+
+.scene.mode-a .verse {
+  position: absolute;
+  top: 48%;
+  right: 5%;
+  width: 57%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: .48cqw;
+  text-align: right;
+  transform-origin: right center;
+  transform: translate3d(0, calc(-50% + 20cqw), 0) scale(.79);
+  opacity: 0;
+  filter: blur(1.1px);
+  transition:
+    transform 420ms cubic-bezier(.22, .75, .26, 1),
+    opacity 420ms cubic-bezier(.22, .75, .26, 1),
+    filter 420ms cubic-bezier(.22, .75, .26, 1);
+  will-change: transform, opacity, filter;
+  backface-visibility: hidden;
+}
+
+.scene.mode-a .verse[data-offset="0"] {
+  transform: translate3d(0, -50%, 0) scale(1);
+  opacity: 1;
+  filter: blur(0);
+  z-index: 3;
+}
+
+.scene.mode-a .verse[data-offset="-1"] {
+  transform: translate3d(0, calc(-50% - 7.7cqw), 0) scale(.86);
+  opacity: .46;
+  filter: blur(.28px);
+}
+
+.scene.mode-a .verse[data-offset="1"] {
+  transform: translate3d(0, calc(-50% + 7.7cqw), 0) scale(.86);
+  opacity: .49;
+  filter: blur(.28px);
+}
+
+.scene.mode-a .verse[data-offset="-2"] {
+  transform: translate3d(0, calc(-50% - 14.1cqw), 0) scale(.79);
+  opacity: .19;
+  filter: blur(.8px);
+}
+
+.scene.mode-a .verse[data-offset="2"] {
+  transform: translate3d(0, calc(-50% + 14.1cqw), 0) scale(.79);
+  opacity: .21;
+  filter: blur(.8px);
+}
+
+/* Off-stage nodes can be retained by the shared controller for uninterrupted motion. */
+.scene.mode-a .verse[data-offset^="-"]:not([data-offset="-1"]):not([data-offset="-2"]) {
+  transform: translate3d(0, calc(-50% - 20cqw), 0) scale(.76);
+}
+
+.scene.mode-a .verse .line {
+  position: relative;
+  flex: 0 0 auto;
+  max-width: 100%;
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 0;
+  white-space: nowrap;
+  font-weight: 400;
+  font-style: normal;
+  line-height: 1.4;
+  color: #d2dcd9;
+  text-shadow: 0 .07cqw .3cqw rgba(0, 9, 13, .35);
+}
+
+.scene.mode-a .verse .line.zh {
+  order: 0;
+  font-size: 2.36cqw;
+  letter-spacing: var(--tracking, -.148em);
+  /* Letter-spacing also follows the last glyph; compensate at the shared right rail. */
+}
+.scene.mode-a .line.zh .base, .scene.mode-a .line.zh .sung {
+  padding-right: calc(-1 * var(--tracking, -.148em));
+  box-sizing: border-box;
+}
+
+.scene.mode-a .verse .line.en {
+  order: 1;
+  font-size: 1.39cqw;
+  letter-spacing: 0;
+  color: #a6b7b7;
+  line-height: 1.5;
+}
+
+.scene.mode-a.reverse .verse .line.zh { order: 1; }
+.scene.mode-a.reverse .verse .line.en { order: 0; }
+
+.scene.mode-a .verse .line .base { display: block; }
+
+.scene.mode-a .verse .line .sung {
+  position: absolute;
+  inset: 0;
+  display: block;
+  color: #8fffe0;
+  /* The controller owns clip-path; no transition here, so syllables follow time exactly. */
+  text-shadow: 0 0 .7cqw rgba(153, 255, 211, .15), 0 .07cqw .3cqw rgba(0, 9, 13, .35);
+}
+
+.scene.mode-a .verse[data-offset="0"] .line.zh .base { color: #9cafa9; }
+.scene.mode-a .verse[data-offset="0"] .line.en .base { color: #819b96; }
+.scene.mode-a .verse[data-offset="0"] .line.en .sung { color: #acffe9; }
+
+@media (prefers-reduced-motion: reduce) {
+  .scene.mode-a .verse {
+    transition-duration: 100ms;
+    filter: none;
+  }
+}

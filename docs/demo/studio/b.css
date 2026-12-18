@@ -1,0 +1,138 @@
+/* B · Compact radio HUD. All geometry is relative to the 1440px stage. */
+.scene.mode-b .lyrics {
+  position: absolute;
+  inset: 0;
+  font-family: Maple, monospace;
+  pointer-events: none;
+  --hud-ink: #f7f6ee;
+  --hud-signal: #e8d39a;
+}
+
+.scene.mode-b .verse {
+  --row-y: 0cqw;
+  --row-scale: .88;
+  position: absolute;
+  top: 48%;
+  right: 5%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: .36cqw;
+  width: max-content;
+  max-width: 38cqw;
+  opacity: 0;
+  color: #b8bdc0;
+  text-align: right;
+  transform: translateY(calc(-50% + var(--row-y))) scale(var(--row-scale));
+  transform-origin: right center;
+  transition: transform 420ms cubic-bezier(.22,.75,.25,1), opacity 420ms ease,
+    color 420ms ease;
+  will-change: transform, opacity;
+}
+
+.scene.mode-b .verse[data-offset="-2"] { --row-y: -10.2cqw; opacity: .24; }
+.scene.mode-b .verse[data-offset="-1"] { --row-y: -5.1cqw; --row-scale: .93; opacity: .48; }
+.scene.mode-b .verse[data-offset="0"] { --row-y: 0cqw; --row-scale: 1; opacity: 1; color: var(--hud-ink); }
+.scene.mode-b .verse[data-offset="1"] { --row-y: 5.1cqw; --row-scale: .93; opacity: .5; }
+.scene.mode-b .verse[data-offset="2"] { --row-y: 10.2cqw; opacity: .25; }
+.scene.mode-b .verse[data-offset="-3"] { --row-y: -15.3cqw; }
+.scene.mode-b .verse[data-offset="3"] { --row-y: 15.3cqw; }
+
+.scene.mode-b .line {
+  position: relative;
+  flex: none;
+  width: max-content;
+  max-width: 100%;
+  margin: 0;
+  white-space: pre;
+  line-height: 1.38;
+  font-weight: 500;
+  -webkit-text-stroke: .065cqw #10171ce0;
+  paint-order: stroke fill;
+  text-shadow: 0 .09cqw .12cqw #000d, 0 .16cqw .3cqw #0008;
+}
+
+.scene.mode-b .line.zh {
+  order: 0;
+  font-size: 2.22cqw;
+  letter-spacing: var(--tracking, -.148em);
+}
+
+.scene.mode-b .line.en {
+  order: 1;
+  font-size: 1.12cqw;
+  letter-spacing: .012em;
+  color: #cad0d2;
+  line-height: 1.4;
+  -webkit-text-stroke-width: .045cqw;
+}
+
+.scene.mode-b.reverse .line.en { order: 0; }
+.scene.mode-b.reverse .line.zh { order: 1; }
+
+.scene.mode-b .line .base {
+  display: block;
+}
+
+/* Compensate the final negative letter-space without disturbing the overlay. */
+.scene.mode-b .line.zh .base,
+.scene.mode-b .line.zh .sung {
+  padding-right: calc(-1 * var(--tracking, -.148em));
+}
+
+.scene.mode-b .line .sung {
+  position: absolute;
+  inset: 0;
+  display: block;
+  box-sizing: border-box;
+  color: #ffd16a;
+  opacity: 0;
+  transition: opacity 420ms ease;
+}
+
+.scene.mode-b .verse[data-offset="0"] .line .sung { opacity: 1; }
+.scene.mode-b .verse[data-offset="0"] .line.en .sung { color: #ffe699; }
+
+/* A quiet tuner mark sits beyond the text edge; it never becomes a card. */
+.scene.mode-b .verse::after {
+  content: "";
+  position: absolute;
+  right: -1.35cqw;
+  top: .3cqw;
+  bottom: .3cqw;
+  width: .14cqw;
+  border-radius: .1cqw;
+  background: var(--hud-signal);
+  box-shadow: 0 0 .45cqw #e8d39a35;
+  opacity: 0;
+  transform: scaleY(.4);
+  transition: opacity 420ms ease, transform 420ms ease;
+}
+
+.scene.mode-b .verse[data-offset="0"]::after {
+  opacity: .85;
+  transform: scaleY(1);
+}
+
+.scene.mode-b .verse::before {
+  content: "";
+  position: absolute;
+  right: -1.72cqw;
+  top: calc(50% - .06cqw);
+  width: .25cqw;
+  height: .12cqw;
+  background: #a7b3b7;
+  opacity: .36;
+}
+
+.scene.mode-b .verse[data-offset="0"]::before {
+  background: var(--hud-signal);
+  box-shadow: 0 -.42cqw 0 #e8d39a88, 0 .42cqw 0 #e8d39a88;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scene.mode-b .verse,
+  .scene.mode-b .verse::before,
+  .scene.mode-b .verse::after,
+  .scene.mode-b .line .sung { transition-duration: 1ms; }
+}
