@@ -2,6 +2,12 @@
 
 本仓库的需求、规格和任务都记录在 `qiufengwentian/LeonidaRadio` 的 GitHub Issues 中。使用 `gh` 操作。每个会话首次创建 Issue 前，运行 `gh repo view --json nameWithOwner` 核对目标。若指向其他仓库，先与用户确认，避免误发到上游仓库。
 
+## 维护范围
+
+总规格 Issue #1 维护 V1 范围和用户故事。子 Issue 发布前在[拆票草案](../v1-tickets.md)审阅粒度与依赖，发布后以子 Issue 的交付行为、原生阻塞关系和验收记录为准。批量核对可用 GitHub MCP，读取最新正文和讨论。
+
+仓库用 ADR 记录选型理由，术语表定义跨模块用语，设计记录与 HUD Demo 给出交互细节和视觉基准，[交付计划](../v1-delivery.md)定义验收方法。变更时在对应位置更新内容，跨文档引用链接。`.tmp/` 中的副本仅供当次操作使用。
+
 ## 常用操作
 
 - 发布到跟踪器时，用 `gh issue create --title "标题" --body-file <正文文件>` 创建 Issue。单行正文可用 `--body "正文"`。

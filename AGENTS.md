@@ -20,3 +20,11 @@
 ### Domain docs
 
 采用 multi-context 布局，根目录索引指向各子项目的术语表。See `docs/agents/domain.md`.
+
+## 项目导航
+
+- 确认术语和架构时，从 `GLOSSARY-MAP.md` 和 `docs/adr/` 开始。
+- 核对播放识别与平台能力时，查阅 `docs/recognition/vicehook-research.md`。
+- 修改 HUD 或设置时，对照 `docs/presentation/design-notes.md` 与 `demos/hud/`，运行 `npm test`。
+- 修改资源管理或诊断时，查阅 `docs/maintenance-design.md`。
+- 拆票、安排实机测试或发布时，查阅 `docs/v1-delivery.md`。
