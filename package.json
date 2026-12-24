@@ -1,0 +1,10 @@
+{
+  "name": "leonidaradio-hud",
+  "private": true,
+  "scripts": {
+    "test": "node --check demos/hud/hud.js && node --check demos/hud/settings.js && node tests/hud.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
