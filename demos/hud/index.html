@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Leonida Radio · HUD Demo</title>
+  <link rel="stylesheet" href="hud.css">
+  <link rel="stylesheet" href="settings.css">
+</head>
+<body>
+  <main id="viewport" aria-label="HUD demo">
+    <div id="stage">
+      <div class="scene" aria-hidden="true"></div>
+      <div class="scene-shade" aria-hidden="true"></div>
+      <div id="hud">
+        <section id="dispatch" class="dispatch" aria-label="Police dispatch">
+          <div class="dispatch-main">
+            <article class="dispatch-sighting">
+              <header class="dispatch-heading">
+                <i class="dispatch-dot" aria-hidden="true"></i>
+                <h2 data-copy="dispatchConfirmed"></h2>
+                <span class="dispatch-age" data-copy="dispatchSightingAge"></span>
+              </header>
+              <div class="dispatch-place">
+                <i class="dispatch-icon dispatch-pin" aria-hidden="true"></i>
+                <div><p data-copy="dispatchLocation"></p><span class="dispatch-armed" data-copy="dispatchArmed"></span></div>
+              </div>
+              <div class="dispatch-suspect">
+                <i class="dispatch-icon dispatch-person" aria-hidden="true"></i>
+                <div>
+                  <p data-copy="dispatchSuspect"></p>
+                  <div class="dispatch-clothing"><span><i class="dispatch-swatch dispatch-swatch-light" aria-hidden="true"></i><span data-copy="dispatchTop"></span></span><span><i class="dispatch-swatch dispatch-swatch-dark" aria-hidden="true"></i><span data-copy="dispatchTrousers"></span></span></div>
+                </div>
+              </div>
+            </article>
+            <article class="dispatch-patrol">
+              <i class="dispatch-icon dispatch-siren" aria-hidden="true"><i></i></i>
+              <p data-copy="dispatchPatrol"></p>
+              <span class="dispatch-age" data-copy="dispatchPatrolAge"></span>
+            </article>
+          </div>
+          <article class="dispatch-backup">
+            <i class="dispatch-alert" aria-hidden="true">!</i>
+            <h2 data-copy="dispatchBackup"></h2>
+            <p data-copy="dispatchBackupLocation"></p>
+          </article>
+        </section>
+
+        <section id="lyrics" class="lyrics karaoke" data-theme="sunset" aria-label="Music lyrics">
+          <header class="music-heading"><span class="record" aria-hidden="true"></span><div><span class="music-station">SUNSET FM · 96.8</span><h1>THE LAST LIGHT</h1><p>MARA & THE TIDES</p></div></header>
+          <div class="lyric-window"><div id="lyricTrack" class="lyric-track"></div></div>
+          <div id="songProgressRow" class="song-progress" hidden><span id="songTime" class="song-time">01:42</span><div id="songProgressRail" class="song-rail" role="progressbar" aria-label="模拟播放进度" aria-valuemin="0" aria-valuemax="208" aria-valuenow="102"><i id="songProgress"></i></div><span class="song-time">03:28</span></div>
+        </section>
+
+        <section id="pedCaption" class="ped-caption" data-background="none" aria-label="Pedestrian subtitles"><span class="ped-speaker" data-copy="pedSpeaker"></span><p data-copy="pedLine"></p></section>
+
+        <section id="bottomCaptions" class="bottom-captions" aria-live="polite">
+          <div id="pedFallback" class="ped-fallback" hidden><span data-copy="pedSpeaker"></span><p data-copy="pedLine"></p></div>
+          <div class="radio-caption"><div class="radio-speaker"><span class="tiny-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span data-copy="radioSpeaker"></span><span class="on-air" data-copy="onAir"></span></div><div id="radioLines"></div></div>
+        </section>
+
+        <button id="openSettings" class="settings-button" type="button" aria-haspopup="dialog"><span class="settings-icon" aria-hidden="true">⚙</span><span data-copy="settings"></span><span class="settings-key">Ctrl + Alt + 0</span></button>
+        <div class="corner-signature" aria-hidden="true"><span>LEONIDA</span><i></i><span>19:42</span></div>
+      </div>
+    </div>
+  </main>
+  <script src="settings.js"></script>
+  <script src="hud.js"></script>
+</body>
+</html>
