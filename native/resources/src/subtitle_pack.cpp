@@ -525,9 +525,12 @@ SubtitlePack::SubtitlePack(SubtitlePack&& other) noexcept
     : database_(other.database_),
       resource_id_(std::move(other.resource_id_)),
       audio_revision_(std::move(other.audio_revision_)),
+      pack_language_(std::move(other.pack_language_)),
       has_native_identity_(other.has_native_identity_),
+      local_language_(std::move(other.local_language_)),
       catalog_by_id_(std::move(other.catalog_by_id_)),
-      catalog_by_time_(std::move(other.catalog_by_time_)) {
+      catalog_by_time_(std::move(other.catalog_by_time_)),
+      local_overrides_(std::move(other.local_overrides_)) {
     other.database_ = nullptr;
     other.has_native_identity_ = false;
 }
@@ -540,9 +543,12 @@ SubtitlePack& SubtitlePack::operator=(SubtitlePack&& other) noexcept {
         database_ = other.database_;
         resource_id_ = std::move(other.resource_id_);
         audio_revision_ = std::move(other.audio_revision_);
+        pack_language_ = std::move(other.pack_language_);
         has_native_identity_ = other.has_native_identity_;
+        local_language_ = std::move(other.local_language_);
         catalog_by_id_ = std::move(other.catalog_by_id_);
         catalog_by_time_ = std::move(other.catalog_by_time_);
+        local_overrides_ = std::move(other.local_overrides_);
         other.database_ = nullptr;
         other.has_native_identity_ = false;
     }
@@ -629,6 +635,10 @@ ResourceError SubtitlePack::open(
     SubtitlePack opened(database);
     opened.resource_id_ = *stored_resource;
     opened.audio_revision_ = *stored_audio_revision;
+    if (auto stored_language = read_meta(database, "language");
+        stored_language.has_value() && !stored_language->empty()) {
+        opened.pack_language_ = std::move(*stored_language);
+    }
     opened.has_native_identity_ = has_cue_id && has_source_rev;
     out = std::move(opened);
     return ResourceError::none;
@@ -772,6 +782,83 @@ ResourceError SubtitlePack::attach_catalog(
     return ResourceError::none;
 }
 
+ResourceError SubtitlePack::attach_local_overrides(
+    const std::filesystem::path& overrides_file,
+    const std::string& language) {
+    if (database_ == nullptr) {
+        return ResourceError::open_failed;
+    }
+    if (language.empty() ||
+        (pack_language_.has_value() && *pack_language_ != language)) {
+        return ResourceError::language_mismatch;
+    }
+    std::string text;
+    if (!read_text_file(overrides_file, text)) {
+        return ResourceError::open_failed;
+    }
+    JsonValue root;
+    if (!JsonParser(text).parse(root) || root.kind != JsonKind::object) {
+        return ResourceError::invalid_schema;
+    }
+    std::int64_t schema_version = 0;
+    std::string resource_id;
+    if (!parse_integer_field(root, "schema_version", schema_version) ||
+        schema_version != 1 ||
+        !parse_string_field(root, "resource_id", resource_id)) {
+        return ResourceError::invalid_schema;
+    }
+    if (resource_id != resource_id_) {
+        return ResourceError::resource_mismatch;
+    }
+    const auto entries = root.object.find("overrides");
+    if (entries == root.object.end() || entries->second.kind != JsonKind::array) {
+        return ResourceError::invalid_schema;
+    }
+    std::map<LocalTranslationKey, std::string> loaded;
+    for (const JsonValue& entry : entries->second.array) {
+        if (entry.kind != JsonKind::object) {
+            return ResourceError::invalid_schema;
+        }
+        std::string entry_language;
+        std::string audio_id;
+        std::string cue_id;
+        std::int64_t source_rev = 0;
+        std::string translated_text;
+        if (!parse_string_field(entry, "language", entry_language) ||
+            !parse_string_field(entry, "audio_id", audio_id) ||
+            !parse_string_field(entry, "cue_id", cue_id) ||
+            !parse_integer_field(entry, "source_rev", source_rev) ||
+            !parse_string_field(entry, "translated_text", translated_text)) {
+            return ResourceError::invalid_schema;
+        }
+        if (entry_language.empty() || audio_id.empty() ||
+            !valid_cue_id(cue_id) || source_rev < 1 ||
+            translated_text.empty()) {
+            return ResourceError::invalid_schema;
+        }
+        LocalTranslationKey key{
+            std::move(entry_language), std::move(audio_id),
+            std::move(cue_id), source_rev};
+        if (!loaded.emplace(std::move(key), std::move(translated_text)).second) {
+            return ResourceError::invalid_schema;
+        }
+    }
+    local_language_ = language;
+    local_overrides_ = std::move(loaded);
+    return ResourceError::none;
+}
+
+void SubtitlePack::apply_local_translation(SubtitleCue& cue) const {
+    if (local_language_.empty() || cue.cue_id.empty() || !cue.source_rev.has_value()) {
+        return;
+    }
+    const auto found = local_overrides_.find(
+        {local_language_, cue.audio_id, cue.cue_id, *cue.source_rev});
+    if (found != local_overrides_.end()) {
+        cue.translated_text = found->second;
+    }
+}
+
 ResourceError SubtitlePack::query_at_time(
     const std::string& audio_id,
     double seconds,
@@ -815,6 +902,7 @@ ResourceError SubtitlePack::query_at_time(
             cue.cue_id = found->second.cue_id;
             cue.source_rev = found->second.source_rev;
         }
+        apply_local_translation(cue);
         result.cue = std::move(cue);
         return ResourceError::none;
     }
@@ -878,6 +966,7 @@ ResourceError SubtitlePack::query_by_cue_id(
         }
         cue.cue_id = identity.cue_id;
         cue.source_rev = identity.source_rev;
+        apply_local_translation(cue);
         result.cue = std::move(cue);
         return ResourceError::none;
     }
@@ -899,6 +988,7 @@ ResourceError SubtitlePack::query_by_cue_id(
     if (step == SQLITE_ROW) {
         SubtitleCue cue;
         read_cue(statement.statement, true, cue);
+        apply_local_translation(cue);
         result.cue = std::move(cue);
         return ResourceError::none;
     }
