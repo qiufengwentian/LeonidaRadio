@@ -128,48 +128,6 @@ CaptionMode next_caption(CaptionMode mode) noexcept {
     return CaptionMode::bilingual;
 }
 
-void layout_rects(SettingsControl& control) {
-    SettingsDiagnostics& d = control.diagnostics;
-    d.panel_rect = RECT{
-        static_cast<LONG>(kPanelX), static_cast<LONG>(kPanelY),
-        static_cast<LONG>(kPanelX + kPanelWidth), static_cast<LONG>(kPanelY + kPanelHeight)};
-    for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
-        const LONG top = static_cast<LONG>(kPanelY + 86.0 + index * 43.0);
-        d.nav_rects[index] = RECT{
-            static_cast<LONG>(kPanelX + 10.0), top,
-            static_cast<LONG>(kPanelX + 141.0), top + 39};
-    }
-    d.close_rect = RECT{
-        static_cast<LONG>(kPanelX + kPanelWidth - 58.0), static_cast<LONG>(kPanelY + 18.0),
-        static_cast<LONG>(kPanelX + kPanelWidth - 22.0), static_cast<LONG>(kPanelY + 52.0)};
-    d.spacing_track_rect = RECT{
-        static_cast<LONG>(kContentX + 10.0), static_cast<LONG>(kPanelY + 207.0),
-        static_cast<LONG>(kContentX + kContentWidth - 10.0), static_cast<LONG>(kPanelY + 225.0)};
-    d.preset_compact_rect = RECT{
-        static_cast<LONG>(kContentX + 14.0), static_cast<LONG>(kPanelY + 230.0),
-        static_cast<LONG>(kContentX + 120.0), static_cast<LONG>(kPanelY + 260.0)};
-    d.preset_standard_rect = RECT{
-        static_cast<LONG>(kContentX + 126.0), static_cast<LONG>(kPanelY + 230.0),
-        static_cast<LONG>(kContentX + 232.0), static_cast<LONG>(kPanelY + 260.0)};
-    d.ui_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 304.0),
-        static_cast<LONG>(kContentX + kContentWidth - 12.0), static_cast<LONG>(kPanelY + 337.0)};
-    d.lyrics_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 162.0),
-        static_cast<LONG>(kContentX + kContentWidth - 12.0), static_cast<LONG>(kPanelY + 195.0)};
-    d.bottom_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 218.0),
-        static_cast<LONG>(kContentX + kContentWidth - 12.0), static_cast<LONG>(kPanelY + 251.0)};
-    d.order_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 170.0), static_cast<LONG>(kPanelY + 274.0),
-        static_cast<LONG>(kContentX + kContentWidth - 12.0), static_cast<LONG>(kPanelY + 307.0)};
-    d.reset_page_rect = RECT{
-        static_cast<LONG>(kPanelX + kPanelWidth - 248.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),
-        static_cast<LONG>(kPanelX + kPanelWidth - 174.0), static_cast<LONG>(kPanelY + kPanelHeight - 14.0)};
-    d.reset_all_rect = RECT{
-        static_cast<LONG>(kPanelX + kPanelWidth - 166.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),
-        static_cast<LONG>(kPanelX + kPanelWidth - 14.0), static_cast<LONG>(kPanelY + kPanelHeight - 14.0)};
-}
 
 bool hit(const RECT& rect, LONG x, LONG y) noexcept {
     return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
@@ -348,32 +306,37 @@ void draw_ui_right(
 void draw_preview_lines(
     UiResources& ui,
     ID2D1HwndRenderTarget* target,
-    double x,
-    double top,
     const SettingsDiagnostics& diagnostics,
     const std::shared_ptr<const LineLayout>& chinese,
     const std::shared_ptr<const LineLayout>& english) {
+    // CSS 基准：.lr-preview 内边距 16px，meta 行高约 14px + 下边距 10px；
+    // 两行 21px/10px 文本基线间距为行高 33.6/17px + gap 4px。
+    // DrawGlyphRun 的 origin_y 是基线；Maple 字体 ascent≈1.02em，因此行框顶部
+    // baseline = top + ascent。这里按字体度量说明放置，保持与基准截图一致。
+    const double content_x = diagnostics.preview_rect.left + 16.0;
+    double baseline = diagnostics.preview_rect.top + 16.0 + 13.95 + 10.0 + 21.0 * 1.02;
     const bool chinese_first =
         diagnostics.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。";
-    double y = top;
+    auto draw_chinese = [&]() {
+        if (chinese != nullptr) {
+            draw_glyph_runs_on_target(
+                target, *chinese, content_x, baseline, 0xFFF2F3ECu, 1.0, ui.brush.Get());
+        }
+    };
+    auto draw_english = [&]() {
+        if (english != nullptr) {
+            draw_glyph_runs_on_target(
+                target, *english, content_x, baseline, 0xFFA7B9C4u, 1.0, ui.brush.Get());
+        }
+    };
     if (chinese_first) {
-        if (chinese != nullptr) {
-            draw_glyph_runs_on_target(target, *chinese, x, y, 0xFFF5F5EEu, 1.0, ui.brush.Get());
-            y += 33.0;
-        }
-        if (english != nullptr) {
-            draw_glyph_runs_on_target(
-                target, *english, x, y + 10.0, 0xFFA7B9C4u, 1.0, ui.brush.Get());
-        }
+        draw_chinese();
+        baseline += 33.6 + 4.0 + 10.0 * 1.02 - 21.0 * 1.02;
+        draw_english();
     } else {
-        if (english != nullptr) {
-            draw_glyph_runs_on_target(target, *english, x, y, 0xFFA7B9C4u, 1.0, ui.brush.Get());
-            y += 24.0;
-        }
-        if (chinese != nullptr) {
-            draw_glyph_runs_on_target(
-                target, *chinese, x, y + 10.0, 0xFFF5F5EEu, 1.0, ui.brush.Get());
-        }
+        draw_english();
+        baseline += 17.0 + 4.0 + 21.0 * 1.02 - 10.0 * 1.02;
+        draw_chinese();
     }
 }
 
@@ -396,6 +359,7 @@ void paint_window(HWND window) noexcept {
         }
         const SettingsState& state = snapshot.state;
         const UiLanguage language = state.ui_language;
+        const SettingsPage active_page = snapshot.page;
         auto* target = resources.target.Get();
         auto* brush = resources.brush.Get();
         auto& ui = resources;
@@ -425,7 +389,7 @@ void paint_window(HWND window) noexcept {
         fill_round(target, brush, nav_bg, 0x20090F15u, 0.65, 0.0f);
         for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
             const SettingsPage page = static_cast<SettingsPage>(index);
-            if (page == control->page) {
+            if (page == active_page) {
                 fill_round(target, brush, d.nav_rects[index], 0x288CE5E8u, 0.42, 7.0f);
                 const RECT marker{
                     d.nav_rects[index].left, d.nav_rects[index].top + 10,
@@ -434,16 +398,16 @@ void paint_window(HWND window) noexcept {
             }
             draw_ui_text(ui, *resources.ui_layouts, nav_label(language, page), 13.5,
                 d.nav_rects[index].left + 14.0, d.nav_rects[index].top + 25.0,
-                page == control->page ? 0xFFC8F5F6u : 0xFFAAB7BFu);
+                page == active_page ? 0xFFC8F5F6u : 0xFFAAB7BFu);
         }
         const RECT content_divider{
             static_cast<LONG>(kPanelX + 161.0), static_cast<LONG>(kPanelY + 67.0),
             static_cast<LONG>(kPanelX + 162.0), d.panel_rect.bottom - 54};
         fill_round(target, brush, content_divider, 0x18FFFFFFu, 1.0, 0.0f);
 
-        draw_ui_text(ui, *resources.ui_layouts, nav_label(language, control->page), 24.0,
+        draw_ui_text(ui, *resources.ui_layouts, nav_label(language, active_page), 24.0,
             kContentX, kPanelY + 110.0, 0xFFE8EEF1u);
-        draw_ui_text(ui, *resources.ui_layouts, page_description(language, control->page), 12.5,
+        draw_ui_text(ui, *resources.ui_layouts, page_description(language, active_page), 12.5,
             kContentX, kPanelY + 139.0, 0xFF929FA8u);
 
         const auto card = [&](double top, double height) {
@@ -454,18 +418,20 @@ void paint_window(HWND window) noexcept {
             stroke_round(target, brush, rect, 0x16FFFFFFu, 10.0f);
         };
 
-        if (control->page == SettingsPage::appearance) {
-            card(kPanelY + 158.0, 126.0);
+        if (active_page == SettingsPage::appearance) {
+            fill_round(target, brush, d.spacing_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
+            stroke_round(target, brush, d.spacing_card_rect, 0x16FFFFFFu, 10.0f);
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"Chinese character spacing" : L"中文字符间距",
-                15.0, kContentX + 16.0, kPanelY + 190.0, 0xFFE1E8EDu);
+                15.0, kContentX + 16.0, kPanelY + 201.0, 0xFFE1E8EDu);
             const std::wstring percent = std::to_wstring(state.han_spacing_percent) + L"%";
             const RECT chip{
-                static_cast<LONG>(kContentX + kContentWidth - 67.0), static_cast<LONG>(kPanelY + 168.0),
-                static_cast<LONG>(kContentX + kContentWidth - 16.0), static_cast<LONG>(kPanelY + 192.0)};
+                static_cast<LONG>(kContentX + kContentWidth - 67.0), static_cast<LONG>(kPanelY + 185.0),
+                static_cast<LONG>(kContentX + kContentWidth - 16.0), static_cast<LONG>(kPanelY + 214.0)};
             fill_round(target, brush, chip, 0x288CE5E8u, 0.5, 5.0f);
-            draw_ui_centered(ui, *resources.ui_layouts, percent.c_str(), 14.0,
-                (chip.left + chip.right) / 2.0, kPanelY + 187.0, 0xFF8CE5E8u);
+            stroke_round(target, brush, chip, 0x308CE5E8u, 5.0f);
+            draw_ui_centered(ui, *resources.ui_layouts, percent.c_str(), 13.0,
+                (chip.left + chip.right) / 2.0, chip.top + 20.0, 0xFF8CE5E8u);
             const RECT& track = d.spacing_track_rect;
             fill_round(target, brush, track, 0x50FFFFFFu, 0.5, 2.0f);
             const double fraction = static_cast<double>(state.han_spacing_percent + 50) / 50.0;
@@ -473,45 +439,75 @@ void paint_window(HWND window) noexcept {
                 std::clamp(fraction, 0.0, 1.0) * static_cast<double>(track.right - track.left));
             const RECT knob{knob_x - 7, track.top - 5, knob_x + 7, track.bottom + 5};
             fill_round(target, brush, knob, 0xFF8CE5E8u, 1.0, 7.0f);
-            draw_ui_text(ui, *resources.ui_layouts, L"−50%", 11.0,
-                track.left, kPanelY + 246.0, 0xFF7E8C97u);
-            draw_ui_right(ui, *resources.ui_layouts, L"0%", 11.0,
-                track.right, kPanelY + 246.0, 0xFF7E8C97u);
-            draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Compact −40%" : L"紧凑 −40%",
-                12.0, d.preset_compact_rect.left + 9.0, kPanelY + 251.0,
-                state.han_spacing_percent == -40 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
-            draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Standard 0%" : L"标准 0%",
-                12.0, d.preset_standard_rect.left + 9.0, kPanelY + 251.0,
-                state.han_spacing_percent == 0 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
+            draw_ui_text(ui, *resources.ui_layouts, L"−50%", 9.0,
+                track.left, kPanelY + 249.0, 0xFF7E8C97u);
+            draw_ui_right(ui, *resources.ui_layouts, L"0%", 9.0,
+                track.right, kPanelY + 249.0, 0xFF7E8C97u);
+            fill_round(target, brush, d.preset_compact_rect, 0x0FFFFFFFu, 0.35, 5.0f);
             stroke_round(target, brush, d.preset_compact_rect, 0x448CE5E8u, 5.0f);
+            fill_round(target, brush, d.preset_standard_rect, 0x0FFFFFFFu, 0.35, 5.0f);
             stroke_round(target, brush, d.preset_standard_rect, 0x30FFFFFFu, 5.0f);
+            draw_ui_centered(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Compact −40%" : L"紧凑 −40%",
+                11.0, (d.preset_compact_rect.left + d.preset_compact_rect.right) / 2.0,
+                d.preset_compact_rect.top + 19.0,
+                state.han_spacing_percent == -40 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
+            draw_ui_centered(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Standard 0%" : L"标准 0%",
+                11.0, (d.preset_standard_rect.left + d.preset_standard_rect.right) / 2.0,
+                d.preset_standard_rect.top + 19.0,
+                state.han_spacing_percent == 0 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
 
-            card(kPanelY + 297.0, 106.0);
+            // 保留原文字预览卡片：暗色渐变块、圆点+标题、固定双语例句，嵌在间距卡视觉组内。
+            fill_round(target, brush, d.preview_rect, 0x2A0C141Bu, 1.0, 9.0f);
+            fill_round(target, brush, d.preview_rect, 0x2018252Cu, 1.0, 9.0f);
+            stroke_round(target, brush, d.preview_rect, 0x268CE5E8u, 9.0f);
+            fill_round(target, brush, d.preview_dot_rect, 0xFF89E3E6u, 1.0, 2.0f);
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
+                9.0, d.preview_meta_rect.left + 10.0, d.preview_meta_rect.top + 11.0, 0xFF88B7BDu);
+            draw_preview_lines(ui, target, d, preview_chinese, preview_english);
+
+            fill_round(target, brush, d.language_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
+            stroke_round(target, brush, d.language_card_rect, 0x16FFFFFFu, 10.0f);
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"Interface language" : L"界面语言",
-                15.0, kContentX + 16.0, kPanelY + 328.0, 0xFFE1E8EDu);
+                15.0, kContentX + 16.0, d.ui_selector_rect.top + 24.0, 0xFFE1E8EDu);
             fill_round(target, brush, d.ui_selector_rect, 0xFF161E25u, 1.0, 6.0f);
             stroke_round(target, brush, d.ui_selector_rect, 0x28FFFFFFu, 6.0f);
             draw_ui_centered(ui, *resources.ui_layouts, language_label(language), 13.0,
-                (d.ui_selector_rect.left + d.ui_selector_rect.right) / 2.0,
-                kPanelY + 331.0, 0xFFD9E5EBu);
+                (d.ui_selector_rect.left + d.ui_selector_rect.right) / 2.0 - 6.0,
+                d.ui_selector_rect.top + 23.0, 0xFFD9E5EBu);
+            // 下拉箭头，保持旧卡片控件密度。
+            const LONG arrow_x = d.ui_selector_rect.right - 18;
+            const LONG arrow_y = d.ui_selector_rect.top + 15;
+            for (int step = 0; step < 4; ++step) {
+                const RECT line{arrow_x - 4 + step, arrow_y + step,
+                    arrow_x - 3 + step, arrow_y + 1 + step};
+                fill_round(target, brush, line, 0xFFB5C3CBu, 1.0, 0.5f);
+                const RECT mirror{arrow_x + 3 - step, arrow_y + step,
+                    arrow_x + 4 - step, arrow_y + 1 + step};
+                fill_round(target, brush, mirror, 0xFFB5C3CBu, 1.0, 0.5f);
+            }
+            const LONG row_divider_y = d.language_card_rect.top + 62;
+            fill_round(target, brush, RECT{d.language_card_rect.left + 1, row_divider_y,
+                d.language_card_rect.right - 1, row_divider_y + 1}, 0x14FFFFFFu, 1.0, 0.0f);
+            const LONG second_row_top = d.ui_selector_rect.bottom + 27;
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"Target resolution" : L"目标分辨率",
-                15.0, kContentX + 16.0, kPanelY + 377.0, 0xFFE1E8EDu);
+                15.0, kContentX + 16.0, second_row_top + 24.0, 0xFFE1E8EDu);
             draw_ui_right(ui, *resources.ui_layouts, L"1920 × 1080", 13.0,
-                kContentX + kContentWidth - 16.0, kPanelY + 377.0, 0xFFD9E5EBu);
-
-            card(kPanelY + 415.0, 112.0);
-            draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
-                11.0, kContentX + 16.0, kPanelY + 439.0, 0xFF88B7BDu);
-            draw_preview_lines(
-                ui, target, kContentX + 16.0, kPanelY + 448.0,
-                d, preview_chinese, preview_english);
-        } else if (control->page == SettingsPage::captions) {
-            card(kPanelY + 158.0, 186.0);
+                kContentX + kContentWidth - 34.0, second_row_top + 23.0, 0xFFD9E5EBu);
+            const LONG arrow_rx = d.ui_selector_rect.right - 18;
+            const LONG arrow_ry = second_row_top + 15;
+            for (int step = 0; step < 4; ++step) {
+                fill_round(target, brush, RECT{arrow_rx - 4 + step, arrow_ry + step,
+                    arrow_rx - 3 + step, arrow_ry + 1 + step}, 0xFFB5C3CBu, 1.0, 0.5f);
+                fill_round(target, brush, RECT{arrow_rx + 3 - step, arrow_ry + step,
+                    arrow_rx + 4 - step, arrow_ry + 1 + step}, 0xFFB5C3CBu, 1.0, 0.5f);
+            }
+        } else if (active_page == SettingsPage::captions) {
+            card(kPanelY + 168.0, 186.0);
             const wchar_t* labels[3] = {
                 language == UiLanguage::english ? L"Right-side lyrics" : L"右侧歌词",
                 language == UiLanguage::english ? L"Bottom captions" : L"底部字幕",
@@ -523,21 +519,30 @@ void paint_window(HWND window) noexcept {
                 caption_label(language, state.bottom_caption_mode),
                 order_label(language, state.bilingual_order)};
             for (int index = 0; index < 3; ++index) {
+                const LONG row_top = selectors[index]->top;
                 draw_ui_text(ui, *resources.ui_layouts, labels[index], 15.0,
-                    kContentX + 16.0, kPanelY + 187.0 + index * 56.0, 0xFFE1E8EDu);
+                    kContentX + 16.0, row_top + 23.0, 0xFFE1E8EDu);
                 fill_round(target, brush, *selectors[index], 0xFF161E25u, 1.0, 6.0f);
                 stroke_round(target, brush, *selectors[index], 0x28FFFFFFu, 6.0f);
                 draw_ui_centered(ui, *resources.ui_layouts, values[index], 13.0,
-                    (selectors[index]->left + selectors[index]->right) / 2.0,
-                    selectors[index]->top + 24.0, 0xFFD9E5EBu);
+                    (selectors[index]->left + selectors[index]->right) / 2.0 - 6.0,
+                    row_top + 23.0, 0xFFD9E5EBu);
             }
-            card(kPanelY + 360.0, 130.0);
+            // 字幕页同样使用旧预览块样式，置于选项卡下方 10px。
+            RECT preview = d.preview_rect;
+            preview.top = static_cast<LONG>(kPanelY + 364.0);
+            preview.bottom = preview.top + 112;
+            fill_round(target, brush, preview, 0x2A0C141Bu, 1.0, 9.0f);
+            fill_round(target, brush, preview, 0x2018252Cu, 1.0, 9.0f);
+            stroke_round(target, brush, preview, 0x268CE5E8u, 9.0f);
+            const RECT dot{preview.left + 17, preview.top + 22, preview.left + 21, preview.top + 26};
+            fill_round(target, brush, dot, 0xFF89E3E6u, 1.0, 2.0f);
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
-                11.0, kContentX + 16.0, kPanelY + 384.0, 0xFF88B7BDu);
-            draw_preview_lines(
-                ui, target, kContentX + 16.0, kPanelY + 394.0,
-                d, preview_chinese, preview_english);
+                9.0, dot.right + 6.0, preview.top + 27.0, 0xFF88B7BDu);
+            SettingsDiagnostics preview_diag = d;
+            preview_diag.preview_rect = preview;
+            draw_preview_lines(ui, target, preview_diag, preview_chinese, preview_english);
         } else {
             card(kPanelY + 158.0, 116.0);
             draw_ui_text(ui, *resources.ui_layouts,
@@ -577,22 +582,50 @@ void paint_window(HWND window) noexcept {
     }
 }
 
+// Win32 capture 调用会同步分发 WM_CAPTURECHANGED，必须在释放 mutex 后调用。
 void set_capture(SettingsControl& control, bool active) noexcept {
-    if (active == control.capture_active) return;
+    const HWND window = control.window.load(std::memory_order_acquire);
     if (active) {
-        SetCapture(control.window);
-    } else if (GetCapture() == control.window) {
+        {
+            std::lock_guard lock(control.mutex);
+            if (control.capture_active) return;
+            control.capture_active = true;
+            publish_locked(control);
+        }
+        if (window != nullptr) SetCapture(window);
+        return;
+    }
+    if (window != nullptr && GetCapture() == window) {
         ReleaseCapture();
     }
-    control.capture_active = active;
+    std::lock_guard lock(control.mutex);
+    control.capture_active = false;
+    publish_locked(control);
 }
 
-void state_changed(SettingsControl& control, SettingsState state) {
-    update_state(control, state, true);
+void drag_spacing(SettingsControl& control, LONG x) {
+    RECT track{};
+    {
+        std::lock_guard lock(control.mutex);
+        if (!control.drag_track) return;
+        track = control.diagnostics.spacing_track_rect;
+    }
+    const double fraction = std::clamp(
+        static_cast<double>(x - track.left) /
+            static_cast<double>(track.right - track.left),
+        0.0, 1.0);
+    const int percent = -50 + static_cast<int>(std::lround(fraction * 50.0));
+    apply_mutation(control,
+        [percent](SettingsState& state) { state.han_spacing_percent = percent; },
+        SettingsPage::appearance, std::nullopt, true);
 }
 
 void on_press(SettingsControl& control, LONG x, LONG y) {
-    auto& d = control.diagnostics;
+    SettingsDiagnostics d;
+    {
+        std::lock_guard lock(control.mutex);
+        d = control.diagnostics;
+    }
     for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
         if (hit(d.nav_rects[index], x, y)) {
             select_page(control, static_cast<SettingsPage>(index));
@@ -608,67 +641,66 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         return;
     }
     if (hit(d.reset_page_rect, x, y)) {
-        reset_page_state(control, control.page);
+        reset_page_state(control, d.page);
         return;
     }
-    if (control.page == SettingsPage::appearance) {
+    if (d.page == SettingsPage::appearance) {
         if (hit(d.spacing_track_rect, x, y)) {
-            control.drag_track = true;
+            {
+                std::lock_guard lock(control.mutex);
+                control.drag_track = true;
+                publish_locked(control);
+            }
             set_capture(control, true);
             const double fraction = std::clamp(
                 static_cast<double>(x - d.spacing_track_rect.left) /
                     static_cast<double>(d.spacing_track_rect.right - d.spacing_track_rect.left),
                 0.0, 1.0);
-            SettingsState state = control.state_snapshot;
-            state.han_spacing_percent = -50 + static_cast<int>(std::lround(fraction * 50.0));
-            update_state(control, state, true);
+            const int percent = -50 + static_cast<int>(std::lround(fraction * 50.0));
+            apply_mutation(control,
+                [percent](SettingsState& state) { state.han_spacing_percent = percent; },
+                SettingsPage::appearance, std::nullopt, true);
             return;
         }
         if (hit(d.preset_compact_rect, x, y)) {
-            SettingsState state = control.state_snapshot;
-            state.han_spacing_percent = -40;
-            update_state(control, state, true);
+            apply_mutation(control,
+                [](SettingsState& state) { state.han_spacing_percent = -40; },
+                SettingsPage::appearance, std::nullopt, true);
             return;
         }
         if (hit(d.preset_standard_rect, x, y)) {
-            SettingsState state = control.state_snapshot;
-            state.han_spacing_percent = 0;
-            update_state(control, state, true);
+            apply_mutation(control,
+                [](SettingsState& state) { state.han_spacing_percent = 0; },
+                SettingsPage::appearance, std::nullopt, true);
             return;
         }
         if (hit(d.ui_selector_rect, x, y)) {
-            SettingsState state = control.state_snapshot;
-            state.ui_language = next_language(state.ui_language);
-            update_state(control, state, true);
+            apply_mutation(control,
+                [](SettingsState& state) { state.ui_language = next_language(state.ui_language); },
+                SettingsPage::appearance, std::nullopt, true);
             return;
         }
-    } else if (control.page == SettingsPage::captions) {
+    } else if (d.page == SettingsPage::captions) {
         if (hit(d.lyrics_selector_rect, x, y)) {
-            SettingsState state = control.state_snapshot;
-            state.lyrics_mode = next_caption(state.lyrics_mode);
-            {
-                std::lock_guard lock(control.mutex);
-                control.preview_channel = PreviewChannel::lyrics;
-            }
-            update_state(control, state, true);
+            apply_mutation(control,
+                [](SettingsState& state) { state.lyrics_mode = next_caption(state.lyrics_mode); },
+                SettingsPage::captions, PreviewChannel::lyrics, true);
             return;
         }
         if (hit(d.bottom_selector_rect, x, y)) {
-            SettingsState state = control.state_snapshot;
-            state.bottom_caption_mode = next_caption(state.bottom_caption_mode);
-            {
-                std::lock_guard lock(control.mutex);
-                control.preview_channel = PreviewChannel::bottom_caption;
-            }
-            update_state(control, state, true);
+            apply_mutation(control,
+                [](SettingsState& state) { state.bottom_caption_mode = next_caption(state.bottom_caption_mode); },
+                SettingsPage::captions, PreviewChannel::bottom_caption, true);
             return;
         }
         if (hit(d.order_selector_rect, x, y)) {
-            SettingsState state = control.state_snapshot;
-            state.bilingual_order = state.bilingual_order == BilingualOrder::translation_first
-                ? BilingualOrder::original_first
-                : BilingualOrder::translation_first;
-            update_state(control, state, true);
+            apply_mutation(control,
+                [](SettingsState& state) {
+                    state.bilingual_order = state.bilingual_order == BilingualOrder::translation_first
+                        ? BilingualOrder::original_first
+                        : BilingualOrder::translation_first;
+                },
+                SettingsPage::captions, std::nullopt, true);
             return;
         }
     }
@@ -681,7 +713,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         control = static_cast<SettingsControl*>(create->lpCreateParams);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(control));
         if (control != nullptr) {
-            control->window = window;
+            control->window.store(window, std::memory_order_release);
         }
         return TRUE;
     }
@@ -696,62 +728,95 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             case WM_ERASEBKGND:
                 return 1;
             case WM_MOUSEMOVE:
-                if (control->drag_track) {
-                    const RECT& track = control->diagnostics.spacing_track_rect;
-                    const LONG x = GET_X_LPARAM(lparam);
-                    const double fraction = std::clamp(
-                        static_cast<double>(x - track.left) /
-                            static_cast<double>(track.right - track.left),
-                        0.0, 1.0);
-                    SettingsState state = control->state_snapshot;
-                    state.han_spacing_percent = -50 + static_cast<int>(std::lround(fraction * 50.0));
-                    update_state(*control, state, true);
-                }
+                drag_spacing(*control, GET_X_LPARAM(lparam));
                 return 0;
             case WM_LBUTTONDOWN:
                 on_press(*control, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
                 return 0;
             case WM_LBUTTONUP:
-                control->drag_track = false;
                 set_capture(*control, false);
+                {
+                    std::lock_guard lock(control->mutex);
+                    control->drag_track = false;
+                    publish_locked(*control);
+                }
                 return 0;
             case WM_CAPTURECHANGED:
+            {
+                std::lock_guard lock(control->mutex);
                 control->drag_track = false;
                 control->capture_active = false;
+                publish_locked(*control);
                 return 0;
+            }
             case WM_KEYDOWN:
-                if (!control->open) return 0;
+            {
+                bool open = false;
+                SettingsPage page = SettingsPage::appearance;
+                {
+                    std::lock_guard lock(control->mutex);
+                    open = control->open;
+                    page = control->page;
+                }
+                if (!open) return 0;
                 if (wparam == VK_ESCAPE) {
                     request_window_close(control, true);
                 } else if (wparam == VK_TAB) {
                     const SettingsPage next = static_cast<SettingsPage>(
-                        (static_cast<std::size_t>(control->page) + 1) % 6);
+                        (static_cast<std::size_t>(page) + 1) % 6);
                     select_page(*control, next);
                 }
                 return 0;
+            }
             case WM_ACTIVATE:
                 if (LOWORD(wparam) == WA_INACTIVE) {
-                    if (control->suppress_focus_loss) {
+                    bool suppress = false;
+                    {
+                        std::lock_guard lock(control->mutex);
+                        suppress = control->suppress_focus_loss;
+                    }
+                    if (suppress) {
                         return 0;
                     }
-                    control->focused = false;
-                    if (control->open) {
-                        request_window_close(control, true);
+                    {
+                        std::lock_guard lock(control->mutex);
+                        control->focused = false;
+                        control->open = false;
+                        control->drag_track = false;
+                        control->capture_active = false;
+                        publish_locked(*control);
                     }
-                } else {
-                    control->focused = true;
+                    if (GetCapture() == window) ReleaseCapture();
+                    ShowWindow(window, SW_HIDE);
+                } else if (LOWORD(wparam) == WA_ACTIVE || LOWORD(wparam) == WA_CLICKACTIVE) {
+                    GUITHREADINFO info{};
+                    info.cbSize = sizeof(info);
+                    const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+                    const bool local_focus = GetGUIThreadInfo(thread, &info) != FALSE &&
+                        info.hwndActive == window && info.hwndFocus == window;
+                    std::lock_guard lock(control->mutex);
                     control->suppress_focus_loss = false;
+                    control->focused = local_focus;
                     publish_locked(*control);
                 }
                 return 0;
             case WM_KILLFOCUS:
-                if (control->suppress_focus_loss) {
+            {
+                bool suppress = false;
+                bool open = false;
+                {
+                    std::lock_guard lock(control->mutex);
+                    suppress = control->suppress_focus_loss;
+                    open = control->open;
+                }
+                if (suppress) {
                     return 0;
                 }
-                if (control->open) {
+                if (open) {
                     request_window_close(control, true);
                 }
                 return 0;
+            }
             case kMessageOpen:
                 request_window_open(control);
                 return 0;
@@ -768,7 +833,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 return 0;
             case WM_HOTKEY:
                 if (wparam == kHotkeyId) {
-                    if (control->open) {
+                    bool open = false;
+                    {
+                        std::lock_guard lock(control->mutex);
+                        open = control->open;
+                    }
+                    if (open) {
                         request_window_close(control, true);
                     } else {
                         request_window_open(control);
@@ -779,15 +849,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 request_window_close(control, true);
                 return 0;
             case WM_DESTROY:
-                control->window = nullptr;
+            {
+                control->window.store(nullptr, std::memory_order_release);
+                std::lock_guard lock(control->mutex);
                 control->open = false;
                 control->focused = false;
                 control->drag_track = false;
                 control->capture_active = false;
+                publish_locked(*control);
                 if (GetCapture() == window) {
                     ReleaseCapture();
                 }
                 return 0;
+            }
             default:
                 return DefWindowProcW(window, message, wparam, lparam);
         }
@@ -797,6 +871,74 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 }
 
 }  // namespace
+
+void layout_rects(SettingsControl& control) noexcept {
+    // 默认尺寸对齐 demos/hud/settings.css 的 1920x1080 基准（按本机面板原点平移）。
+    SettingsDiagnostics& d = control.diagnostics;
+    d.panel_rect = RECT{
+        static_cast<LONG>(kPanelX), static_cast<LONG>(kPanelY),
+        static_cast<LONG>(kPanelX + kPanelWidth), static_cast<LONG>(kPanelY + kPanelHeight)};
+    for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
+        const LONG top = static_cast<LONG>(kPanelY + 92.0 + index * 44.0);
+        d.nav_rects[index] = RECT{
+            static_cast<LONG>(kPanelX + 10.0), top,
+            static_cast<LONG>(kPanelX + 141.0), top + 39};
+    }
+    d.close_rect = RECT{
+        static_cast<LONG>(kPanelX + kPanelWidth - 58.0), static_cast<LONG>(kPanelY + 18.0),
+        static_cast<LONG>(kPanelX + kPanelWidth - 22.0), static_cast<LONG>(kPanelY + 52.0)};
+
+    // 外观页：间距卡(211..358) -> 预览块(368..480) -> 语言/分辨率卡(480..603)。
+    d.spacing_card_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 168.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 315.0)};
+    d.spacing_track_rect = RECT{
+        static_cast<LONG>(kContentX + 16.0), static_cast<LONG>(kPanelY + 232.0),
+        static_cast<LONG>(kContentX + kContentWidth - 16.0), static_cast<LONG>(kPanelY + 236.0)};
+    d.preset_compact_rect = RECT{
+        static_cast<LONG>(kContentX + 16.0), static_cast<LONG>(kPanelY + 269.0),
+        static_cast<LONG>(kContentX + 103.0), static_cast<LONG>(kPanelY + 298.0)};
+    d.preset_standard_rect = RECT{
+        static_cast<LONG>(kContentX + 111.0), static_cast<LONG>(kPanelY + 269.0),
+        static_cast<LONG>(kContentX + 184.0), static_cast<LONG>(kPanelY + 298.0)};
+    d.preview_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 325.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 437.0)};
+    d.preview_meta_rect = RECT{
+        d.preview_rect.left + 17, d.preview_rect.top + 16,
+        d.preview_rect.right - 17, d.preview_rect.top + 30};
+    d.preview_dot_rect = RECT{
+        d.preview_rect.left + 17, d.preview_rect.top + 22,
+        d.preview_rect.left + 21, d.preview_rect.top + 26};
+    d.language_card_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 437.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 560.0)};
+    d.ui_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 451.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 485.0)};
+
+    // 字幕页：三行选项卡与下方最近通道预览。
+    d.lyrics_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 182.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 216.0)};
+    d.bottom_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 243.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 277.0)};
+    d.order_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 170.0), static_cast<LONG>(kPanelY + 304.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 338.0)};
+
+    d.reset_page_rect = RECT{
+        static_cast<LONG>(kPanelX + kPanelWidth - 248.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),
+        static_cast<LONG>(kPanelX + kPanelWidth - 174.0), static_cast<LONG>(kPanelY + kPanelHeight - 14.0)};
+    d.reset_all_rect = RECT{
+        static_cast<LONG>(kPanelX + kPanelWidth - 166.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),
+        static_cast<LONG>(kPanelX + kPanelWidth - 14.0), static_cast<LONG>(kPanelY + kPanelHeight - 14.0)};
+    d.preview_meta_visible = true;
+    d.preview_chinese_font_size = 21.0;
+    d.preview_english_font_size = 10.0;
+    d.preview_meta_font_size = 9.0;
+}
 
 bool create_settings_window(SettingsControl& control) {
     control.ui.reset(new UiResources());
@@ -821,34 +963,41 @@ bool create_settings_window(SettingsControl& control) {
     const int screen_height = GetSystemMetrics(SM_CYSCREEN);
     const int width = std::clamp(screen_width, 820, 1600);
     const int height = std::clamp(screen_height, 720, 1000);
-    control.window = CreateWindowExW(
+    const HWND window = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         kWindowClass,
         L"LeonidaRadio Settings",
         WS_POPUP,
         0, 0, width, height,
         nullptr, nullptr, GetModuleHandleW(nullptr), &control);
-    if (control.window == nullptr) {
+    if (window == nullptr) {
         return false;
     }
-    SetLayeredWindowAttributes(control.window, 0, 255, LWA_ALPHA);
+    control.window.store(window, std::memory_order_release);
+    // 透明像素直接由 D2D 画布提供，不能使用整窗 LWA_ALPHA；
+    // 以颜色键让清屏透明区不显黑底，同时保留圆角/阴影的真实 alpha。
+    SetLayeredWindowAttributes(window, RGB(0, 0, 0), 0, LWA_COLORKEY);
     control.diagnostics.hotkey_registered = control.options.register_hotkey &&
         RegisterHotKey(
-            control.window,
+            window,
             kHotkeyId,
             kHotkeyModifiers,
             kHotkeyVirtualKey) != FALSE;
     if (!control.diagnostics.hotkey_registered && control.options.register_hotkey) {
-        control.last_error = "RegisterHotKey failed";
+        control.diagnostics.last_error = "RegisterHotKey failed";
     }
+    control.diagnostics.running = true;
     return true;
 }
 
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
-    auto* control = static_cast<SettingsControl*>(parameter);
-    if (control == nullptr) {
+    std::unique_ptr<std::shared_ptr<SettingsControl>> retained(
+        static_cast<std::shared_ptr<SettingsControl>*>(parameter));
+    if (retained == nullptr || *retained == nullptr) {
         return 0;
     }
+    std::shared_ptr<SettingsControl> owner = *retained;
+    SettingsControl* control = owner.get();
     bool created = false;
     try {
         created = create_settings_window(*control);
@@ -871,7 +1020,7 @@ DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
     }
     {
         std::lock_guard lock(control->mutex);
-        control->window = nullptr;
+        control->window.store(nullptr, std::memory_order_release);
         control->open = false;
         control->focused = false;
         control->capture_active = false;
@@ -886,33 +1035,72 @@ DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
     return 0;
 }
 
+void activate_settings_window(HWND window) noexcept {
+    const HWND foreground = GetForegroundWindow();
+    const DWORD foreground_thread = GetWindowThreadProcessId(foreground, nullptr);
+    const DWORD current_thread = GetCurrentThreadId();
+    bool attached = false;
+    if (foreground_thread != 0 && foreground_thread != current_thread) {
+        attached = AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
+    }
+    ShowWindow(window, SW_SHOWNORMAL);
+    SetWindowPos(
+        window, HWND_TOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(window);
+    // Windows 的前台锁会阻止后台进程直接抢焦点；一次合成的 Alt 键切换可解除该锁，
+    // 随后由真实 SetForegroundWindow 激活，不是伪造 focused 诊断。
+    INPUT keyboard[4]{};
+    for (int index = 0; index < 4; ++index) {
+        keyboard[index].type = INPUT_KEYBOARD;
+        keyboard[index].ki.wVk = VK_MENU;
+        keyboard[index].ki.dwFlags = index == 0 ? 0 : KEYEVENTF_KEYUP;
+    }
+    keyboard[0].ki.dwFlags = 0;
+    keyboard[1].ki.dwFlags = 0;
+    keyboard[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    keyboard[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    (void)SendInput(4, keyboard, sizeof(INPUT));
+    SetForegroundWindow(window);
+    SetFocus(window);
+    if (attached) {
+        AttachThreadInput(current_thread, foreground_thread, FALSE);
+    }
+}
+
 void request_window_open(SettingsControl* control) noexcept {
-    if (control == nullptr || control->window == nullptr) {
+    if (control == nullptr) {
+        return;
+    }
+    const HWND window = control->window.load(std::memory_order_acquire);
+    if (window == nullptr) {
         return;
     }
     {
         std::lock_guard lock(control->mutex);
         control->suppress_focus_loss = true;
         control->open = true;
-        control->focused = true;
+        control->focused = false;
         control->page = SettingsPage::appearance;
-        control->focused_control = "nav.0";
+        control->diagnostics.focused_control = "nav.0";
         control->preview_channel = PreviewChannel::lyrics;
         refresh_preview(*control);
         publish_locked(*control);
     }
-    const HWND window = control->window;
-    SetWindowPos(
-        window,
-        HWND_TOPMOST,
-        0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(window, nullptr, FALSE);
-    UpdateWindow(window);
+    // 真实取得前台与键盘焦点：弹出窗口不抢激活会让 Tab/Esc 无法工作。
+    activate_settings_window(window);
     {
         std::lock_guard lock(control->mutex);
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+        control->focused = GetGUIThreadInfo(thread, &info) != FALSE &&
+            info.hwndActive == window && info.hwndFocus == window;
         control->suppress_focus_loss = false;
+        publish_locked(*control);
     }
+    InvalidateRect(window, nullptr, FALSE);
+    UpdateWindow(window);
 }
 
 void request_window_close(SettingsControl* control, bool hidden) noexcept {
@@ -928,12 +1116,12 @@ void request_window_close(SettingsControl* control, bool hidden) noexcept {
         control->page = SettingsPage::appearance;
         publish_locked(*control);
     }
-    if (hidden && control->window != nullptr) {
-        if (GetCapture() == control->window) {
+    const HWND window = control->window.load(std::memory_order_acquire);
+    if (hidden && window != nullptr) {
+        if (GetCapture() == window) {
             ReleaseCapture();
         }
-        ShowWindow(control->window, SW_HIDE);
+        ShowWindow(window, SW_HIDE);
     }
 }
-
 }  // namespace leonidaradio::settings::detail

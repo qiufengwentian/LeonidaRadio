@@ -67,6 +67,12 @@ enum class SaveStatus : std::uint8_t {
     failed,
 };
 
+enum class HudApplyStatus : std::uint8_t {
+    not_configured = 0,
+    applied = 1,
+    rejected = 2,
+};
+
 [[nodiscard]] LoadStatus load_settings_file(
     const std::filesystem::path& path,
     SettingsState& out) noexcept;
@@ -91,13 +97,18 @@ struct SettingsDiagnostics {
     bool hotkey_registered = false;
     bool preview_chinese_visible = true;
     bool preview_english_visible = true;
+    bool preview_meta_visible = false;
     double preview_chinese_width = 0.0;
     double preview_english_width = 0.0;
+    double preview_chinese_font_size = 0.0;
+    double preview_english_font_size = 0.0;
+    double preview_meta_font_size = 0.0;
     std::wstring preview_first_text;
     std::wstring preview_second_text;
     std::string focused_control;
     std::string last_save_status;
     std::string last_error;
+    HudApplyStatus hud_apply_status = HudApplyStatus::not_configured;
     RECT panel_rect{};
     RECT spacing_track_rect{};
     std::array<RECT, 6> nav_rects{};
@@ -110,6 +121,11 @@ struct SettingsDiagnostics {
     RECT order_selector_rect{};
     RECT reset_page_rect{};
     RECT reset_all_rect{};
+    RECT spacing_card_rect{};
+    RECT preview_rect{};
+    RECT preview_meta_rect{};
+    RECT preview_dot_rect{};
+    RECT language_card_rect{};
     SettingsState state;
     leonidaradio::hud::HudScene hud_scene;
     leonidaradio::hud::OverlayError hud_start_error =
@@ -175,8 +191,8 @@ public:
     [[nodiscard]] bool wait_until_exited(std::uint32_t timeout_ms) noexcept;
 
 private:
-    explicit SettingsController(detail::SettingsControl* control) noexcept;
-    detail::SettingsControl* control_ = nullptr;
+    explicit SettingsController(std::shared_ptr<detail::SettingsControl> control) noexcept;
+    std::shared_ptr<detail::SettingsControl> control_;
 };
 
 }  // namespace leonidaradio::settings

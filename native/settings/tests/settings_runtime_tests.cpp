@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +33,15 @@ void check(bool condition, const char* expression, int line) {
 }
 
 #define CHECK(expression) check((expression), #expression, __LINE__)
+
+bool same_state_values(const SettingsState& left, const SettingsState& right) noexcept {
+    return left.schema_version == right.schema_version &&
+        left.ui_language == right.ui_language &&
+        left.han_spacing_percent == right.han_spacing_percent &&
+        left.lyrics_mode == right.lyrics_mode &&
+        left.bottom_caption_mode == right.bottom_caption_mode &&
+        left.bilingual_order == right.bilingual_order;
+}
 
 std::filesystem::path source_root() {
     const char* root = std::getenv("LEONIDARADIO_SOURCE_DIR");
@@ -709,7 +719,7 @@ void test_persistence_and_recovery_contract() {
 
 void test_focus_loss_and_escape_release_the_window() {
     HostWindow host;
-    CHECK(host.create(90, 60, 1280, 800));
+    CHECK(host.create(90, 60, 900, 700));
     if (host.hwnd == nullptr || !bring_to_foreground_best_effort(host.hwnd)) {
         environment_unsupported = true;
         return;
@@ -730,6 +740,62 @@ void test_focus_loss_and_escape_release_the_window() {
     HWND window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
     CHECK(window != nullptr);
     if (window != nullptr) {
+        // 打开即应取得键盘焦点，无需先点击窗口；Tab/Esc 直接送到焦点窗口。
+        const bool focus_ok = wait_until(1500, [&]() {
+            const auto state = controller->diagnostics();
+            return state.open && state.focused && GetForegroundWindow() == window;
+        });
+        if (!focus_ok) {
+            const auto dbg = controller->diagnostics();
+            std::fprintf(stderr, "FOCUSDBG open=%d focused=%d fg=%p window=%p visible=%d focusedcontrol=%s last_error=%s\n",
+                dbg.open ? 1 : 0, dbg.focused ? 1 : 0, (void*)GetForegroundWindow(), (void*)window,
+                IsWindowVisible(window) ? 1 : 0, dbg.focused_control.c_str(), dbg.last_error.c_str());
+            DWORD pid = 0; const DWORD tid = GetWindowThreadProcessId(window, &pid);
+            GUITHREADINFO gi{}; gi.cbSize = sizeof(gi);
+            const BOOL got = GetGUIThreadInfo(tid, &gi);
+            std::fprintf(stderr, "FOCUSDBG tid=%lu got=%d active=%p focus=%p capture=%p fgthread=%lu curthread=%lu\n",
+                tid, got, (void*)gi.hwndActive, (void*)gi.hwndFocus, (void*)gi.hwndCapture,
+                GetWindowThreadProcessId(GetForegroundWindow(), nullptr), GetCurrentThreadId());
+            wchar_t cls[128]{}; wchar_t title[256]{}; DWORD fpid=0;
+            const HWND fgw = GetForegroundWindow();
+            GetClassNameW(fgw, cls, 128); GetWindowTextW(fgw, title, 256); GetWindowThreadProcessId(fgw, &fpid);
+            std::fprintf(stderr, "FOCUSDBG fg_pid=%lu class=%ls title=%ls hostfg=%d\n", fpid, cls, title, GetForegroundWindow()==host.hwnd ? 1 : 0);
+            RECT wr{}; GetWindowRect(window, &wr);
+            std::fprintf(stderr, "FOCUSDBG window_rect=%ld,%ld,%ld,%ld style=%08lx exstyle=%08lx fg_ok=%d\n",
+                wr.left, wr.top, wr.right, wr.bottom,
+                (unsigned long)GetWindowLongPtrW(window, GWL_STYLE),
+                (unsigned long)GetWindowLongPtrW(window, GWL_EXSTYLE),
+                SetForegroundWindow(window) ? 1 : 0);
+            pump_messages(100);
+            std::fprintf(stderr, "FOCUSDBG after_set fg=%p focused=%d fg_pid=%lu\n",
+                (void*)GetForegroundWindow(), controller->diagnostics().focused ? 1 : 0,
+                GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+        }
+        CHECK(focus_ok);
+        DWORD settings_process = 0;
+        const DWORD settings_thread = GetWindowThreadProcessId(window, &settings_process);
+        GUITHREADINFO gui{};
+        gui.cbSize = sizeof(gui);
+        CHECK(settings_thread != 0 && settings_process == GetCurrentProcessId());
+        CHECK(GetGUIThreadInfo(settings_thread, &gui) != FALSE);
+        CHECK(gui.hwndFocus == window);
+
+        // 先验证 Esc 能收起，再重开验证 Tab 能切页且仍保持键盘焦点。
+        PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK(wait_until(1200, [&]() {
+            const auto state = controller->diagnostics();
+            return !state.open && !state.focused && !state.capture_active;
+        }));
+        CHECK(IsWindowVisible(window) == FALSE);
+        CHECK(controller->set_open(true));
+        CHECK(wait_until(1500, [&]() { return controller->diagnostics().open; }));
+        CHECK(wait_until(1500, [&]() { return GetForegroundWindow() == window; }));
+        PostMessageW(window, WM_KEYDOWN, VK_TAB, 0);
+        CHECK(wait_until(1500, [&]() {
+            const auto state = controller->diagnostics();
+            return state.page == SettingsPage::captions && state.focused_control == "nav.1";
+        }));
+
         PostMessageW(window, WM_ACTIVATE, WA_INACTIVE, 0);
         CHECK(wait_until(1200, [&]() {
             const auto state = controller->diagnostics();
@@ -738,7 +804,8 @@ void test_focus_loss_and_escape_release_the_window() {
         CHECK(IsWindowVisible(window) == FALSE);
 
         CHECK(controller->set_open(true));
-        CHECK(wait_until(1000, [&]() { return controller->diagnostics().open; }));
+        CHECK(wait_until(1500, [&]() { return controller->diagnostics().open; }));
+        CHECK(wait_until(1500, [&]() { return GetForegroundWindow() == window; }));
         PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
         CHECK(wait_until(1200, [&]() { return !controller->diagnostics().open; }));
         CHECK(GetCapture() == nullptr);
@@ -749,27 +816,422 @@ void test_focus_loss_and_escape_release_the_window() {
     }
 }
 
+// 界面语言不能改写字幕预览的语言模式；字幕与界面语言相互独立。
+void test_ui_language_does_not_change_caption_preview() {
+    FakeExistingHudSession session;
+    SettingsOptions options;
+    options.config_path = test_config(L"language-independent");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::bilingual));
+    CHECK(controller->set_bilingual_order(BilingualOrder::translation_first));
+    CHECK(controller->set_ui_language(UiLanguage::english));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.ui_language == UiLanguage::english &&
+               state.state.bottom_caption_mode == CaptionMode::bilingual &&
+               state.preview_chinese_visible && state.preview_english_visible &&
+               state.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。" &&
+               state.preview_second_text ==
+                   L"The coast road is clear. Meet me by the old diner.";
+    }));
+    CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_chinese_visible && state.preview_english_visible &&
+               state.preview_first_text ==
+                   L"The coast road is clear. Meet me by the old diner." &&
+               state.preview_second_text == L"海岸公路畅通，在旧餐馆旁会合。";
+    }));
+    CHECK(controller->select_page(SettingsPage::appearance));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.ui_language == UiLanguage::english &&
+               state.preview_chinese_visible && state.preview_english_visible;
+    }));
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::original));
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_english_visible && !state.preview_chinese_visible &&
+               state.preview_first_text ==
+                   L"The coast road is clear. Meet me by the old diner.";
+    }));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 全部恢复默认必须把预览通道也切回歌词并重绘，即使设置值已经是默认。
+void test_reset_all_refreshes_preview_channel() {
+    FakeExistingHudSession session;
+    SettingsOptions options;
+    options.config_path = test_config(L"reset-all-preview");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::original));
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::translation));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.bottom_caption_mode == CaptionMode::translation &&
+               state.preview_chinese_visible && !state.preview_english_visible &&
+               state.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。" &&
+               state.preview_second_text.empty();
+    }));
+    CHECK(controller->reset_all());
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.bottom_caption_mode == CaptionMode::translation &&
+               state.preview_chinese_visible && state.preview_english_visible &&
+               state.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。" &&
+               state.preview_second_text ==
+                   L"The coast road is clear. Meet me by the old diner.";
+    }));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 普通析构必须释放控制器、UI 资源与端口捕获；启动失败也不能留下持久引用。
+void test_controller_destruction_releases_owned_resources() {
+    auto token = std::make_shared<int>(42);
+    std::weak_ptr<int> watch = token;
+    SettingsOptions options;
+    options.config_path = test_config(L"lifecycle");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [token](const SettingsState&, leonidaradio::hud::HudScene&) {
+            return *token > 0;
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    // 释放测试自身对 options 端口的引用，只保留控制器内部副本，才能证明析构释放它。
+    options.hud_port.apply = nullptr;
+    if (controller) {
+        CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+        token.reset();
+        CHECK(!watch.expired());
+        // 不显式 request_stop/wait：析构本身必须完成线程退出和所有权释放。
+        controller.reset();
+        CHECK(watch.expired());
+        pump_messages(80);
+        CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+    } else {
+        token.reset();
+    }
+
+    auto failed_token = std::make_shared<int>(7);
+    std::weak_ptr<int> failed_watch = failed_token;
+    SettingsOptions failed_options;
+    failed_options.config_path = test_config(L"lifecycle-failed");
+    failed_options.font_path = font_path().parent_path() / L"missing-maple.ttf";
+    failed_options.register_hotkey = false;
+    failed_options.hud_port.apply =
+        [failed_token](const SettingsState&, leonidaradio::hud::HudScene&) {
+            return *failed_token > 0;
+        };
+    std::unique_ptr<SettingsController> failed;
+    CHECK(!SettingsController::start(failed_options, failed));
+    failed_options.hud_port.apply = nullptr;
+    failed_token.reset();
+    CHECK(failed == nullptr);
+    CHECK(failed_watch.expired());
+}
+
+// 透明叠层不能继续使用整窗常量 alpha，否则透明区会实显黑底。
+void test_settings_window_does_not_use_constant_alpha_layer() {
+    FakeExistingHudSession session;
+    SettingsOptions options;
+    options.config_path = test_config(L"transparent-layer");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    CHECK(window != nullptr);
+    if (window != nullptr) {
+        const LONG_PTR extended_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        CHECK((extended_style & WS_EX_LAYERED) != 0);
+        COLORREF key = 0;
+        BYTE alpha = 0;
+        DWORD flags = 0;
+        const BOOL constant_attributes =
+            GetLayeredWindowAttributes(window, &key, &alpha, &flags);
+        CHECK(!(constant_attributes != FALSE && (flags & LWA_ALPHA) != 0));
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 预览卡片沿用基准：内嵌预览样式、完整标题行与圆点，字体为 21/10px。
+void test_preview_card_geometry_matches_original_baseline() {
+    FakeExistingHudSession session;
+    SettingsOptions options;
+    options.config_path = test_config(L"preview-baseline");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_rect.right > state.preview_rect.left &&
+               state.preview_dot_rect.right > state.preview_dot_rect.left;
+    }));
+    SettingsDiagnostics state = controller->diagnostics();
+    CHECK(state.preview_meta_visible);
+    CHECK(std::abs(state.preview_chinese_font_size - 21.0) < 0.01);
+    CHECK(std::abs(state.preview_english_font_size - 10.0) < 0.01);
+    CHECK(std::abs(state.preview_meta_font_size - 9.0) < 0.01);
+    const LONG preview_width = state.preview_rect.right - state.preview_rect.left;
+    const LONG preview_height = state.preview_rect.bottom - state.preview_rect.top;
+    CHECK(preview_width >= 544 && preview_width <= 550);
+    CHECK(preview_height >= 111 && preview_height <= 115);
+    CHECK(state.preview_dot_rect.right - state.preview_dot_rect.left == 4);
+    CHECK(state.preview_dot_rect.bottom - state.preview_dot_rect.top == 4);
+    CHECK(state.preview_dot_rect.left >= state.preview_rect.left + 12);
+    CHECK(state.preview_dot_rect.left <= state.preview_rect.left + 22);
+    // 旧外观页顺序：间距卡 -> 预览卡 -> 界面语言/分辨率卡。
+    CHECK(state.spacing_track_rect.bottom < state.preview_rect.top);
+    CHECK(state.preview_rect.bottom < state.ui_selector_rect.top);
+    CHECK(state.preview_chinese_visible && state.preview_english_visible);
+    CHECK(state.preview_chinese_width > 0.0 && state.preview_english_width > 0.0);
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+
+// 公共边界回归：HUD 端口拒绝或抛异常后，同一设置值必须能再次送达并可重试。
+void test_hud_port_rejection_and_exception_allow_same_value_retry() {
+    const std::filesystem::path config = test_config(L"port-retry");
+    FakeExistingHudSession session;
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+
+    // 第一次拒绝：同值再次提交必须重新送达端口，接受后成为新的已应用状态。
+    session.accept = false;
+    CHECK(controller->set_han_spacing(-25));
+    CHECK(wait_until(1200, [&]() {
+        return controller->diagnostics().state.han_spacing_percent == -25;
+    }));
+    CHECK(controller->diagnostics().hud_update_count == 0);
+    {
+        std::lock_guard lock(session.mutex);
+        CHECK(session.states.size() == 1);
+        CHECK(session.states.back().han_spacing_percent == -25);
+    }
+    session.accept = true;
+    CHECK(controller->set_han_spacing(-25));
+    CHECK(wait_until(1500, [&]() {
+        const auto state = controller->diagnostics();
+        return state.hud_update_count == 1 && state.hud_scene.spacing_percent == -25;
+    }));
+    {
+        std::lock_guard lock(session.mutex);
+        CHECK(session.states.size() == 2);
+        CHECK(session.states.back().han_spacing_percent == -25);
+        CHECK(session.scenes.back().spacing_percent == -25);
+    }
+    CHECK(controller->diagnostics().last_error.empty());
+
+    // 端口抛异常：同样不能消耗状态，恢复同值提交应送达并清掉错误。
+    SettingsOptions throwing_options = options;
+    const std::filesystem::path throw_config = test_config(L"port-throw");
+    throwing_options.config_path = throw_config;
+    FakeExistingHudSession throwing_session;
+    std::atomic<int> calls{0};
+    std::atomic<bool> should_throw{true};
+    throwing_options.hud_port.apply =
+        [&](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            ++calls;
+            if (should_throw.load()) {
+                throw std::runtime_error("existing HUD session unavailable");
+            }
+            return throwing_session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> throwing;
+    CHECK(SettingsController::start(throwing_options, throwing));
+    if (throwing) {
+        CHECK(wait_until(2500, [&]() { return throwing->diagnostics().running; }));
+        CHECK(throwing->set_han_spacing(-30));
+        CHECK(wait_until(1200, [&]() {
+            return throwing->diagnostics().state.han_spacing_percent == -30;
+        }));
+        CHECK(calls.load() == 1);
+        CHECK(throwing->diagnostics().hud_update_count == 0);
+        CHECK(!throwing->diagnostics().last_error.empty());
+        should_throw.store(false);
+        CHECK(throwing->set_han_spacing(-30));
+        CHECK(wait_until(1500, [&]() {
+            const auto state = throwing->diagnostics();
+            return state.hud_update_count == 1 && state.hud_scene.spacing_percent == -30 &&
+                   state.last_error.empty();
+        }));
+        CHECK(calls.load() == 2);
+        throwing->request_stop();
+        CHECK(throwing->wait_until_exited(3000));
+        pump_messages(80);
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(80);
+}
+
+// 公共边界回归：外部线程并发修改不同字段时，不得互相覆盖或丢失保存。
+void test_concurrent_controller_updates_preserve_each_field() {
+    const std::filesystem::path config = test_config(L"concurrent");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.allow_warp_fallback = true;
+    CHECK(save_settings_file(config, default_settings()) == SaveStatus::saved);
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    constexpr int kRounds = 80;
+    std::atomic<bool> start_clock{false};
+    std::atomic<int> ready_threads{0};
+    std::atomic<int> rejected_calls{0};
+    const auto worker = [&](auto&& mutate) {
+        ++ready_threads;
+        while (!start_clock.load(std::memory_order_acquire)) {}
+        for (int index = 0; index < kRounds; ++index) {
+            if (!mutate(index)) {
+                ++rejected_calls;
+            }
+        }
+    };
+    std::thread spacing(worker, [&](int index) {
+        return controller->set_han_spacing(-50 + (index % 51));
+    });
+    std::thread language(worker, [&](int index) {
+        return controller->set_ui_language(
+            index % 2 == 0 ? UiLanguage::english : UiLanguage::traditional_chinese);
+    });
+    std::thread caption(worker, [&](int index) {
+        return controller->set_lyrics_mode(
+            index % 2 == 0 ? CaptionMode::original : CaptionMode::translation);
+    });
+    while (ready_threads.load() < 3) {
+        Sleep(1);
+    }
+    start_clock.store(true, std::memory_order_release);
+    spacing.join();
+    language.join();
+    caption.join();
+    CHECK(rejected_calls.load() == 0);
+    const SettingsState state = controller->state();
+    // 三个线程各写自己的字段，最终每个字段都必须是该线程最后一次写入的值。
+    CHECK(state.han_spacing_percent == -50 + ((kRounds - 1) % 51));
+    CHECK(state.ui_language == ((kRounds - 1) % 2 == 0 ? UiLanguage::english : UiLanguage::traditional_chinese));
+    CHECK(state.lyrics_mode == ((kRounds - 1) % 2 == 0 ? CaptionMode::original : CaptionMode::translation));
+    CHECK(state.bottom_caption_mode == CaptionMode::translation);
+    CHECK(state.bilingual_order == BilingualOrder::translation_first);
+    // 磁盘最终内容必须与内存一致，否则重启会读回被覆盖的旧字段。
+    SettingsState persisted;
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(same_state_values(persisted, state));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(80);
+}
+
 }  // namespace
 
-int main() {
-    test_defaults_and_spacing_endpoints();
-    test_persistence_and_recovery_contract();
-    test_hotkey_controls_live_hud_autosave_and_restart();
-    test_caption_mode_and_order_drive_hud_and_preview();
-    test_external_hud_port_applies_settings_without_owning_overlay();
-    test_focus_loss_and_escape_release_the_window();
+int main(int argc, char** argv) {
+    const std::string only = argc > 1 ? argv[1] : "all";
+    std::fprintf(stderr, "RUN %s\n", only.c_str());
+    if (only == "defaults") test_defaults_and_spacing_endpoints();
+    else if (only == "persistence") test_persistence_and_recovery_contract();
+    else if (only == "hotkey") test_hotkey_controls_live_hud_autosave_and_restart();
+    else if (only == "captions") test_caption_mode_and_order_drive_hud_and_preview();
+    else if (only == "port") test_external_hud_port_applies_settings_without_owning_overlay();
+    else if (only == "language") test_ui_language_does_not_change_caption_preview();
+    else if (only == "resetall") test_reset_all_refreshes_preview_channel();
+    else if (only == "lifecycle") test_controller_destruction_releases_owned_resources();
+    else if (only == "transparent") test_settings_window_does_not_use_constant_alpha_layer();
+    else if (only == "focus") test_focus_loss_and_escape_release_the_window();
+    else if (only == "preview") test_preview_card_geometry_matches_original_baseline();
+    else if (only == "retry") test_hud_port_rejection_and_exception_allow_same_value_retry();
+    else if (only == "concurrent") test_concurrent_controller_updates_preserve_each_field();
+    else {
+        test_defaults_and_spacing_endpoints();
+        test_persistence_and_recovery_contract();
+        test_hotkey_controls_live_hud_autosave_and_restart();
+        test_caption_mode_and_order_drive_hud_and_preview();
+        test_external_hud_port_applies_settings_without_owning_overlay();
+        test_ui_language_does_not_change_caption_preview();
+        test_reset_all_refreshes_preview_channel();
+        test_controller_destruction_releases_owned_resources();
+        test_settings_window_does_not_use_constant_alpha_layer();
+        test_hud_port_rejection_and_exception_allow_same_value_retry();
+        test_concurrent_controller_updates_preserve_each_field();
+        test_focus_loss_and_escape_release_the_window();
+        test_preview_card_geometry_matches_original_baseline();
+    }
     if (failures != 0) {
         std::fprintf(stderr, "%d settings runtime test checks failed\n", failures);
         return 1;
     }
     if (environment_unsupported) {
-        std::fprintf(stderr, "Environment does not allow foreground window and SendInput checks.\n");
+        std::fprintf(stderr, "Environment unsupported for this desktop session.\n");
         return 77;
     }
     if (hotkey_injected) {
-        std::fprintf(
-            stderr,
-            "Hotkey input path used WM_HOTKEY injection because RegisterHotKey was unavailable.\n");
+        std::fprintf(stderr, "Hotkey input path used WM_HOTKEY injection because RegisterHotKey was unavailable.\n");
     }
     std::puts("Settings runtime tests passed.");
     return 0;

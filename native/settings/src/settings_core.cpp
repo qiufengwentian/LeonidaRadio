@@ -49,7 +49,6 @@ PreviewLines preview_for(
     SettingsPage page,
     PreviewChannel preview_channel) noexcept {
     PreviewLines result;
-    const bool english_ui = state.ui_language == UiLanguage::english;
     CaptionMode mode = state.lyrics_mode;
     if (page == SettingsPage::appearance) {
         mode = CaptionMode::bilingual;
@@ -60,10 +59,6 @@ PreviewLines preview_for(
     }
     bool show_chinese = mode != CaptionMode::original;
     bool show_english = mode != CaptionMode::translation;
-    if (english_ui) {
-        show_chinese = false;
-        show_english = true;
-    }
     result.chinese_visible = show_chinese;
     result.english_visible = show_english;
     const bool chinese_first =
@@ -84,60 +79,114 @@ void apply_state_locked(
     const SettingsState& requested,
     bool persist) {
     const SettingsState state = sanitize(requested);
+    const bool snapshot_changed = !same_state(state, control.state_snapshot);
     const bool changed = !same_state(state, control.applied_state);
     control.state_snapshot = state;
+    if (snapshot_changed) {
+        control.diagnostics.state_revision += 1;
+    }
+    bool has_port = false;
+    if (control.hud != nullptr) {
+        has_port = true;
+    } else if (control.options.hud_port.apply) {
+        has_port = true;
+    }
     if (changed) {
-        control.applied_state = state;
-        control.state_revision += 1;
+        bool accepted = false;
+        HudScene applied_scene;
         if (control.hud != nullptr) {
-            control.diagnostics.hud_scene =
-                make_hud_scene(state, control.options.font_path);
-            if (control.hud->set_scene(control.diagnostics.hud_scene)) {
-                control.hud_update_count += 1;
+            applied_scene = make_hud_scene(state, control.options.font_path);
+            try {
+                accepted = control.hud->set_scene(applied_scene);
+            } catch (...) {
+                accepted = false;
             }
         } else if (control.options.hud_port.apply) {
             // 端口模式：由现有唯一 HUD 会话把设置写入真实场景与字幕状态。
-            bool accepted = false;
-            HudScene applied_scene;
             try {
                 accepted = control.options.hud_port.apply(state, applied_scene);
             } catch (...) {
                 accepted = false;
-                control.last_error = "HUD settings port rejected state";
-            }
-            if (accepted) {
-                control.diagnostics.hud_scene = std::move(applied_scene);
-                control.last_error.clear();
-                control.hud_update_count += 1;
-            } else if (control.last_error.empty()) {
-                control.last_error = "HUD settings port rejected state";
             }
         }
-        refresh_preview(control);
+        if (accepted) {
+            // 只有端口/宿主实际接受后，才推进“已应用”状态并允许后续同值短路。
+            control.applied_state = state;
+            control.diagnostics.hud_scene = std::move(applied_scene);
+            control.diagnostics.hud_update_count += 1;
+            control.diagnostics.hud_apply_status = HudApplyStatus::applied;
+            control.diagnostics.last_error.clear();
+        } else if (has_port) {
+            control.diagnostics.hud_apply_status = HudApplyStatus::rejected;
+            control.diagnostics.last_error = "HUD settings port rejected state";
+        }
+    } else if (has_port) {
+        // 设置值已回到上次实际接受的状态，界面不再是失败待重试状态。
+        control.diagnostics.hud_apply_status = HudApplyStatus::applied;
+        if (control.diagnostics.last_error == "HUD settings port rejected state") {
+            control.diagnostics.last_error.clear();
+        }
     }
+    // 无论设置值是否变化，预览通道/页面切换都必须重绘预览。
+    refresh_preview(control);
     if (persist) {
         const SaveStatus saved =
             save_settings_file(control.options.config_path, state);
         if (saved == SaveStatus::failed) {
-            control.autosave_failures += 1;
-            control.last_save_status = "failed";
+            control.diagnostics.autosave_failures += 1;
+            control.diagnostics.last_save_status = "failed";
         } else if (saved == SaveStatus::saved) {
-            control.save_count += 1;
-            control.last_save_status = "saved";
+            control.diagnostics.save_count += 1;
+            control.diagnostics.last_save_status = "saved";
         } else {
-            control.last_save_status = "unchanged";
+            control.diagnostics.last_save_status = "unchanged";
         }
     }
     publish_locked(control);
 }
 
 void invalidate_window(SettingsControl& control) noexcept {
-    if (control.window != nullptr) {
-        InvalidateRect(control.window, nullptr, FALSE);
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
     }
 }
 
+
 }  // namespace
+
+void stop_owned_overlay(std::unique_ptr<HudOverlay>& overlay) noexcept {
+    if (overlay == nullptr) {
+        return;
+    }
+    overlay->request_stop();
+    (void)overlay->wait_until_exited(5000);
+}
+
+bool wait_ui_thread(SettingsControl& control, std::uint32_t timeout_ms) noexcept {
+    const HANDLE thread = control.ui_thread;
+    if (thread == nullptr) {
+        return true;
+    }
+    if (WaitForSingleObject(thread, timeout_ms) != WAIT_OBJECT_0) {
+        return false;
+    }
+    CloseHandle(thread);
+    control.ui_thread = nullptr;
+    return true;
+}
+
+bool shutdown_ui_thread(SettingsControl& control, std::uint32_t timeout_ms) noexcept {
+    {
+        std::lock_guard lock(control.mutex);
+        control.shutting_down = true;
+    }
+    if (const HWND window = control.window.load(std::memory_order_acquire); window != nullptr) {
+        (void)PostMessageW(window, kMessageStop, 0, 0);
+    }
+    return wait_ui_thread(control, timeout_ms);
+}
+
 
 bool same_state(
     const SettingsState& left,
@@ -206,14 +255,6 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.page = control.page;
     diag.focused = control.focused;
     diag.capture_active = control.capture_active;
-    diag.focused_control = control.focused_control;
-    diag.state_revision = control.state_revision;
-    diag.save_count = control.save_count;
-    diag.hud_update_count = control.hud_update_count;
-    diag.reset_count = control.reset_count;
-    diag.autosave_failures = control.autosave_failures;
-    diag.last_save_status = control.last_save_status;
-    diag.last_error = control.last_error;
     diag.state = control.state_snapshot;
 }
 
@@ -227,10 +268,14 @@ void refresh_preview(SettingsControl& control) {
     control.diagnostics.preview_second_text = preview.second;
     control.diagnostics.preview_chinese_visible = preview.chinese_visible;
     control.diagnostics.preview_english_visible = preview.english_visible;
+    control.diagnostics.preview_meta_visible = true;
+    control.diagnostics.preview_chinese_font_size = 21.0;
+    control.diagnostics.preview_english_font_size = 10.0;
+    control.diagnostics.preview_meta_font_size = 9.0;
     if (preview.chinese_visible) {
         control.preview_chinese = control.layouts->layout_line(
             kPreviewChinese,
-            {.font_size = 31.5,
+            {.font_size = 21.0,
              .spacing_percent = control.state_snapshot.han_spacing_percent});
         control.diagnostics.preview_chinese_width =
             control.preview_chinese != nullptr ? control.preview_chinese->width : 0.0;
@@ -241,7 +286,7 @@ void refresh_preview(SettingsControl& control) {
     if (preview.english_visible) {
         control.preview_english = control.layouts->layout_line(
             kPreviewEnglish,
-            {.font_size = 15.0,
+            {.font_size = 10.0,
              .spacing_percent = control.state_snapshot.han_spacing_percent});
         control.diagnostics.preview_english_width =
             control.preview_english != nullptr ? control.preview_english->width : 0.0;
@@ -254,17 +299,25 @@ void refresh_preview(SettingsControl& control) {
     control.diagnostics.preview_cache_hits = stats.cache_hits;
 }
 
-void update_state(
+void apply_mutation(
     SettingsControl& control,
-    const SettingsState& requested,
+    const std::function<void(SettingsState&)>& mutate,
+    SettingsPage preview_page,
+    std::optional<PreviewChannel> preview_channel,
     bool persist) noexcept {
     try {
         std::lock_guard lock(control.mutex);
-        apply_state_locked(control, requested, persist);
+        SettingsState state = control.state_snapshot;
+        mutate(state);
+        if (preview_channel.has_value() &&
+            control.page == preview_page) {
+            control.preview_channel = *preview_channel;
+        }
+        apply_state_locked(control, state, persist);
     } catch (...) {
         std::lock_guard lock(control.mutex);
-        control.last_error = "settings state update failed";
-        control.autosave_failures += 1;
+        control.diagnostics.last_error = "settings state update failed";
+        control.diagnostics.autosave_failures += 1;
         publish_locked(control);
     }
     invalidate_window(control);
@@ -274,8 +327,9 @@ void select_page(SettingsControl& control, SettingsPage page) noexcept {
     {
         std::lock_guard lock(control.mutex);
         control.page = page;
-        control.focused_control =
+        control.diagnostics.focused_control =
             "nav." + std::to_string(static_cast<int>(page));
+        layout_rects(control);
         refresh_preview(control);
         publish_locked(control);
     }
@@ -283,55 +337,72 @@ void select_page(SettingsControl& control, SettingsPage page) noexcept {
 }
 
 void reset_page_state(SettingsControl& control, SettingsPage page) noexcept {
-    const SettingsState current = [&]() {
+    try {
         std::lock_guard lock(control.mutex);
-        return control.state_snapshot;
-    }();
-    SettingsState state = current;
-    const SettingsState defaults = default_settings();
-    if (page == SettingsPage::appearance) {
-        state.han_spacing_percent = defaults.han_spacing_percent;
-        state.ui_language = defaults.ui_language;
-    } else if (page == SettingsPage::captions) {
-        state.lyrics_mode = defaults.lyrics_mode;
-        state.bottom_caption_mode = defaults.bottom_caption_mode;
-        state.bilingual_order = defaults.bilingual_order;
-    }
-    update_state(control, state, true);
-    {
+        SettingsState state = control.state_snapshot;
+        const SettingsState defaults = default_settings();
+        if (page == SettingsPage::appearance) {
+            state.han_spacing_percent = defaults.han_spacing_percent;
+            state.ui_language = defaults.ui_language;
+        } else if (page == SettingsPage::captions) {
+            state.lyrics_mode = defaults.lyrics_mode;
+            state.bottom_caption_mode = defaults.bottom_caption_mode;
+            state.bilingual_order = defaults.bilingual_order;
+            control.preview_channel = PreviewChannel::lyrics;
+        }
+        control.diagnostics.reset_count += 1;
+        apply_state_locked(control, state, true);
+    } catch (...) {
         std::lock_guard lock(control.mutex);
-        control.reset_count += 1;
+        control.diagnostics.last_error = "settings reset failed";
         publish_locked(control);
     }
+    invalidate_window(control);
 }
 
 void reset_all_state(SettingsControl& control) noexcept {
-    {
+    try {
         std::lock_guard lock(control.mutex);
         control.preview_channel = PreviewChannel::lyrics;
-    }
-    update_state(control, default_settings(), true);
-    {
+        control.diagnostics.reset_count += 1;
+        apply_state_locked(control, default_settings(), true);
+    } catch (...) {
         std::lock_guard lock(control.mutex);
-        control.reset_count += 1;
+        control.diagnostics.last_error = "settings reset failed";
         publish_locked(control);
     }
+    invalidate_window(control);
 }
 
 }  // namespace detail
 
 using namespace leonidaradio::hud;
 
+detail::SettingsControl::~SettingsControl() {
+    if (ui_thread != nullptr) {
+        // 析构只在调用方已经证明 UI 线程退出后发生；安全关闭遗留句柄。
+        CloseHandle(ui_thread);
+        ui_thread = nullptr;
+    }
+    if (ready_event != nullptr) {
+        CloseHandle(ready_event);
+        ready_event = nullptr;
+    }
+}
+
 bool detail::has_external_hud(const detail::SettingsControl& control) noexcept {
     return static_cast<bool>(control.options.hud_port.apply);
 }
 
-SettingsController::SettingsController(detail::SettingsControl* control) noexcept
-    : control_(control) {}
+SettingsController::SettingsController(
+    std::shared_ptr<detail::SettingsControl> control) noexcept
+    : control_(std::move(control)) {}
 
 SettingsController::~SettingsController() {
     request_stop();
     (void)wait_until_exited(5000);
+    // 有界等待超时时控制块由 UI 线程最后释放；线程已退出时在此同步释放全部资源。
+    control_.reset();
 }
 
 bool SettingsController::start(
@@ -342,7 +413,7 @@ bool SettingsController::start(
         return false;
     }
     try {
-        auto control = std::make_unique<detail::SettingsControl>();
+        auto control = std::make_shared<detail::SettingsControl>();
         control->options = options;
         control->diagnostics.load_status =
             load_settings_file(options.config_path, control->state_snapshot);
@@ -377,73 +448,58 @@ bool SettingsController::start(
                 control->hud,
                 5000);
             if (control->diagnostics.hud_start_error != OverlayError::none) {
-                control->last_error = "HUD overlay start failed";
+                control->diagnostics.last_error = "HUD overlay start failed";
             }
         } else {
             // 生产模式不创建第二个 HUD 所有者；初始状态由外部会话按自身节奏应用。
             control->diagnostics.hud_start_error = OverlayError::none;
         }
 
-        control->diagnostics.running = true;
         {
             std::lock_guard lock(control->mutex);
+            detail::layout_rects(*control);
             detail::refresh_preview(*control);
             detail::publish_locked(*control);
         }
         control->ready_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (control->ready_event == nullptr) {
-            control->diagnostics.running = false;
-            if (control->hud != nullptr) {
-                control->hud->request_stop();
-                (void)control->hud->wait_until_exited(5000);
-                control->hud.reset();
-            }
+            detail::stop_owned_overlay(control->hud);
             return false;
         }
-        detail::SettingsControl* raw = control.get();
+        auto* thread_reference = new std::shared_ptr<detail::SettingsControl>(control);
         control->ui_thread = CreateThread(
             nullptr,
             0,
             &detail::settings_ui_thread,
-            raw,
+            thread_reference,
             0,
             nullptr);
         if (control->ui_thread == nullptr) {
-            control->diagnostics.running = false;
-            if (control->hud != nullptr) {
-                control->hud->request_stop();
-                (void)control->hud->wait_until_exited(5000);
-                control->hud.reset();
-            }
+            delete thread_reference;
+            detail::stop_owned_overlay(control->hud);
             return false;
         }
         const DWORD wait = WaitForSingleObject(control->ready_event, 5000);
         bool window_ready = false;
         {
             std::lock_guard lock(control->mutex);
-            window_ready = control->window != nullptr && control->diagnostics.running;
+            window_ready = control->window.load(std::memory_order_acquire) != nullptr &&
+                control->diagnostics.running;
         }
         if (wait != WAIT_OBJECT_0 || !window_ready) {
-            if (control->window != nullptr) {
-                (void)PostMessageW(control->window, detail::kMessageStop, 0, 0);
+            const bool exited = detail::shutdown_ui_thread(*control, 5000);
+            if (exited) {
+                detail::stop_owned_overlay(control->hud);
+                return false;
             }
-            if (control->ui_thread != nullptr) {
-                (void)WaitForSingleObject(control->ui_thread, 5000);
-                CloseHandle(control->ui_thread);
-                control->ui_thread = nullptr;
-            }
-            if (control->hud != nullptr) {
-                control->hud->request_stop();
-                (void)control->hud->wait_until_exited(5000);
-                control->hud.reset();
-            }
+            // UI 线程仍未退出：线程持有最后一个 shared_ptr，退出时自行释放。
             return false;
         }
         {
             std::lock_guard lock(control->mutex);
             detail::publish_locked(*control);
         }
-        out.reset(new (std::nothrow) SettingsController(control.release()));
+        out.reset(new (std::nothrow) SettingsController(control));
         if (out == nullptr) {
             return false;
         }
@@ -498,11 +554,12 @@ bool SettingsController::set_open(bool open) noexcept {
     if (control_ == nullptr) {
         return false;
     }
-    if (control_->window == nullptr) {
+    const HWND window = control_->window.load(std::memory_order_acquire);
+    if (window == nullptr) {
         return false;
     }
     return PostMessageW(
-        control_->window,
+        window,
         open ? detail::kMessageOpen : detail::kMessageClose,
         0,
         0) != FALSE;
@@ -520,9 +577,12 @@ bool SettingsController::set_han_spacing(int percent) noexcept {
     if (control_ == nullptr || percent < -50 || percent > 0) {
         return false;
     }
-    SettingsState state = this->state();
-    state.han_spacing_percent = percent;
-    detail::update_state(*control_, state, true);
+    detail::apply_mutation(
+        *control_,
+        [percent](SettingsState& state) { state.han_spacing_percent = percent; },
+        SettingsPage::appearance,
+        std::nullopt,
+        true);
     return true;
 }
 
@@ -532,9 +592,12 @@ bool SettingsController::set_ui_language(UiLanguage language) noexcept {
         language > UiLanguage::english) {
         return false;
     }
-    SettingsState state = this->state();
-    state.ui_language = language;
-    detail::update_state(*control_, state, true);
+    detail::apply_mutation(
+        *control_,
+        [language](SettingsState& state) { state.ui_language = language; },
+        SettingsPage::appearance,
+        std::nullopt,
+        true);
     return true;
 }
 
@@ -544,15 +607,12 @@ bool SettingsController::set_lyrics_mode(CaptionMode mode) noexcept {
         mode > CaptionMode::translation) {
         return false;
     }
-    SettingsState state = this->state();
-    state.lyrics_mode = mode;
-    {
-        std::lock_guard lock(control_->mutex);
-        if (control_->page == SettingsPage::captions) {
-            control_->preview_channel = detail::PreviewChannel::lyrics;
-        }
-    }
-    detail::update_state(*control_, state, true);
+    detail::apply_mutation(
+        *control_,
+        [mode](SettingsState& state) { state.lyrics_mode = mode; },
+        SettingsPage::captions,
+        detail::PreviewChannel::lyrics,
+        true);
     return true;
 }
 
@@ -562,15 +622,12 @@ bool SettingsController::set_bottom_caption_mode(CaptionMode mode) noexcept {
         mode > CaptionMode::translation) {
         return false;
     }
-    SettingsState state = this->state();
-    state.bottom_caption_mode = mode;
-    {
-        std::lock_guard lock(control_->mutex);
-        if (control_->page == SettingsPage::captions) {
-            control_->preview_channel = detail::PreviewChannel::bottom_caption;
-        }
-    }
-    detail::update_state(*control_, state, true);
+    detail::apply_mutation(
+        *control_,
+        [mode](SettingsState& state) { state.bottom_caption_mode = mode; },
+        SettingsPage::captions,
+        detail::PreviewChannel::bottom_caption,
+        true);
     return true;
 }
 
@@ -580,9 +637,12 @@ bool SettingsController::set_bilingual_order(BilingualOrder order) noexcept {
         order > BilingualOrder::original_first) {
         return false;
     }
-    SettingsState state = this->state();
-    state.bilingual_order = order;
-    detail::update_state(*control_, state, true);
+    detail::apply_mutation(
+        *control_,
+        [order](SettingsState& state) { state.bilingual_order = order; },
+        SettingsPage::captions,
+        std::nullopt,
+        true);
     return true;
 }
 
@@ -606,9 +666,12 @@ void SettingsController::request_stop() noexcept {
     if (control_ == nullptr) {
         return;
     }
-    if (control_->window != nullptr) {
-        (void)PostMessageW(
-            control_->window, detail::kMessageStop, 0, 0);
+    {
+        std::lock_guard lock(control_->mutex);
+        control_->shutting_down = true;
+    }
+    if (const HWND window = control_->window.load(std::memory_order_acquire); window != nullptr) {
+        (void)PostMessageW(window, detail::kMessageStop, 0, 0);
     }
 }
 
@@ -617,22 +680,13 @@ bool SettingsController::wait_until_exited(
     if (control_ == nullptr) {
         return true;
     }
-    if (control_->ui_thread != nullptr) {
-        const DWORD wait = WaitForSingleObject(control_->ui_thread, timeout_ms);
-        if (wait != WAIT_OBJECT_0) {
-            return false;
-        }
-        CloseHandle(control_->ui_thread);
-        control_->ui_thread = nullptr;
+    if (!detail::wait_ui_thread(*control_, timeout_ms)) {
+        return false;
     }
     if (control_->hud != nullptr && !detail::has_external_hud(*control_)) {
         control_->hud->request_stop();
         (void)control_->hud->wait_until_exited(5000);
         control_->hud.reset();
-    }
-    if (control_->ready_event != nullptr) {
-        CloseHandle(control_->ready_event);
-        control_->ready_event = nullptr;
     }
     return true;
 }
