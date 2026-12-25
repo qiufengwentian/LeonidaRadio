@@ -449,12 +449,13 @@ RenderOutcome NativeTextRenderer::draw_glyph_runs(
     }
     target->SetTarget(glyphs.Get());
     target->BeginDraw();
-    // Only the full-coverage glyph alpha feeds the shadow effects. The Demo
-    // shadow colors are independent of text color and line opacity, which
-    // apply only to the actual text copy drawn directly afterward.
+    // Shadow colors carry their own alpha. Standard scenes fade the whole
+    // line, shadow included, while the radio caption's second-layer shadow
+    // keeps its own opacity independent of the text line.
+    const double shadow_opacity = shadow.second_enabled ? 1.0 : opacity;
     bool recorded = false;
     recorded = record_glyph_runs(
-        target, layout, origin_x, origin_y, 0xFFFFFFFFu, 1.0);
+        target, layout, origin_x, origin_y, 0xFFFFFFFFu, shadow_opacity);
     const HRESULT recorded_result = target->EndDraw();
     const HRESULT close_result = glyphs->Close();
     target->SetTarget(previous_target.Get());

@@ -585,6 +585,69 @@ void test_radio_caption_second_line_shadows_keep_their_own_opacity() {
     CHECK(max_delta <= 1);
 }
 
+void test_standard_scene_fades_text_and_shadow_together() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    const char* root = std::getenv("LEONIDARADIO_SOURCE_DIR");
+    const auto font_file = std::filesystem::path(root != nullptr ? root : ".") /
+                           "demos" / "hud" / "Maple.ttf";
+    const auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    const auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    leonidaradio::hud::HudScene scene;
+    scene.font_path = font_file.wstring();
+    scene.style = leonidaradio::hud::HudSceneStyle::standard;
+    scene.lines = {
+        {.text = L"让海风陪你走完这一段",
+         .design_font_size = 25.0,
+         .design_baseline_y = 904.0,
+         .color = 0xFFFFFEF5u,
+         .opacity = 1.0},
+    };
+    const auto opaque = renderer->render_scene_offscreen(*cache, scene, 1920, 1080);
+    CHECK(!opaque.premultiplied_bgra.empty());
+    const auto opaque_stats = analyze(opaque);
+    CHECK(opaque_stats.premultiplied_violations == 0);
+    CHECK(opaque_stats.max_alpha >= 240u);
+    CHECK(opaque_stats.max_y > 900u);
+
+    scene.lines[0].opacity = 0.31;
+    const auto translucent = renderer->render_scene_offscreen(*cache, scene, 1920, 1080);
+    CHECK(translucent.premultiplied_bgra.size() == opaque.premultiplied_bgra.size());
+    const auto translucent_stats = analyze(translucent);
+    CHECK(translucent_stats.premultiplied_violations == 0);
+    CHECK(translucent_stats.max_alpha > 40u);
+    CHECK(translucent_stats.max_alpha < 120u);
+    std::uint32_t max_alpha_ratio = 0;
+    for (std::size_t index = 0; index < opaque.premultiplied_bgra.size(); index += 4) {
+        const std::uint32_t opaque_pixel_alpha = opaque.premultiplied_bgra[index + 3];
+        const std::uint32_t translucent_pixel_alpha = translucent.premultiplied_bgra[index + 3];
+        CHECK(translucent_pixel_alpha <= opaque_pixel_alpha);
+        if (opaque_pixel_alpha >= 100u) {
+            max_alpha_ratio = std::max(
+                max_alpha_ratio,
+                (translucent_pixel_alpha * 100u + opaque_pixel_alpha - 1u) /
+                    opaque_pixel_alpha);
+        }
+    }
+    std::fprintf(stderr,
+        "standard fade: opaque max_alpha=%u translucent max_alpha=%u max_alpha_ratio=%u%%\n",
+        opaque_stats.max_alpha, translucent_stats.max_alpha, max_alpha_ratio);
+    CHECK(max_alpha_ratio <= 40u);
+
+    scene.lines[0].opacity = 0.0;
+    const auto invisible = renderer->render_scene_offscreen(*cache, scene, 1920, 1080);
+    std::uint64_t visible_pixels = 0;
+    for (std::size_t index = 3; index < invisible.premultiplied_bgra.size(); index += 4) {
+        if (invisible.premultiplied_bgra[index] != 0) {
+            ++visible_pixels;
+        }
+    }
+    CHECK(visible_pixels == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -605,6 +668,7 @@ int main() {
     test_font_size_and_spacing_change_the_native_pixels();
     test_radio_caption_scene_paints_the_demo_caption_box_through_the_normal_entry();
     test_radio_caption_second_line_shadows_keep_their_own_opacity();
+    test_standard_scene_fades_text_and_shadow_together();
     CoUninitialize();
     if (failures != 0) {
         std::fprintf(stderr, "%d render test checks failed\n", failures);
