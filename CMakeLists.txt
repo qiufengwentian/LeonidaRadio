@@ -76,6 +76,8 @@ if(BUILD_TESTING)
       duplicate-load
       unload-before-first-tick
       initialization-failure
+      worker-start-failure
+      reload-with-blocked-host-log
       bounded-reload-log
       reload-resource-cleanup
       log-contention

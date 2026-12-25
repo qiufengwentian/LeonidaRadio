@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
@@ -17,7 +18,6 @@ namespace {
 namespace fs = std::filesystem;
 constexpr uint64_t kMaxLifecycleLogBytes = 1024u * 1024u;
 constexpr double kMaxUnloadHandlerMs = 50.0;
-constexpr DWORD kSlowHostLogMs = 120;
 constexpr DWORD kMutexLeaseMs = 120;
 constexpr DWORD kMutexContentionHoldMs = 240;
 constexpr ULONGLONG kInitAppendBudgetMs = 750;
@@ -67,6 +67,41 @@ InstallPaths prepare_install(const std::wstring& scenario, const fs::path& sourc
     fs::copy_file(source_plugin, paths.plugin, fs::copy_options::overwrite_existing, error);
     CHECK(!error);
     paths.companion = paths.install_dir / L"LeonidaRadio";
+    paths.log_file = paths.companion / L"logs" / L"leonidaradio.log";
+    return paths;
+}
+
+InstallPaths prepare_long_install(
+    const std::wstring& scenario,
+    const fs::path& source_plugin) {
+    InstallPaths paths;
+    const fs::path short_root =
+        current_executable().parent_path() / L"test-artifacts" / scenario;
+    std::error_code error;
+    fs::create_directories(short_root, error);
+    CHECK(!error);
+    const fs::path absolute_root = fs::absolute(short_root).lexically_normal();
+    CHECK(absolute_root.wstring().rfind(L"\\\\?\\", 0) != 0);
+    fs::path install_dir(L"\\\\?\\" + absolute_root.wstring());
+    for (int index = 0; index < 6; ++index) {
+        install_dir /= L"segment-" + std::to_wstring(index) + L"-" +
+            std::wstring(140, static_cast<wchar_t>(L'a' + index));
+    }
+    install_dir /= L"install";
+    CHECK(install_dir.wstring().size() > 1024);
+    fs::remove_all(install_dir, error);
+    CHECK(!error);
+    fs::create_directories(install_dir, error);
+    CHECK(!error);
+    paths.install_dir = install_dir;
+    paths.plugin = install_dir / L"LeonidaRadio.asi";
+    fs::copy_file(
+        fs::path(L"\\\\?\\" + fs::absolute(source_plugin).wstring()),
+        paths.plugin,
+        fs::copy_options::overwrite_existing,
+        error);
+    CHECK(!error);
+    paths.companion = install_dir / L"LeonidaRadio";
     paths.log_file = paths.companion / L"logs" / L"leonidaradio.log";
     return paths;
 }
@@ -173,19 +208,6 @@ bool wait_for_file(const fs::path& path, const std::string& needle, unsigned int
     const ULONGLONG started = GetTickCount64();
     for (;;) {
         if (try_contains_file(path, needle)) {
-            return true;
-        }
-        if (GetTickCount64() - started >= timeout_ms) {
-            return false;
-        }
-        Sleep(10);
-    }
-}
-
-bool wait_for_host_log(const std::string& needle, uint32_t count, unsigned int timeout_ms) {
-    const ULONGLONG started = GetTickCount64();
-    for (;;) {
-        if (occurrences(host_logs(), needle) >= count) {
             return true;
         }
         if (GetTickCount64() - started >= timeout_ms) {
@@ -306,26 +328,109 @@ private:
     HANDLE thread_ = nullptr;
 };
 
-struct ShutdownObservation {
-    uint32_t host_shutdown_lines = 0;
-    uint32_t failures = 0;
+struct BlockingHostLog {
+    HANDLE entered = nullptr;
+    HANDLE release = nullptr;
+    HANDLE finished = nullptr;
+    std::atomic<uint32_t> shutdown_calls{0};
+    std::atomic<uint32_t> failures{0};
 };
 
-void observe_shutdown_host_call(void* raw) noexcept {
-    auto& observation = *static_cast<ShutdownObservation*>(raw);
+void block_shutdown_host_call(void* raw) noexcept {
+    auto& block = *static_cast<BlockingHostLog*>(raw);
     try {
         const uint32_t count = fake_host_log_count();
-        const char* current = fake_host_log_at(count - 1);
+        const char* current = count > 0 ? fake_host_log_at(count - 1) : nullptr;
         if (current == nullptr || !contains(current, "event=shutdown")) {
             return;
         }
-        ++observation.host_shutdown_lines;
-        // Model a contended host logger. The SDK unload handler must not wait
-        // for it. Detach may return while the worker finishes asynchronously.
-        Sleep(kSlowHostLogMs);
+        ++block.shutdown_calls;
+        SetEvent(block.entered);
+        WaitForSingleObject(block.release, 30000);
+        SetEvent(block.finished);
     } catch (...) {
-        ++observation.failures;
+        ++block.failures;
     }
+}
+
+void scenario_worker_start_failure(const fs::path& source_plugin) {
+    const InstallPaths paths =
+        prepare_long_install(L"worker-start-failure", source_plugin);
+    CHECK(fake_load_plugin_fresh(paths.plugin.c_str()) == 1);
+    fake_run_ticks(2);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(fake_invalid_script_waits() == 0);
+    CHECK(contains(
+        host_logs(),
+        "event=init result=failed reason=worker_unavailable hook=0.31.0"));
+    CHECK(occurrences(host_logs(), "event=init result=failed") == 1);
+    CHECK(!contains(host_logs(), "event=init result=ok"));
+    CHECK(fs::exists(paths.log_file));
+    const std::string own = read_text(paths.log_file);
+    CHECK(contains(
+        own,
+        "event=init result=failed reason=worker_unavailable hook=0.31.0"));
+    CHECK(!contains(own, "event=init result=ok"));
+    CHECK(occurrences(own, "event=init result=failed") == 1);
+
+    // Failure is final for this loaded copy and does not keep retrying on tick.
+    fake_run_ticks(2);
+    CHECK(occurrences(host_logs(), "event=init result=failed") == 1);
+
+    // Reload cleans up the failed load and the same failure is reported again.
+    fake_reload_all();
+    CHECK(fake_wait_for_unloads(3000) == 1);
+    CHECK(fake_unload_handler_calls() == 1);
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(contains(
+        host_logs(),
+        "event=init result=failed reason=worker_unavailable hook=0.31.0"));
+    CHECK(occurrences(host_logs(), "event=init result=failed") == 2);
+    CHECK(!contains(host_logs(), "event=init result=ok"));
+    const std::string second = read_text(paths.log_file);
+    CHECK(occurrences(second, "event=init result=failed") == 2);
+    CHECK(!contains(second, "event=init result=ok"));
+}
+
+void scenario_reload_with_blocked_host_log(const fs::path& source_plugin) {
+    const InstallPaths paths =
+        prepare_install(L"reload-with-blocked-host-log", source_plugin);
+    load_and_start(paths.plugin);
+    CHECK(contains(host_logs(), "event=init result=ok hook=0.31.0 compatible=yes"));
+
+    BlockingHostLog block;
+    block.entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    block.release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    block.finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(block.entered != nullptr && block.release != nullptr &&
+        block.finished != nullptr);
+    fake_set_host_log_observer(&block_shutdown_host_call, &block);
+    fake_reload_all();
+    CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
+    const bool unloaded = fake_wait_for_unloads(900) == 1;
+    const uint32_t blocked_calls = block.shutdown_calls.load();
+    const bool entered = WaitForSingleObject(block.entered, 0) == WAIT_OBJECT_0;
+    fake_set_host_log_observer(nullptr, nullptr);
+    SetEvent(block.release);
+    if (entered) {
+        WaitForSingleObject(block.finished, 5000);
+    }
+    CloseHandle(block.entered);
+    CloseHandle(block.release);
+    CloseHandle(block.finished);
+
+    // The blocked host logger must not pin the old module: within a short
+    // bound the old copy is unmapped and the reload's own log result is on
+    // disk independently of ViceHook's unbounded logLine call.
+    CHECK(!entered);
+    CHECK(blocked_calls == 0);
+    CHECK(block.failures.load() == 0);
+    CHECK(unloaded);
+    CHECK(wait_for_file(paths.log_file, "event=shutdown result=ok reason=reload", 1200));
+    const std::string after_reload = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(after_reload, "event=init result=ok") == 1);
+    CHECK(occurrences(after_reload, "event=shutdown result=ok reason=reload") == 1);
 }
 
 fs::path rotated_log_path(const InstallPaths& paths) {
@@ -338,9 +443,6 @@ void scenario_bounded_reload_log(const fs::path& source_plugin) {
     const fs::path rotated = rotated_log_path(paths);
     CHECK(!fs::exists(rotated));
 
-    ShutdownObservation observation;
-    fake_set_host_log_observer(&observe_shutdown_host_call, &observation);
-
     load_and_start(paths.plugin);
     CHECK(present_file_size(paths.log_file) <= kMaxLifecycleLogBytes);
     CHECK(!fs::exists(rotated));
@@ -350,8 +452,6 @@ void scenario_bounded_reload_log(const fs::path& source_plugin) {
 
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
-    CHECK(observation.failures == 0);
-    CHECK(observation.host_shutdown_lines == 1);
     CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
     CHECK(fs::exists(rotated));
     CHECK(present_file_size(rotated) <= kMaxLifecycleLogBytes);
@@ -366,15 +466,12 @@ void scenario_bounded_reload_log(const fs::path& source_plugin) {
     load_and_start(paths.plugin);
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
-    CHECK(observation.failures == 0);
-    CHECK(observation.host_shutdown_lines == 2);
     CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
     CHECK(present_file_size(rotated) <= kMaxLifecycleLogBytes);
     CHECK(present_file_size(paths.log_file) <= kMaxLifecycleLogBytes);
     const std::string second_cycle = read_text(paths.log_file);
     CHECK(occurrences(second_cycle, "event=init result=ok") == 1);
     CHECK(occurrences(second_cycle, "event=shutdown result=ok reason=reload") == 2);
-    fake_set_host_log_observer(nullptr, nullptr);
 }
 
 void scenario_reload_resource_cleanup(const fs::path& source_plugin) {
@@ -397,7 +494,7 @@ void scenario_reload_resource_cleanup(const fs::path& source_plugin) {
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &after) != 0);
     constexpr uint32_t kTotalCycles = 2 + kCycles;
     CHECK(occurrences(host_logs(), "event=init result=ok") == kTotalCycles);
-    CHECK(occurrences(host_logs(), "event=shutdown result=ok reason=reload") == kTotalCycles);
+    CHECK(occurrences(read_text(paths.log_file), "event=shutdown result=ok reason=reload") == kTotalCycles);
     CHECK(after <= baseline + 2);
 }
 
@@ -428,8 +525,7 @@ void scenario_log_contention(const fs::path& source_plugin) {
 
     fake_reload_all();
     CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
-    CHECK(wait_for_host_log("event=shutdown result=ok reason=reload", 1, 1000));
-    Sleep(120);
+    Sleep(200);
     CHECK(present_file_size(paths.log_file) == initial.size());
     CHECK(UnlockFileEx(file, 0, MAXDWORD, MAXDWORD, &overlap));
     CloseHandle(file);
@@ -465,7 +561,6 @@ void scenario_log_contention(const fs::path& source_plugin) {
         &persistent_overlap));
     fake_reload_all();
     CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
-    CHECK(wait_for_host_log("event=shutdown result=ok reason=reload", 2, 1000));
     CHECK(fake_wait_for_unloads(3000) == 1);
     CHECK(present_file_size(paths.log_file) == before_persistent.size());
     CHECK(UnlockFileEx(file, 0, MAXDWORD, MAXDWORD, &persistent_overlap));
@@ -497,7 +592,6 @@ void scenario_instance_mutex_init_retry(const fs::path& source_plugin) {
     holder.release();
 
     reload_and_wait();
-    CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
     CHECK(wait_for_file(paths.log_file, "event=shutdown result=ok reason=reload", 1200));
     const std::string completed = read_text_retry(paths.log_file, 1200);
     CHECK(occurrences(completed, "event=init result=ok") == 1);
@@ -524,7 +618,6 @@ void scenario_instance_mutex_reload_retry(const fs::path& source_plugin) {
     holder.release();
 
     CHECK(fake_wait_for_unloads(3000) == 1);
-    CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
     CHECK(wait_for_file(paths.log_file, "event=shutdown result=ok reason=reload", 1200));
     const std::string completed = read_text_retry(paths.log_file, 1200);
     CHECK(occurrences(completed, "event=init result=ok") == 1);
@@ -557,7 +650,8 @@ void scenario_instance_mutex_budget_exhausted(const fs::path& source_plugin) {
         holder.release();
     }
     reload_and_wait();
-    CHECK(contains(host_logs(), "event=shutdown result=skipped reason=not_running"));
+    CHECK(!contains(host_logs(), "event=shutdown"));
+    CHECK(!contains(read_text(paths.log_file), "event=shutdown"));
 
     // A running instance writes its initialization record after the holder is
     // gone. Reload then keeps the lock for the worker's entire 500 ms budget.
@@ -575,7 +669,6 @@ void scenario_instance_mutex_budget_exhausted(const fs::path& source_plugin) {
         const ULONGLONG elapsed = GetTickCount64() - started;
         CHECK(elapsed >= kWorkerAppendBudgetMs - kMinBudgetObservedMs);
         CHECK(elapsed <= kWorkerAppendBudgetMs + kMaxBudgetSchedulingSlackMs);
-        CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
         CHECK(present_file_size(paths.log_file) == before_reload.size());
         CHECK(!contains(read_text(paths.log_file), "event=shutdown"));
         CHECK(GetTickCount() - unload_handler_started < 3000);
@@ -600,21 +693,18 @@ void scenario_duplicate_start(const fs::path& source_plugin) {
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
     CHECK(fake_unload_handler_calls() == 1);
-    CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
     CHECK(fake_script_unregistrations() >= 1);
 
     load_and_start(paths.plugin);
     CHECK(fake_script_registrations() == 2);
     CHECK(fake_active_scripts() == 1);
     CHECK(occurrences(host_logs(), "event=init result=ok") == 2);
-    CHECK(occurrences(host_logs(), "event=shutdown result=ok reason=reload") == 1);
 
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
     load_and_start(paths.plugin);
     CHECK(fake_script_registrations() == 3);
     CHECK(occurrences(host_logs(), "event=init result=ok") == 3);
-    CHECK(occurrences(host_logs(), "event=shutdown result=ok reason=reload") == 2);
 
     const std::string own = read_text(paths.log_file);
     CHECK(occurrences(own, "event=init result=ok") == 3);
@@ -633,7 +723,6 @@ void scenario_duplicate_load(const fs::path& source_plugin) {
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
     CHECK(fake_active_scripts() == 0);
-    CHECK(occurrences(host_logs(), "event=shutdown result=ok reason=reload") == 1);
     load_and_start(paths.plugin);
     CHECK(fake_active_scripts() == 1);
     CHECK(occurrences(read_text(paths.log_file), "event=init result=ok") == 2);
@@ -679,7 +768,7 @@ void scenario_initialization_failure(const fs::path& source_plugin) {
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
     CHECK(fake_unload_handler_calls() == 1);
-    CHECK(contains(host_logs(), "event=shutdown result=skipped reason=not_running"));
+    CHECK(!contains(host_logs(), "event=shutdown"));
 
     load_and_start(paths.plugin);
     CHECK(fake_script_registrations() == 2);
@@ -707,7 +796,7 @@ void scenario_released_hook_version(const fs::path& source_plugin) {
 
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
-    CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
+    CHECK(contains(read_text(paths.log_file), "event=shutdown result=ok reason=reload"));
     load_and_start(paths.plugin);
     CHECK(occurrences(host_logs(), "event=init result=ok hook=0.32.0 compatible=yes") == 2);
 }
@@ -758,11 +847,9 @@ void scenario_child_process_exit_during_reload(
     CHECK(fake_active_scripts() == 1);
     CHECK(contains(host_logs(), "event=init result=ok"));
 
-    ShutdownObservation observation;
-    fake_set_host_log_observer(&observe_shutdown_host_call, &observation);
     fake_reload_all();
-    // The unload handler has returned, but the worker is still writing the
-    // shutdown notice through the slow host logger when the process exits.
+    // The unload handler has returned while the worker may still be writing
+    // the shutdown notice when the process exits.
     ExitProcess(0);
 }
 
@@ -879,6 +966,10 @@ int wmain(int argc, wchar_t** argv) {
                 scenario_unload_before_first_tick(plugin);
             } else if (scenario == L"initialization-failure") {
                 scenario_initialization_failure(plugin);
+            } else if (scenario == L"worker-start-failure") {
+                scenario_worker_start_failure(plugin);
+            } else if (scenario == L"reload-with-blocked-host-log") {
+                scenario_reload_with_blocked_host_log(plugin);
             } else if (scenario == L"bounded-reload-log") {
                 scenario_bounded_reload_log(plugin);
             } else if (scenario == L"log-contention") {

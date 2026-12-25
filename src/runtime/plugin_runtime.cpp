@@ -41,7 +41,6 @@ struct WorkerState {
     wchar_t current_path[kPathCapacity]{};
     wchar_t rotated_path[kPathCapacity]{};
     std::atomic<bool> reload_requested{false};
-    std::atomic<bool> process_exiting{false};
     std::atomic<bool> running_when_signaled{false};
 };
 
@@ -116,32 +115,17 @@ bool copy_path(wchar_t (&target)[kPathCapacity], const std::wstring& source) noe
 
 DWORD WINAPI lifecycle_worker(void* raw) noexcept {
     WorkerState* state = static_cast<WorkerState*>(raw);
-    bool process_exiting = false;
     try {
     for (;;) {
         const DWORD wait = WaitForSingleObject(state->signal, INFINITE);
         if (wait != WAIT_OBJECT_0) {
             break;
         }
-        const bool exiting = state->process_exiting.load(std::memory_order_acquire);
         const bool reload = state->reload_requested.exchange(false, std::memory_order_acq_rel);
-        if (!reload && !exiting) {
+        if (!reload) {
             continue;
         }
-        process_exiting = exiting;
-        if (exiting) {
-            break;
-        }
         const bool write_shutdown = state->running_when_signaled.load(std::memory_order_acquire);
-        if (g_host.log_line != nullptr) {
-            try {
-                g_host.log_line(
-                    write_shutdown
-                        ? "LeonidaRadio: event=shutdown result=ok reason=reload"
-                        : "LeonidaRadio: event=shutdown result=skipped reason=not_running");
-            } catch (...) {
-            }
-        }
         if (write_shutdown) {
             constexpr char kShutdown[] = "event=shutdown result=ok reason=reload";
             append_timestamped_entry(
@@ -168,15 +152,13 @@ DWORD WINAPI lifecycle_worker(void* raw) noexcept {
     g_worker.store(nullptr, std::memory_order_release);
     delete state;
 
-    if (!process_exiting) {
-        HMODULE module = nullptr;
-        if (GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(&lifecycle_worker),
-                &module)) {
-            FreeLibraryAndExitThread(module, 0);
-        }
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&lifecycle_worker),
+            &module)) {
+        FreeLibraryAndExitThread(module, 0);
     }
     return 0;
 }
@@ -244,8 +226,6 @@ bool start_worker(WorkerState*& out_worker) noexcept {
 }
 
 void start_failure_worker(std::string_view reason, std::string_view hook_text) noexcept {
-    WorkerState* worker = nullptr;
-    (void)start_worker(worker);
     report_failed_initialization(g_host, reason, hook_text);
     g_state.store(State::failed);
 }
@@ -253,11 +233,6 @@ void start_failure_worker(std::string_view reason, std::string_view hook_text) n
 void signal_reload(WorkerState& state, bool running) noexcept {
     state.running_when_signaled.store(running, std::memory_order_release);
     state.reload_requested.store(true, std::memory_order_release);
-    SetEvent(state.signal);
-}
-
-void signal_process_exit(WorkerState& state) noexcept {
-    state.process_exiting.store(true, std::memory_order_release);
     SetEvent(state.signal);
 }
 
@@ -300,15 +275,19 @@ void initialize_once(HMODULE module) noexcept {
 
     const std::string initialized =
         "event=init result=ok hook=" + hook_text + " compatible=yes";
-    if (!log->append(initialized)) {
-        start_failure_worker("log_write_failed", hook_text);
-        return;
-    }
     g_log = std::move(log);
     WorkerState* worker = nullptr;
     if (!start_worker(worker)) {
+        g_log->append(
+            "event=init result=failed reason=worker_unavailable hook=" + hook_text);
         g_log.reset();
         start_failure_worker("worker_unavailable", hook_text);
+        return;
+    }
+    if (!g_log->append(initialized)) {
+        g_log.reset();
+        signal_reload(*worker, false);
+        start_failure_worker("log_write_failed", hook_text);
         return;
     }
     g_state.store(State::running);
@@ -330,13 +309,6 @@ void shutdown() noexcept {
     WorkerState* worker = g_worker.load(std::memory_order_acquire);
     if (worker != nullptr) {
         signal_reload(*worker, running);
-    }
-}
-
-void finalize(bool process_exiting) noexcept {
-    WorkerState* worker = g_worker.load(std::memory_order_acquire);
-    if (process_exiting && worker != nullptr) {
-        signal_process_exit(*worker);
     }
 }
 
