@@ -26,9 +26,26 @@ if(BUILD_TESTING)
     target_compile_definitions(leonidaradio_settings_runtime_tests PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(leonidaradio_settings_runtime_tests PRIVATE /W4 /WX /utf-8)
-    add_test(NAME leonidaradio_settings_runtime_tests
-        COMMAND leonidaradio_settings_runtime_tests)
-    set_tests_properties(leonidaradio_settings_runtime_tests PROPERTIES
-        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
-        SKIP_RETURN_CODE 77)
+    set(LEONIDARADIO_SETTINGS_SCENARIOS
+        defaults
+        persistence
+        hotkey
+        captions
+        port
+        language
+        resetall
+        lifecycle
+        transparent
+        focus
+        preview
+        retry
+        concurrent)
+    foreach(scenario IN LISTS LEONIDARADIO_SETTINGS_SCENARIOS)
+        add_test(NAME "LeonidaRadio.Settings.${scenario}"
+            COMMAND leonidaradio_settings_runtime_tests "${scenario}")
+        set_tests_properties("LeonidaRadio.Settings.${scenario}" PROPERTIES
+            ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+            TIMEOUT 120
+            SKIP_RETURN_CODE 77)
+    endforeach()
 endif()

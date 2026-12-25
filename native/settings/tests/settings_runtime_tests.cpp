@@ -167,11 +167,55 @@ struct HostWindow {
     }
 };
 
+bool window_has_real_foreground_and_focus(HWND window) noexcept {
+    if (window == nullptr || !IsWindow(window) || !IsWindowVisible(window) ||
+        GetForegroundWindow() != window) {
+        return false;
+    }
+    DWORD process_id = 0;
+    const DWORD thread = GetWindowThreadProcessId(window, &process_id);
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    return thread != 0 && process_id == GetCurrentProcessId() &&
+        GetGUIThreadInfo(thread, &info) != FALSE &&
+        info.hwndActive == window && info.hwndFocus == window;
+}
+
+void report_environment_skip(const char* scenario, HWND window) noexcept {
+    const HWND foreground = GetForegroundWindow();
+    DWORD foreground_process = 0;
+    const DWORD foreground_thread =
+        GetWindowThreadProcessId(foreground, &foreground_process);
+    DWORD window_process = 0;
+    const DWORD window_thread = GetWindowThreadProcessId(window, &window_process);
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    const BOOL info_available =
+        window_thread != 0 && GetGUIThreadInfo(window_thread, &info) != FALSE;
+    std::fprintf(
+        stderr,
+        "SKIP %s: could not acquire real system foreground and keyboard focus for own test window "
+        "(foreground_pid=%lu foreground_thread=%lu window_pid=%lu window_thread=%lu "
+        "foreground_is_window=%d active_is_window=%d focus_is_window=%d)\n",
+        scenario,
+        (unsigned long)foreground_process,
+        (unsigned long)foreground_thread,
+        (unsigned long)window_process,
+        (unsigned long)window_thread,
+        foreground == window ? 1 : 0,
+        info_available != FALSE && info.hwndActive == window ? 1 : 0,
+        info_available != FALSE && info.hwndFocus == window ? 1 : 0);
+}
+
 bool bring_to_foreground(HWND window) {
-    const DWORD foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    const HWND foreground = GetForegroundWindow();
+    DWORD foreground_process = 0;
+    const DWORD foreground_thread =
+        GetWindowThreadProcessId(foreground, &foreground_process);
     const DWORD current_thread = GetCurrentThreadId();
     bool attached = false;
-    if (foreground_thread != 0 && foreground_thread != current_thread) {
+    if (foreground_process == GetCurrentProcessId() &&
+        foreground_thread != 0 && foreground_thread != current_thread) {
         attached = AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
     }
     ShowWindow(window, SW_SHOWNORMAL);
@@ -180,7 +224,7 @@ bool bring_to_foreground(HWND window) {
     BringWindowToTop(window);
     SetFocus(window);
     const bool result = wait_until(1200, [window]() {
-        return GetForegroundWindow() == window;
+        return window_has_real_foreground_and_focus(window);
     });
     if (attached) {
         AttachThreadInput(current_thread, foreground_thread, FALSE);
@@ -201,8 +245,9 @@ bool bring_to_foreground_best_effort(HWND window) {
         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(window);
     SetFocus(window);
-    pump_messages(80);
-    return IsWindowVisible(window) != FALSE;
+    return wait_until(600, [window]() {
+        return window_has_real_foreground_and_focus(window);
+    });
 }
 
 std::filesystem::path test_config(const std::wstring& name) {
@@ -275,7 +320,11 @@ void test_defaults_and_spacing_endpoints() {
 void test_hotkey_controls_live_hud_autosave_and_restart() {
     HostWindow host;
     CHECK(host.create(80, 60, 1280, 800));
-    if (host.hwnd == nullptr || !bring_to_foreground_best_effort(host.hwnd)) {
+    if (host.hwnd == nullptr) {
+        return;
+    }
+    if (!bring_to_foreground_best_effort(host.hwnd)) {
+        report_environment_skip("hotkey", host.hwnd);
         environment_unsupported = true;
         return;
     }
@@ -414,8 +463,7 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
 void test_caption_mode_and_order_drive_hud_and_preview() {
     HostWindow host;
     CHECK(host.create(100, 70, 1280, 800));
-    if (host.hwnd == nullptr || !bring_to_foreground_best_effort(host.hwnd)) {
-        environment_unsupported = true;
+    if (host.hwnd == nullptr) {
         return;
     }
     pump_messages(80);
@@ -720,7 +768,11 @@ void test_persistence_and_recovery_contract() {
 void test_focus_loss_and_escape_release_the_window() {
     HostWindow host;
     CHECK(host.create(90, 60, 900, 700));
-    if (host.hwnd == nullptr || !bring_to_foreground_best_effort(host.hwnd)) {
+    if (host.hwnd == nullptr) {
+        return;
+    }
+    if (!bring_to_foreground_best_effort(host.hwnd)) {
+        report_environment_skip("focus", host.hwnd);
         environment_unsupported = true;
         return;
     }
@@ -1227,7 +1279,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (environment_unsupported) {
-        std::fprintf(stderr, "Environment unsupported for this desktop session.\n");
+        std::fprintf(
+            stderr,
+            "Environment cannot provide real system foreground and keyboard focus for this "
+            "scenario; skipped with exit code 77.\n");
         return 77;
     }
     if (hotkey_injected) {
