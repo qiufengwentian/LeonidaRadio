@@ -36,6 +36,8 @@ endif()
 add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
   src/platform/environment_capabilities.cpp
+  src/platform/hook_version.cpp
+  src/platform/monotonic_clock.cpp
   src/runtime/plugin_runtime.cpp)
 set_target_properties(LeonidaRadio PROPERTIES SUFFIX ".asi")
 target_include_directories(LeonidaRadio PRIVATE
@@ -147,6 +149,12 @@ if(BUILD_TESTING)
       unverified-build
       future-compatible
       feature-query-unknown
+      delayed-feature-appears
+      capability-loss-and-recovery
+      pending-to-available
+      pending-not-converted-by-other-feature
+      pending-capability-never-appears
+      independent-capability-isolation
       unsupported-layer
       unknown-layer
       old-hook

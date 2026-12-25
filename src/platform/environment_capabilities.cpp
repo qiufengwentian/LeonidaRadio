@@ -1,4 +1,5 @@
 #include "platform/environment_capabilities.hpp"
+#include "platform/hook_version.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +12,6 @@ namespace leonidaradio::platform {
 
 namespace {
 
-constexpr uint32_t kMinimumHookVersion = 0x001F00u;
 constexpr uint32_t kSupportedGameStamp = 1794606036u;
 constexpr std::string_view kSupportedGameBuild = "Xbox Series 1.0.2.1";
 constexpr size_t kInitialTextCapacity = 256;
@@ -25,15 +25,20 @@ using HookFeatureFn = int (*)(const char*);
 struct FeatureSpec {
     const char* name;
     const char* scope;
+    uint32_t mask;
 };
 
+constexpr uint32_t bit(uint32_t index) {
+    return uint32_t{1} << index;
+}
+
 constexpr std::array<FeatureSpec, 6> kFeatureSpecs{{
-    {"radioStationNow", "station_selection_only"},
-    {"gameState", "state_gate_candidate_pending_validation"},
-    {"worldToScreen", "screen_projection_candidate_width_candidates"},
-    {"raycast", "occlusion_query_candidate_width_candidates"},
-    {"worldGetNear", "nearby_entities_candidate_width_candidates"},
-    {"phoneCall", "phone_call_only_pending_validation"},
+    {"radioStationNow", "station_selection_only", bit(0)},
+    {"gameState", "state_gate_candidate_pending_validation", bit(1)},
+    {"worldToScreen", "screen_projection_candidate_width_candidates", bit(2)},
+    {"raycast", "occlusion_query_candidate_width_candidates", bit(3)},
+    {"worldGetNear", "nearby_entities_candidate_width_candidates", bit(4)},
+    {"phoneCall", "phone_call_only_pending_validation", bit(5)},
 }};
 
 template <typename Function>
@@ -65,18 +70,6 @@ std::optional<std::string> read_host_text(TextFn function) {
     }
     const size_t copied = std::min(static_cast<size_t>(length), first.size() - 1);
     return std::string(first.data(), copied);
-}
-
-std::string format_version(uint32_t version) {
-    char text[32];
-    const int length = std::snprintf(
-        text,
-        sizeof(text),
-        "%u.%u.%u",
-        (version >> 16) & 0xFFu,
-        (version >> 8) & 0xFFu,
-        version & 0xFFu);
-    return length > 0 ? std::string(text, static_cast<size_t>(length)) : std::string("unknown");
 }
 
 LayerStatus classify_layer(const std::optional<std::string>& layer) {
@@ -265,57 +258,10 @@ std::string channel_reason(const EnvironmentReport& environment) {
     return "complete_playback_signals_missing";
 }
 
-void probe_host_features(HMODULE vicehook, CapabilityReport& report) {
-    const HookFeatureFn query = resolve_export<HookFeatureFn>(vicehook, "getHookFeature");
-    for (const FeatureSpec& spec : kFeatureSpecs) {
-        HostFeatureReport feature;
-        feature.feature = spec.name;
-        feature.scope = spec.scope;
-        if (resolve_export<void*>(vicehook, spec.name) == nullptr) {
-            feature.status = FeatureStatus::unavailable;
-            feature.reason = "export_missing";
-        } else if (query == nullptr) {
-            feature.status = FeatureStatus::unknown;
-            feature.reason = "feature_query_unavailable";
-        } else {
-            const int result = query(spec.name);
-            feature.raw_value = result;
-            if (result == 1) {
-                feature.status = FeatureStatus::available;
-                feature.reason = "available";
-            } else if (result == 0) {
-                feature.status = FeatureStatus::unavailable;
-                feature.reason = "host_reports_unavailable";
-            } else if (result == -1) {
-                feature.status = FeatureStatus::unavailable;
-                feature.reason = "host_reports_not_exported";
-            } else {
-                feature.status = FeatureStatus::unknown;
-                feature.reason = "unexpected_feature_result";
-            }
-        }
-        report.host_features.push_back(std::move(feature));
-    }
-}
+std::string format_host_feature_line(const HostFeatureReport& feature);
+std::string format_channel_line(const PlaybackChannelReport& channel);
 
-void add_channel(
-    CapabilityReport& report,
-    const char* channel,
-    const char* reason,
-    const char* validation,
-    std::vector<std::string> present,
-    std::vector<std::string> missing) {
-    PlaybackChannelReport entry;
-    entry.channel = channel;
-    entry.playback = PlaybackStatus::unavailable;
-    entry.reason = reason;
-    entry.present = std::move(present);
-    entry.missing = std::move(missing);
-    entry.validation = validation;
-    report.channels.push_back(std::move(entry));
-}
-
-void analyze_playback_channels(CapabilityReport& report) {
+void analyze_playback_channels(CapabilityReport& report, uint32_t changed_features) {
     const std::string reason = channel_reason(report.environment);
     const char* validation = "pending_in_game";
     if (report.environment.layer_status == LayerStatus::unsupported) {
@@ -325,23 +271,44 @@ void analyze_playback_channels(CapabilityReport& report) {
         validation = "unknown";
     }
 
+    auto update_channel = [&report, &reason, validation, changed_features](
+                             size_t index,
+                             const char* channel,
+                             uint32_t dependencies,
+                             std::vector<std::string> present,
+                             std::vector<std::string> missing) {
+        if (index < report.channels.size() && (changed_features & dependencies) == 0) {
+            return;
+        }
+        PlaybackChannelReport entry;
+        entry.channel = channel;
+        entry.playback = PlaybackStatus::unavailable;
+        entry.reason = reason;
+        entry.present = std::move(present);
+        entry.missing = std::move(missing);
+        entry.validation = validation;
+        if (index < report.channels.size()) {
+            report.channels[index] = std::move(entry);
+        } else {
+            report.channels.push_back(std::move(entry));
+        }
+    };
+
     std::vector<std::string> car_radio_present;
     if (feature_available(report, "radioStationNow")) {
         car_radio_present.push_back("station_selection");
     }
-    add_channel(
-        report,
+    update_channel(
+        0,
         "car_radio",
-        reason.c_str(),
-        validation,
+        kFeatureSpecs[0].mask,
         std::move(car_radio_present),
         {"audible_playback", "recording_identity", "playback_position"});
 
-    add_channel(
-        report,
+    update_channel(
+        1,
         "songs",
-        reason.c_str(),
-        validation,
+        0,
         {},
         {"active_song_source", "song_identity", "recording_revision", "playback_position"});
 
@@ -355,57 +322,168 @@ void analyze_playback_channels(CapabilityReport& report) {
     if (feature_available(report, "worldGetNear")) {
         pedestrian_present.push_back("nearby_entities");
     }
-    add_channel(
-        report,
+    update_channel(
+        2,
         "pedestrians",
-        reason.c_str(),
-        validation,
+        kFeatureSpecs[2].mask | kFeatureSpecs[3].mask | kFeatureSpecs[4].mask,
         std::move(pedestrian_present),
         {"audible_speech_instance", "recording_identity", "playback_position", "speaker_binding"});
 
-    add_channel(
-        report,
+    update_channel(
+        3,
         "police_radio",
-        reason.c_str(),
-        validation,
+        0,
         {},
         {"police_report_interface", "audible_playback", "recording_identity", "playback_position"});
 }
 
+std::string format_host_feature_line(const HostFeatureReport& feature) {
+    std::string line = "event=capability kind=host feature=" + feature.feature;
+    line += " status=" + std::string(feature_status_token(feature.status));
+    line += " reason=" + feature.reason;
+    if (feature.reason == "unexpected_feature_result" && feature.raw_value.has_value()) {
+        line += " value=" + std::to_string(*feature.raw_value);
+    }
+    line += " scope=" + feature.scope;
+    return line;
+}
+
+std::string format_channel_line(const PlaybackChannelReport& channel) {
+    std::string line = "event=capability kind=channel channel=" + channel.channel;
+    line += " playback=" + std::string(playback_token(channel.playback));
+    line += " reason=" + channel.reason;
+    line += " present=" + join_tokens(channel.present);
+    line += " missing=" + join_tokens(channel.missing);
+    line += " validation=" + channel.validation;
+    return line;
+}
+
 }  // namespace
 
-CapabilityReport probe_environment_capabilities(HMODULE vicehook, std::string_view plugin_version) {
-    CapabilityReport report;
-    report.environment.plugin_version = std::string(plugin_version);
+EnvironmentCapabilityMonitor::EnvironmentCapabilityMonitor(
+    HMODULE vicehook, std::string_view plugin_version)
+    : feature_query_(resolve_export<HookFeatureFn>(vicehook, "getHookFeature")) {
+    report_.environment.plugin_version = std::string(plugin_version);
 
     const HookVersionFn hook_version = resolve_export<HookVersionFn>(vicehook, "getHookVersion");
     if (hook_version != nullptr) {
-        report.environment.hook_version = hook_version();
-        report.environment.hook_supported =
-            *report.environment.hook_version >= kMinimumHookVersion
-                ? SupportStatus::yes
-                : SupportStatus::no;
+        report_.environment.hook_version = hook_version();
+        report_.environment.hook_supported =
+            is_supported_hook_version(*report_.environment.hook_version) ? SupportStatus::yes
+                                                                          : SupportStatus::no;
     }
 
-    report.environment.hook_build =
+    report_.environment.hook_build =
         read_host_text(resolve_export<TextFn>(vicehook, "getHookBuild"));
 
     const GameVersionFn game_version = resolve_export<GameVersionFn>(vicehook, "getGameVersion");
     if (game_version != nullptr) {
-        report.environment.game_stamp = game_version();
+        report_.environment.game_stamp = game_version();
     }
-    report.environment.game_build =
+    report_.environment.game_build =
         read_host_text(resolve_export<TextFn>(vicehook, "getGameBuildName"));
-    report.environment.game_build_status =
-        classify_game_build(report.environment.game_build, report.environment.game_stamp);
+    report_.environment.game_build_status =
+        classify_game_build(report_.environment.game_build, report_.environment.game_stamp);
 
-    report.environment.layer =
+    report_.environment.layer =
         read_host_text(resolve_export<TextFn>(vicehook, "getLayerName"));
-    report.environment.layer_status = classify_layer(report.environment.layer);
+    report_.environment.layer_status = classify_layer(report_.environment.layer);
 
-    probe_host_features(vicehook, report);
-    analyze_playback_channels(report);
-    return report;
+    for (size_t index = 0; index < kFeatureSpecs.size(); ++index) {
+        const FeatureSpec& spec = kFeatureSpecs[index];
+        HostFeatureReport feature;
+        feature.feature = spec.name;
+        feature.scope = spec.scope;
+        report_.host_features.push_back(std::move(feature));
+        feature_export_present_[index] = resolve_export<void*>(vicehook, spec.name) != nullptr;
+    }
+    refresh_features();
+    analyze_playback_channels(report_, 0);
+}
+
+uint32_t EnvironmentCapabilityMonitor::refresh_features() {
+    uint32_t changed = 0;
+    for (size_t index = 0; index < kFeatureSpecs.size(); ++index) {
+        const FeatureSpec& spec = kFeatureSpecs[index];
+        FeatureStatus status = FeatureStatus::unavailable;
+        std::string reason;
+        std::optional<int> raw;
+        if (!feature_export_present_[index]) {
+            reason = "export_missing";
+        } else if (feature_query_ == nullptr) {
+            status = FeatureStatus::unknown;
+            reason = "feature_query_unavailable";
+        } else {
+            const int result = feature_query_(spec.name);
+            raw = result;
+            if (result == 1) {
+                status = FeatureStatus::available;
+                reason = "available";
+                ever_available_ |= spec.mask;
+            } else if (result == 0) {
+                if ((ever_available_ & spec.mask) != 0) {
+                    reason = "host_reports_unavailable";
+                } else {
+                    status = FeatureStatus::unknown;
+                    reason = "host_search_pending";
+                }
+            } else if (result == -1) {
+                reason = "host_reports_not_exported";
+            } else {
+                status = FeatureStatus::unknown;
+                reason = "unexpected_feature_result";
+            }
+        }
+        HostFeatureReport& feature = report_.host_features[index];
+        if (status == feature.status && reason == feature.reason &&
+            (reason != "unexpected_feature_result" || raw == feature.raw_value)) {
+            continue;
+        }
+        feature.status = status;
+        feature.reason = std::move(reason);
+        feature.raw_value = raw;
+        changed |= spec.mask;
+    }
+    return changed;
+}
+
+std::vector<std::string> EnvironmentCapabilityMonitor::poll() {
+    std::vector<std::string> lines;
+    uint32_t changed = refresh_features();
+    if (changed == 0) {
+        return lines;
+    }
+    for (size_t index = 0; index < kFeatureSpecs.size(); ++index) {
+        if ((changed & kFeatureSpecs[index].mask) != 0) {
+            lines.push_back(format_host_feature_line(report_.host_features[index]));
+        }
+    }
+    const uint32_t channel_changes =
+        ((changed & kFeatureSpecs[0].mask) != 0 ? kFeatureSpecs[0].mask : 0) |
+        (((changed & (kFeatureSpecs[2].mask | kFeatureSpecs[3].mask | kFeatureSpecs[4].mask)) != 0)
+             ? (kFeatureSpecs[2].mask | kFeatureSpecs[3].mask | kFeatureSpecs[4].mask)
+             : 0);
+    if (channel_changes == 0) {
+        return lines;
+    }
+    std::vector<PlaybackChannelReport> previous_channels = report_.channels;
+    analyze_playback_channels(report_, channel_changes);
+    if (previous_channels.size() != report_.channels.size()) {
+        for (const PlaybackChannelReport& channel : report_.channels) {
+            lines.push_back(format_channel_line(channel));
+        }
+        return lines;
+    }
+    for (size_t index = 0; index < report_.channels.size(); ++index) {
+        const PlaybackChannelReport& previous = previous_channels[index];
+        const PlaybackChannelReport& channel = report_.channels[index];
+        if (previous.channel != channel.channel || previous.playback != channel.playback ||
+            previous.reason != channel.reason || previous.present != channel.present ||
+            previous.missing != channel.missing || previous.validation != channel.validation) {
+            lines.push_back(format_channel_line(channel));
+        }
+    }
+    return lines;
 }
 
 std::vector<std::string> format_capability_log_lines(const CapabilityReport& report) {
@@ -414,7 +492,7 @@ std::vector<std::string> format_capability_log_lines(const CapabilityReport& rep
 
     std::string line = "event=capability kind=environment hook=";
     line += environment.hook_version.has_value()
-        ? format_version(*environment.hook_version)
+        ? format_hook_version(*environment.hook_version)
         : std::string("unknown");
     line += " hook_build=" + optional_text_token(environment.hook_build);
     line += " hook_supported=" + std::string(support_token(environment.hook_supported));
@@ -432,24 +510,11 @@ std::vector<std::string> format_capability_log_lines(const CapabilityReport& rep
     lines.push_back(std::move(line));
 
     for (const HostFeatureReport& feature : report.host_features) {
-        std::string feature_line = "event=capability kind=host feature=" + feature.feature;
-        feature_line += " status=" + std::string(feature_status_token(feature.status));
-        feature_line += " reason=" + feature.reason;
-        if (feature.reason == "unexpected_feature_result" && feature.raw_value.has_value()) {
-            feature_line += " value=" + std::to_string(*feature.raw_value);
-        }
-        feature_line += " scope=" + feature.scope;
-        lines.push_back(std::move(feature_line));
+        lines.push_back(format_host_feature_line(feature));
     }
 
     for (const PlaybackChannelReport& channel : report.channels) {
-        std::string channel_line = "event=capability kind=channel channel=" + channel.channel;
-        channel_line += " playback=" + std::string(playback_token(channel.playback));
-        channel_line += " reason=" + channel.reason;
-        channel_line += " present=" + join_tokens(channel.present);
-        channel_line += " missing=" + join_tokens(channel.missing);
-        channel_line += " validation=" + channel.validation;
-        lines.push_back(std::move(channel_line));
+        lines.push_back(format_channel_line(channel));
     }
     return lines;
 }

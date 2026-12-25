@@ -1,5 +1,4 @@
 #include "fake_capability_host_api.h"
-
 #include <windows.h>
 
 #include <filesystem>
@@ -95,6 +94,9 @@ void load_and_start(const fs::path& plugin, unsigned int ticks = 2) {
     cap_fake_run_ticks(ticks);
 }
 
+constexpr uint32_t kRefreshDelayMs = 300;
+constexpr unsigned int kRapidTicks = 100;
+
 void require_in_both_logs(const InstallPaths& paths, const std::string& fragment) {
     CHECK(contains(host_logs(), fragment));
     CHECK(contains(read_text(paths.log_file), fragment));
@@ -103,7 +105,15 @@ void require_in_both_logs(const InstallPaths& paths, const std::string& fragment
 void scenario_modern_known(const fs::path& source_plugin) {
     cap_fake_reset();
     const InstallPaths paths = prepare_install(L"modern-known", source_plugin);
-    load_and_start(paths.plugin);
+    CHECK(cap_fake_load_plugin(paths.plugin.c_str()) == 1);
+    cap_fake_run_ticks(1);
+    CHECK(contains(host_logs(), "event=init result=ok"));
+    CHECK(!contains(host_logs(), "event=capability"));
+    CHECK(!contains(read_text(paths.log_file), "event=capability"));
+
+    // The first capability observation happens after the first scriptWait
+    // returns, when ViceHook has entered a game script tick.
+    cap_fake_run_ticks(1);
 
     require_in_both_logs(
         paths,
@@ -150,15 +160,25 @@ void scenario_modern_known(const fs::path& source_plugin) {
     cap_fake_run_ticks(3);
     CHECK(occurrences(host_logs(), "event=capability kind=environment") == 1);
     CHECK(occurrences(read_text(paths.log_file), "event=capability kind=environment") == 1);
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    for (const char* feature : {"radioStationNow", "gameState", "worldToScreen", "raycast", "worldGetNear", "phoneCall"}) {
+        const std::string needle = std::string("event=capability kind=host feature=") + feature + " status=available";
+        CHECK(occurrences(host_logs(), needle) == 1);
+        CHECK(occurrences(read_text(paths.log_file), needle) == 1);
+    }
+    CHECK(occurrences(host_logs(), "event=capability kind=channel") == 4);
+    CHECK(cap_fake_feature_query_count() == 12);
+    CHECK(!contains(host_logs(), "playback=available"));
 }
 
 void scenario_legacy_031(const fs::path& source_plugin) {
     cap_fake_reset();
-    cap_fake_set_feature("gameState", -1);
-    cap_fake_set_feature("phoneCall", -1);
-    cap_fake_set_feature("worldToScreen", -1);
-    cap_fake_set_feature("raycast", -1);
-    cap_fake_set_feature("worldGetNear", -1);
+    CHECK(cap_fake_get_hook_feature_exported());
+    for (const char* feature : {"gameState", "phoneCall", "worldToScreen", "raycast", "worldGetNear"}) {
+        CHECK(!cap_fake_is_exported(feature));
+    }
     const InstallPaths paths = prepare_install(L"legacy-031", source_plugin);
     load_and_start(paths.plugin);
 
@@ -191,6 +211,15 @@ void scenario_legacy_031(const fs::path& source_plugin) {
         "reason=complete_playback_signals_missing present=none "
         "missing=audible_speech_instance,recording_identity,playback_position,speaker_binding "
         "validation=pending_in_game");
+    CHECK(cap_fake_feature_query_count() == 1);
+    cap_fake_run_ticks(kRapidTicks);
+    CHECK(cap_fake_feature_query_count() == 1);
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(cap_fake_feature_query_count() == 2);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=available") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 1);
+    CHECK(!contains(host_logs(), "playback=available"));
 }
 
 void scenario_missing_feature(const fs::path& source_plugin) {
@@ -202,12 +231,12 @@ void scenario_missing_feature(const fs::path& source_plugin) {
 
     require_in_both_logs(
         paths,
-        "event=capability kind=host feature=radioStationNow status=unavailable "
-        "reason=host_reports_unavailable scope=station_selection_only");
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
     require_in_both_logs(
         paths,
-        "event=capability kind=host feature=phoneCall status=unavailable "
-        "reason=host_reports_unavailable scope=phone_call_only_pending_validation");
+        "event=capability kind=host feature=phoneCall status=unknown "
+        "reason=host_search_pending scope=phone_call_only_pending_validation");
     require_in_both_logs(
         paths,
         "event=capability kind=host feature=gameState status=available reason=available "
@@ -234,7 +263,7 @@ void scenario_missing_feature(const fs::path& source_plugin) {
 void scenario_pedestrian_geometry_missing(const fs::path& source_plugin) {
     cap_fake_reset();
     cap_fake_set_feature("worldToScreen", 0);
-    cap_fake_set_feature("raycast", -1);
+    cap_fake_set_feature("raycast", 0);
     cap_fake_set_feature("worldGetNear", 0);
     const InstallPaths paths = prepare_install(L"pedestrian-geometry-missing", source_plugin);
     load_and_start(paths.plugin);
@@ -268,7 +297,7 @@ void scenario_partial_pedestrian_geometry(const fs::path& source_plugin) {
     cap_fake_reset();
     cap_fake_set_feature("worldToScreen", 1);
     cap_fake_set_feature("raycast", 0);
-    cap_fake_set_feature("worldGetNear", -1);
+    cap_fake_set_feature("worldGetNear", 0);
     const InstallPaths paths = prepare_install(L"partial-pedestrian-geometry", source_plugin);
     load_and_start(paths.plugin);
 
@@ -360,7 +389,7 @@ void scenario_future_compatible(const fs::path& source_plugin) {
 void scenario_feature_query_unknown(const fs::path& source_plugin) {
     cap_fake_reset();
     cap_fake_set_feature("radioStationNow", 7);
-    cap_fake_set_feature("gameState", -1);
+    cap_fake_set_feature("gameState", 0);
     const InstallPaths paths = prepare_install(L"feature-query-unknown", source_plugin);
     load_and_start(paths.plugin);
 
@@ -370,12 +399,268 @@ void scenario_feature_query_unknown(const fs::path& source_plugin) {
         "reason=unexpected_feature_result value=7 scope=station_selection_only");
     require_in_both_logs(
         paths,
-        "event=capability kind=host feature=gameState status=unavailable "
-        "reason=host_reports_not_exported scope=state_gate_candidate_pending_validation");
+        "event=capability kind=host feature=gameState status=unknown "
+        "reason=host_search_pending scope=state_gate_candidate_pending_validation");
     require_in_both_logs(
         paths,
         "event=capability kind=host feature=worldToScreen status=available reason=available "
         "scope=screen_projection_candidate_width_candidates");
+}
+
+void scenario_delayed_feature_appears(const fs::path& source_plugin) {
+    cap_fake_reset();
+    cap_fake_set_feature_ready(false);
+    const InstallPaths paths = prepare_install(L"delayed-feature-appears", source_plugin);
+    load_and_start(paths.plugin);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
+    CHECK(!contains(host_logs(), "feature=radioStationNow status=unavailable"));
+    for (const char* feature : {"gameState", "phoneCall", "worldToScreen", "raycast", "worldGetNear"}) {
+        CHECK(contains(host_logs(), std::string("feature=") + feature + " status=unknown reason=host_search_pending"));
+    }
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=none "
+        "missing=audible_playback,recording_identity,playback_position validation=pending_in_game");
+
+    cap_fake_set_feature_ready(true);
+    cap_fake_run_ticks(kRapidTicks);
+    CHECK(cap_fake_feature_query_count() == 6);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 1);
+    CHECK(!contains(host_logs(), "feature=radioStationNow status=available"));
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=available reason=available "
+        "scope=station_selection_only");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=station_selection "
+        "missing=audible_playback,recording_identity,playback_position validation=pending_in_game");
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 2);
+    CHECK(occurrences(read_text(paths.log_file), "feature=radioStationNow") == 2);
+    CHECK(cap_fake_feature_query_count() == 12);
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 2);
+    CHECK(occurrences(read_text(paths.log_file), "feature=radioStationNow") == 2);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 2);
+    CHECK(occurrences(host_logs(), "kind=channel channel=songs") == 1);
+    CHECK(occurrences(host_logs(), "kind=environment") == 1);
+    CHECK(cap_fake_feature_query_count() == 18);
+    CHECK(!contains(host_logs(), "playback=available"));
+}
+
+void scenario_capability_loss_and_recovery(const fs::path& source_plugin) {
+    cap_fake_reset();
+    const InstallPaths paths = prepare_install(L"capability-loss-and-recovery", source_plugin);
+    load_and_start(paths.plugin);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=available reason=available "
+        "scope=station_selection_only");
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 1);
+
+    cap_fake_set_feature("radioStationNow", 0);
+    cap_fake_run_ticks(kRapidTicks);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=available") == 1);
+    CHECK(!contains(host_logs(), "feature=radioStationNow status=unavailable"));
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unavailable "
+        "reason=host_reports_unavailable scope=station_selection_only");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=none "
+        "missing=audible_playback,recording_identity,playback_position validation=pending_in_game");
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 2);
+    CHECK(occurrences(read_text(paths.log_file), "feature=radioStationNow") == 2);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 2);
+    CHECK(cap_fake_feature_query_count() == 12);
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 2);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 2);
+    CHECK(occurrences(host_logs(), "kind=channel channel=pedestrians") == 1);
+    CHECK(cap_fake_feature_query_count() == 18);
+
+    cap_fake_set_feature("radioStationNow", 1);
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=available") == 2);
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=station_selection "
+        "missing=audible_playback,recording_identity,playback_position validation=pending_in_game");
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 3);
+    CHECK(occurrences(host_logs(), "kind=environment") == 1);
+    CHECK(cap_fake_feature_query_count() == 24);
+    CHECK(occurrences(read_text(paths.log_file), "feature=radioStationNow") == 3);
+}
+
+void scenario_pending_to_available(const fs::path& source_plugin) {
+    cap_fake_reset();
+    cap_fake_set_feature("radioStationNow", 0);
+    const InstallPaths paths = prepare_install(L"pending-to-available", source_plugin);
+    load_and_start(paths.plugin);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=unknown") == 1);
+    CHECK(!contains(host_logs(), "feature=radioStationNow status=unavailable"));
+
+    cap_fake_set_feature("radioStationNow", 1);
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=available reason=available "
+        "scope=station_selection_only");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=station_selection "
+        "missing=audible_playback,recording_identity,playback_position validation=pending_in_game");
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=unknown") == 1);
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 2);
+    CHECK(occurrences(host_logs(), "kind=channel channel=police_radio") == 1);
+    CHECK(occurrences(read_text(paths.log_file), "kind=channel channel=car_radio") == 2);
+    CHECK(!contains(host_logs(), "playback=available"));
+}
+
+void scenario_pending_not_converted_by_other_feature(const fs::path& source_plugin) {
+    cap_fake_reset();
+    cap_fake_set_feature("radioStationNow", 0);
+    const InstallPaths paths = prepare_install(L"pending-not-converted-by-other-feature", source_plugin);
+    load_and_start(paths.plugin);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=unknown") == 1);
+    CHECK(!contains(host_logs(), "feature=radioStationNow status=unavailable"));
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=pedestrians") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel") == 4);
+    CHECK(!contains(host_logs(), "playback=available"));
+}
+
+void scenario_pending_capability_never_appears(const fs::path& source_plugin) {
+    cap_fake_reset();
+    cap_fake_set_feature("radioStationNow", 0);
+    const InstallPaths paths = prepare_install(L"pending-capability-never-appears", source_plugin);
+    load_and_start(paths.plugin);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
+    CHECK(cap_fake_feature_query_count() == 6);
+
+    cap_fake_run_ticks(kRapidTicks);
+    CHECK(cap_fake_feature_query_count() == 6);
+
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    CHECK(cap_fake_feature_query_count() == 12);
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
+    CHECK(occurrences(host_logs(), "feature=radioStationNow") == 1);
+    CHECK(!contains(host_logs(), "feature=radioStationNow status=unavailable"));
+    CHECK(!contains(host_logs(), "playback=available"));
+}
+
+void scenario_independent_capability_isolation(const fs::path& source_plugin) {
+    cap_fake_reset();
+    cap_fake_set_feature("radioStationNow", 0);
+    const InstallPaths paths = prepare_install(L"independent-capability-isolation", source_plugin);
+    load_and_start(paths.plugin);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=unknown "
+        "reason=host_search_pending scope=station_selection_only");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=none "
+        "missing=audible_playback,recording_identity,playback_position validation=pending_in_game");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=pedestrians playback=unavailable "
+        "reason=complete_playback_signals_missing present=screen_projection,occlusion_query,nearby_entities "
+        "missing=audible_speech_instance,recording_identity,playback_position,speaker_binding "
+        "validation=pending_in_game");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=songs playback=unavailable "
+        "reason=complete_playback_signals_missing present=none "
+        "missing=active_song_source,song_identity,recording_revision,playback_position "
+        "validation=pending_in_game");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=police_radio playback=unavailable "
+        "reason=complete_playback_signals_missing present=none "
+        "missing=police_report_interface,audible_playback,recording_identity,playback_position "
+        "validation=pending_in_game");
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=phoneCall status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=worldToScreen status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=raycast status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=worldGetNear status=available") == 1);
+    CHECK(!contains(host_logs(), "playback=available"));
+
+    // A single unresolved station-selection capability must not suppress the
+    // five independent host capabilities or make any route look playable.
+    cap_fake_set_feature("radioStationNow", 1);
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+
+    require_in_both_logs(
+        paths,
+        "event=capability kind=host feature=radioStationNow status=available reason=available "
+        "scope=station_selection_only");
+    CHECK(occurrences(host_logs(), "feature=radioStationNow status=unknown") == 1);
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=phoneCall status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=worldToScreen status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=raycast status=available") == 1);
+    CHECK(occurrences(host_logs(), "feature=worldGetNear status=available") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=songs") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=pedestrians") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=police_radio") == 1);
+    CHECK(occurrences(host_logs(), "kind=channel channel=car_radio") == 2);
+    CHECK(!contains(host_logs(), "playback=available"));
 }
 
 void scenario_unsupported_layer(const fs::path& source_plugin) {
@@ -408,6 +693,13 @@ void scenario_unknown_layer(const fs::path& source_plugin) {
         "reason=layer_unknown present=none "
         "missing=active_song_source,song_identity,recording_revision,playback_position "
         "validation=unknown");
+    require_in_both_logs(
+        paths,
+        "event=capability kind=channel channel=car_radio playback=unavailable "
+        "reason=layer_unknown present=station_selection "
+        "missing=audible_playback,recording_identity,playback_position validation=unknown");
+    CHECK(occurrences(host_logs(), "feature=gameState status=available") == 1);
+    CHECK(!contains(host_logs(), "playback=available"));
 }
 
 void scenario_old_hook(const fs::path& source_plugin) {
@@ -510,6 +802,18 @@ int wmain(int argc, wchar_t** argv) {
             scenario_future_compatible(plugin);
         } else if (scenario == L"feature-query-unknown") {
             scenario_feature_query_unknown(plugin);
+        } else if (scenario == L"delayed-feature-appears") {
+            scenario_delayed_feature_appears(plugin);
+        } else if (scenario == L"capability-loss-and-recovery") {
+            scenario_capability_loss_and_recovery(plugin);
+        } else if (scenario == L"pending-to-available") {
+            scenario_pending_to_available(plugin);
+        } else if (scenario == L"pending-not-converted-by-other-feature") {
+            scenario_pending_not_converted_by_other_feature(plugin);
+        } else if (scenario == L"pending-capability-never-appears") {
+            scenario_pending_capability_never_appears(plugin);
+        } else if (scenario == L"independent-capability-isolation") {
+            scenario_independent_capability_isolation(plugin);
         } else if (scenario == L"unsupported-layer") {
             scenario_unsupported_layer(plugin);
         } else if (scenario == L"unknown-layer") {

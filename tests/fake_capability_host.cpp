@@ -22,6 +22,8 @@ std::vector<ScriptEntry> g_scripts;
 std::vector<std::string> g_host_logs;
 std::vector<HMODULE> g_loaded_plugins;
 std::unordered_map<std::string, int> g_features;
+uint32_t g_feature_queries = 0;
+bool g_feature_search_ready = true;
 void* g_runner_fiber = nullptr;
 ScriptEntry* g_current_script = nullptr;
 uint32_t g_hook_version = 0x002000u;
@@ -43,11 +45,15 @@ void initialize_defaults() {
     g_layer = "larp (larp.exe; game image larp-image-test.dll)";
     g_features.clear();
     g_features.emplace("radioStationNow", 1);
+#ifndef CAPABILITY_HOST_LEGACY
     g_features.emplace("gameState", 1);
     g_features.emplace("worldToScreen", 1);
     g_features.emplace("raycast", 1);
     g_features.emplace("worldGetNear", 1);
     g_features.emplace("phoneCall", 1);
+#endif
+    g_feature_queries = 0;
+    g_feature_search_ready = true;
 }
 
 void WINAPI plugin_fiber_entry(void* parameter) {
@@ -142,11 +148,23 @@ __declspec(dllexport) int getLayerName(char* out, int cap) {
 }
 
 __declspec(dllexport) int getHookFeature(const char* name) {
-    if (name == nullptr) {
+    ++g_feature_queries;
+    if (name == nullptr || *name == '\0') {
         return -1;
     }
+    // Official 0.31 and 0.32 check whether the named export exists before
+    // consulting their game-search state. getHookFeature itself has existed
+    // since 0.12 and is present in both hosts.
+    if (GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), name) == nullptr) {
+        return -1;
+    }
+    // Official 0.32 returns 0 for features that need the game until the
+    // background search for engine patterns and natives has finished.
+    if (!g_feature_search_ready) {
+        return 0;
+    }
     const auto found = g_features.find(name);
-    return found == g_features.end() ? -1 : found->second;
+    return found == g_features.end() ? 0 : found->second;
 }
 
 __declspec(dllexport) uint32_t radioStationNow() {
@@ -193,6 +211,13 @@ __declspec(dllexport) int cap_fake_load_plugin(const wchar_t* path) {
     }
     g_loaded_plugins.push_back(module);
     return 1;
+}
+
+__declspec(dllexport) void cap_fake_advance_time(uint64_t milliseconds) {
+    const ULONGLONG started = GetTickCount64();
+    while (GetTickCount64() - started < milliseconds) {
+        Sleep(1);
+    }
 }
 
 __declspec(dllexport) void cap_fake_run_ticks(unsigned int count) {
@@ -250,8 +275,26 @@ __declspec(dllexport) void cap_fake_set_layer_name(const char* name) {
 
 __declspec(dllexport) void cap_fake_set_feature(const char* name, int value) {
     if (name != nullptr) {
-        g_features[std::string(name)] = value;
+        const std::string key(name);
+        g_features[key] = value;
     }
+}
+
+__declspec(dllexport) void cap_fake_set_feature_ready(bool ready) {
+    g_feature_search_ready = ready;
+}
+
+__declspec(dllexport) uint32_t cap_fake_feature_query_count() {
+    return g_feature_queries;
+}
+
+__declspec(dllexport) bool cap_fake_is_exported(const char* name) {
+    return name != nullptr &&
+        GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), name) != nullptr;
+}
+
+__declspec(dllexport) bool cap_fake_get_hook_feature_exported() {
+    return cap_fake_is_exported("getHookFeature");
 }
 
 __declspec(dllexport) uint32_t cap_fake_host_log_count() {

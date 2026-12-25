@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -75,7 +77,32 @@ struct CapabilityReport {
     std::vector<PlaybackChannelReport> channels;
 };
 
-CapabilityReport probe_environment_capabilities(HMODULE vicehook, std::string_view plugin_version);
+// Samples stable environment facts and resolves optional exports once. The
+// runtime constructs the monitor only after the first scriptWait has returned,
+// then polls at a low frequency on later game ticks. poll() queries only
+// discovered exports and returns log lines for changed feature or channel
+// reports. ViceHook answers 0 while it is still searching and 0 afterwards
+// when a feature cannot work on this build. Since the interface does not
+// signal which 0 applies, an unconfirmed 0 stays unknown/host_search_pending.
+// A later 1 makes the feature available, without retroactively turning other
+// pending features into unavailable. Once observed as available, a later 0 or
+// -1 is unavailable; a later 1 restores it.
+class EnvironmentCapabilityMonitor final {
+public:
+    EnvironmentCapabilityMonitor(HMODULE vicehook, std::string_view plugin_version);
+
+    const CapabilityReport& report() const noexcept { return report_; }
+    std::vector<std::string> poll();
+
+private:
+    uint32_t refresh_features();
+
+    int (*feature_query_)(const char*) = nullptr;
+    std::array<bool, 6> feature_export_present_{};
+    uint32_t ever_available_ = 0;
+    CapabilityReport report_;
+};
+
 std::vector<std::string> format_capability_log_lines(const CapabilityReport& report);
 
 }  // namespace leonidaradio::platform

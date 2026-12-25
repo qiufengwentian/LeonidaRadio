@@ -2,6 +2,8 @@
 
 #include "main.h"
 #include "platform/environment_capabilities.hpp"
+#include "platform/hook_version.hpp"
+#include "platform/monotonic_clock.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -17,7 +19,8 @@ namespace leonidaradio::runtime {
 
 namespace {
 
-constexpr uint32_t kMinimumSupportedHookVersion = 0x001F00u;
+constexpr uint64_t kCapabilityRefreshIntervalMs = 250;
+constexpr size_t kMaximumCapabilityFailures = 3;
 
 enum class State {
     fresh,
@@ -39,6 +42,10 @@ struct HostApi {
 HostApi g_host;
 std::atomic<State> g_state{State::fresh};
 std::ofstream* g_log = nullptr;
+std::unique_ptr<platform::EnvironmentCapabilityMonitor> g_capabilities;
+uint64_t g_next_capability_retry = 0;
+bool g_capability_failure_reported = false;
+size_t g_capability_failures = 0;
 
 HostApi resolve_host() noexcept {
     HostApi host;
@@ -52,18 +59,6 @@ HostApi resolve_host() noexcept {
     host.log_line = reinterpret_cast<HostApi::LogLineFn>(
         GetProcAddress(vicehook, "logLine"));
     return host;
-}
-
-std::string format_hook_version(uint32_t version) {
-    char text[32];
-    const int length = std::snprintf(
-        text,
-        sizeof(text),
-        "%u.%u.%u",
-        (version >> 16) & 0xFFu,
-        (version >> 8) & 0xFFu,
-        version & 0xFFu);
-    return length > 0 ? std::string(text, static_cast<size_t>(length)) : std::string("unknown");
 }
 
 std::string timestamp() {
@@ -94,24 +89,61 @@ bool write_log_line(std::ofstream& log, const std::string& line) noexcept {
     }
 }
 
-void write_capability_diagnostics(const HostApi& host) noexcept {
-    try {
-        const platform::CapabilityReport report =
-            platform::probe_environment_capabilities(host.module, LEONIDARADIO_PLUGIN_VERSION);
-        const std::vector<std::string> lines = platform::format_capability_log_lines(report);
-        for (const std::string& line : lines) {
-            if (g_log != nullptr) {
-                write_log_line(*g_log, line);
-            }
-            forward_to_host(host, line);
+void emit_capability_lines(const HostApi& host, const std::vector<std::string>& lines) noexcept {
+    for (const std::string& line : lines) {
+        if (g_log != nullptr) {
+            write_log_line(*g_log, line);
         }
-    } catch (...) {
+        forward_to_host(host, line);
+    }
+}
+
+void report_capability_failure(const HostApi& host) noexcept {
+    try {
         const std::string failure =
             "event=capability kind=diagnostic result=failed reason=unexpected_exception";
-        if (g_log != nullptr) {
-            write_log_line(*g_log, failure);
+        emit_capability_lines(host, {failure});
+    } catch (...) {
+    }
+}
+
+void refresh_capabilities_on_tick(const HostApi& host) noexcept {
+    if (g_state.load(std::memory_order_acquire) != State::running) {
+        return;
+    }
+    try {
+        const uint64_t now = platform::monotonic_milliseconds();
+        if (now < g_next_capability_retry) {
+            return;
         }
-        forward_to_host(host, failure);
+        // Set the next deadline before invoking host code, so an unexpected
+        // feature result cannot cause another round on the next tick.
+        g_next_capability_retry = now + kCapabilityRefreshIntervalMs;
+        std::vector<std::string> lines;
+        if (!g_capabilities) {
+            auto monitor = std::make_unique<platform::EnvironmentCapabilityMonitor>(
+                host.module, LEONIDARADIO_PLUGIN_VERSION);
+            lines = platform::format_capability_log_lines(monitor->report());
+            g_capabilities = std::move(monitor);
+        } else {
+            lines = g_capabilities->poll();
+        }
+        g_capability_failures = 0;
+        g_capability_failure_reported = false;
+        if (!lines.empty()) {
+            emit_capability_lines(host, lines);
+        }
+    } catch (...) {
+        ++g_capability_failures;
+        if (g_capabilities && g_capability_failures < kMaximumCapabilityFailures) {
+            return;
+        }
+        g_capabilities.reset();
+        g_capability_failures = 0;
+        if (!g_capability_failure_reported) {
+            g_capability_failure_reported = true;
+            report_capability_failure(host);
+        }
     }
 }
 
@@ -167,8 +199,8 @@ void initialize_once(HMODULE module) noexcept {
     bool supported_version = true;
     if (g_host.hook_version != nullptr) {
         const uint32_t version = g_host.hook_version();
-        hook_text = format_hook_version(version);
-        supported_version = version >= kMinimumSupportedHookVersion;
+        hook_text = platform::format_hook_version(version);
+        supported_version = platform::is_supported_hook_version(version);
     }
 
     try {
@@ -203,7 +235,6 @@ void initialize_once(HMODULE module) noexcept {
         g_log = opened.release();
         g_state.store(State::running);
         forward_to_host(g_host, initialized);
-        write_capability_diagnostics(g_host);
     } catch (...) {
         if (g_log != nullptr) {
             g_log->close();
@@ -221,10 +252,15 @@ void run_script(HMODULE module) noexcept {
     initialize_once(module);
     for (;;) {
         scriptWait(0);
+        refresh_capabilities_on_tick(g_host);
     }
 }
 
 void shutdown() noexcept {
+    g_capabilities.reset();
+    g_capability_failure_reported = false;
+    g_capability_failures = 0;
+    g_next_capability_retry = 0;
     const State state = g_state.exchange(State::stopped);
     if (state == State::running) {
         const std::string line = "event=shutdown result=ok reason=reload";
