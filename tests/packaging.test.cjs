@@ -301,15 +301,12 @@ function configureAndPackage(target) {
   ];
   const asi = candidates.find(candidate => fs.existsSync(candidate));
   assert.ok(asi, `production target did not produce ${candidates.join(' or ')}`);
-  const packageBuild = path.join(target, 'package');
-  const configurePackage = run(cmake, [
-    '-S', 'packaging', '-B', path.relative(root, packageBuild).replaceAll('\\', '/'),
-    `-DLEONIDARADIO_PRODUCTION_ASI=${asi.replaceAll('\\', '/')}`,
-  ]);
-  assert.equal(configurePackage.status, 0, configurePackage.stderr || configurePackage.stdout);
-  const packaged = run(cmake, ['--build', packageBuild, '--target', 'package'], { timeout: 180000 });
+  // Build the package from the production root. Its package target must use
+  // the ASI from this same clean build, not a copied or separately supplied one.
+  const packaged = runDeveloperCommand(
+    ['--build', buildRoot, '--config', 'Release', '--target', 'package'], { timeout: 180000 });
   assert.equal(packaged.status, 0, packaged.stderr || packaged.stdout);
-  const archiveDirectory = path.join(packageBuild, 'dist');
+  const archiveDirectory = path.join(target, 'packaging', 'dist');
   const archive = path.join(archiveDirectory, manifest.archive.filename);
   assert.ok(fs.existsSync(archive), archive);
   assert.ok(!fs.readdirSync(archiveDirectory).some(name => name.endsWith('.partial')), 'no partial archive');
@@ -465,6 +462,15 @@ test('ctest registration forwards configured tools and never embeds a fixed host
   assert.doesNotMatch(wrapper, /Visual Studio/i);
   assert.ok(testSource.includes('LEONIDARADIO_PACKAGE_CMAKE'));
   assert.ok(testSource.includes('LEONIDARADIO_PACKAGE_SDK'));
+});
+
+test('root archive target builds the standalone packaging entry from this clean production output', () => {
+  const rootSource = read('CMakeLists.txt').toString('utf8');
+  assert.ok(rootSource.includes('add_custom_target(package'), 'production root registers its package target');
+  assert.ok(rootSource.includes('$<TARGET_FILE:LeonidaRadio>'),
+    'package receives the ASI target from the same build');
+  assert.ok(/DEPENDS LeonidaRadio\b/.test(rootSource), 'package builds only after its production target');
+  assert.ok(rootSource.includes('${CMAKE_CURRENT_SOURCE_DIR}/packaging'), 'package configures the manifest-driven entry');
 });
 
 test('the package target installs only whitelisted content, writes the ZIP under dist, and rejects wrong ASI',

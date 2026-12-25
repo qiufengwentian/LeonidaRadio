@@ -24,6 +24,8 @@ constexpr ULONGLONG kInitAppendBudgetMs = 750;
 constexpr ULONGLONG kWorkerAppendBudgetMs = 500;
 constexpr ULONGLONG kMinBudgetObservedMs = 180;
 constexpr ULONGLONG kMaxBudgetSchedulingSlackMs = 400;
+constexpr uint64_t kObservationHeadroomBytes = 4096u;
+constexpr uint64_t kShutdownRotationReserveBytes = 32u;
 
 class TestFailure : public std::runtime_error {
 public:
@@ -224,6 +226,13 @@ void seed_log(const fs::path& path, uint64_t size) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     CHECK(output.is_open());
     output << std::string(static_cast<size_t>(size), 'x');
+    CHECK(output.good());
+}
+
+void append_fill(const fs::path& path, uint64_t bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::app);
+    CHECK(output.is_open());
+    output << std::string(static_cast<size_t>(bytes), 'y');
     CHECK(output.good());
 }
 
@@ -439,7 +448,9 @@ fs::path rotated_log_path(const InstallPaths& paths) {
 
 void scenario_bounded_reload_log(const fs::path& source_plugin) {
     const InstallPaths paths = prepare_install(L"bounded-reload-log", source_plugin);
-    seed_log(paths.log_file, kMaxLifecycleLogBytes - 120u);
+    // Leave enough room for the initial lifecycle record and the production
+    // environment/channel observation batch that follows the first wait tick.
+    seed_log(paths.log_file, kMaxLifecycleLogBytes - kObservationHeadroomBytes);
     const fs::path rotated = rotated_log_path(paths);
     CHECK(!fs::exists(rotated));
 
@@ -449,6 +460,17 @@ void scenario_bounded_reload_log(const fs::path& source_plugin) {
     const std::string before_reload = read_text(paths.log_file);
     CHECK(contains(before_reload, "event=init result=ok"));
     CHECK(!contains(before_reload, "event=shutdown"));
+
+    // Simulate observations filling the bounded log before the unload notice.
+    // Its record exceeds the remaining room, so the worker must rotate without
+    // crossing the per-file bound, and its notice must reach the new file.
+    const uint64_t occupied = present_file_size(paths.log_file);
+    CHECK(occupied < kMaxLifecycleLogBytes - kShutdownRotationReserveBytes);
+    append_fill(
+        paths.log_file,
+        kMaxLifecycleLogBytes - kShutdownRotationReserveBytes - occupied);
+    CHECK(present_file_size(paths.log_file) ==
+        kMaxLifecycleLogBytes - kShutdownRotationReserveBytes);
 
     fake_reload_all();
     CHECK(fake_wait_for_unloads(3000) == 1);
