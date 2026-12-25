@@ -1,6 +1,7 @@
 #include "fake_vicehook_api.h"
 
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <atomic>
 #include <cstdint>
@@ -26,8 +27,16 @@ constexpr ULONGLONG kMinBudgetObservedMs = 180;
 constexpr ULONGLONG kMaxBudgetSchedulingSlackMs = 400;
 constexpr uint64_t kObservationHeadroomBytes = 4096u;
 constexpr uint64_t kShutdownRotationReserveBytes = 32u;
+constexpr char kHudRunning[] = "event=hud result=ok state=running";
+constexpr char kHudFontMissing[] =
+    "event=hud result=failed state=failed reason=font_file_not_found";
 
 class TestFailure : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class EnvironmentPending : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -219,12 +228,88 @@ bool wait_for_file(const fs::path& path, const std::string& needle, unsigned int
     }
 }
 
+bool wait_for_file_occurrences(
+    const fs::path& path,
+    const std::string& needle,
+    size_t expected,
+    unsigned int timeout_ms) {
+    const ULONGLONG started = GetTickCount64();
+    for (;;) {
+        try {
+            if (occurrences(read_text(path), needle) >= expected) {
+                return true;
+            }
+        } catch (const TestFailure&) {
+        }
+        if (GetTickCount64() - started >= timeout_ms) {
+            return false;
+        }
+        Sleep(10);
+    }
+}
+
+bool wait_for_host_occurrences(
+    const std::string& needle,
+    size_t expected,
+    unsigned int timeout_ms) {
+    const ULONGLONG started = GetTickCount64();
+    for (;;) {
+        if (occurrences(host_logs(), needle) >= expected) {
+            return true;
+        }
+        if (GetTickCount64() - started >= timeout_ms) {
+            return false;
+        }
+        Sleep(10);
+    }
+}
+
+void require_desktop_environment() {
+    BOOL enabled = FALSE;
+    const HRESULT composition = DwmIsCompositionEnabled(&enabled);
+    if (FAILED(composition) || enabled == FALSE) {
+        std::ostringstream message;
+        message << "DWM composition unavailable (DwmIsCompositionEnabled=0x"
+                << std::hex << static_cast<unsigned long>(composition)
+                << ", enabled=" << (enabled != FALSE ? 1 : 0) << ")";
+        throw EnvironmentPending(message.str());
+    }
+    const HWINSTA station = GetProcessWindowStation();
+    USEROBJECTFLAGS flags{};
+    DWORD returned = 0;
+    if (station == nullptr ||
+        GetUserObjectInformationW(
+            station, UOI_FLAGS, &flags, sizeof(flags), &returned) == FALSE ||
+        (flags.dwFlags & WSF_VISIBLE) == 0) {
+        throw EnvironmentPending("interactive window station unavailable");
+    }
+}
+
+void install_maple_font(const InstallPaths& paths) {
+    wchar_t source_root[32768];
+    const DWORD length = GetEnvironmentVariableW(
+        L"LEONIDARADIO_SOURCE_DIR", source_root, static_cast<DWORD>(std::size(source_root)));
+    CHECK(length > 0 && length < std::size(source_root));
+    const fs::path source =
+        fs::path(std::wstring(source_root, length)) / L"demos" / L"hud" / L"Maple.ttf";
+    const fs::path destination = paths.companion / L"fonts" / L"Maple.ttf";
+    std::error_code error;
+    fs::create_directories(destination.parent_path(), error);
+    CHECK(!error);
+    fs::copy_file(
+        source, destination, fs::copy_options::overwrite_existing, error);
+    CHECK(!error);
+    CHECK(fs::exists(destination));
+    CHECK(present_file_size(source) == present_file_size(destination));
+}
+
 void scenario_hud_lifecycle(const fs::path& source_plugin) {
     const InstallPaths paths = prepare_install(L"hud-lifecycle", source_plugin);
     load_and_start(paths.plugin);
     CHECK(fake_active_scripts() == 1);
     CHECK(contains(host_logs(), "event=init result=ok"));
-    CHECK(wait_for_file(paths.log_file, "event=hud", 8000));
+    CHECK(wait_for_file(paths.log_file, kHudFontMissing, 8000));
+    CHECK(wait_for_host_occurrences(kHudFontMissing, 1, 1200));
     CHECK(occurrences(host_logs(), "event=hud") == 1);
     CHECK(fake_unload_handler_registrations() == 1);
 
@@ -233,13 +318,58 @@ void scenario_hud_lifecycle(const fs::path& source_plugin) {
     CHECK(fake_wait_for_unloads(8000) == 1);
     CHECK(fake_unload_handler_calls() == 1);
     const std::string own = read_text_retry(paths.log_file, 1200);
-    CHECK(contains(own, "event=hud"));
+    CHECK(contains(own, kHudFontMissing));
+    CHECK(!contains(own, kHudRunning));
     CHECK(contains(own, "event=shutdown result=ok reason=reload"));
 
     load_and_start(paths.plugin);
     CHECK(fake_active_scripts() == 1);
+    CHECK(wait_for_file_occurrences(paths.log_file, kHudFontMissing, 2, 8000));
+    CHECK(wait_for_host_occurrences(kHudFontMissing, 2, 1200));
+    const std::string restarted = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(restarted, "event=init result=ok") == 2);
+    CHECK(occurrences(restarted, kHudFontMissing) == 2);
+    CHECK(!contains(restarted, kHudRunning));
+}
+
+void scenario_hud_lifecycle_installed(const fs::path& source_plugin) {
+    require_desktop_environment();
+    const InstallPaths paths = prepare_install(L"hud-lifecycle-installed", source_plugin);
+    install_maple_font(paths);
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(contains(host_logs(), "event=init result=ok"));
     CHECK(wait_for_file(paths.log_file, "event=hud", 8000));
-    CHECK(occurrences(read_text(paths.log_file), "event=init result=ok") == 2);
+    const std::string started = read_text_retry(paths.log_file, 1200);
+    if (!contains(started, kHudRunning) ||
+        !contains(started, "font_family=\"Maple Mono CN\"") ||
+        !contains(started, "window_created=1") ||
+        !contains(started, "graphics_ready=1") ||
+        !contains(started, "backend=\"directcomposition-bgra-premultiplied\"")) {
+        throw TestFailure(
+            "HUD owner did not start with the installed Maple font:\n" + started);
+    }
+    CHECK(wait_for_host_occurrences(kHudRunning, 1, 1200));
+    CHECK(occurrences(host_logs(), "event=hud") == 1);
+    CHECK(fake_unload_handler_registrations() == 1);
+    CHECK(!contains(read_text_retry(paths.log_file, 1200), "event=hud result=failed"));
+
+    fake_reload_all();
+    CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
+    CHECK(fake_wait_for_unloads(8000) == 1);
+    CHECK(fake_unload_handler_calls() == 1);
+    const std::string reloaded = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(reloaded, kHudRunning) == 1);
+    CHECK(contains(reloaded, "event=shutdown result=ok reason=reload"));
+
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(wait_for_file_occurrences(paths.log_file, kHudRunning, 2, 8000));
+    CHECK(wait_for_host_occurrences(kHudRunning, 2, 1200));
+    const std::string restarted = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(restarted, "event=init result=ok") == 2);
+    CHECK(occurrences(restarted, kHudRunning) == 2);
+    CHECK(!contains(restarted, "event=hud result=failed"));
 }
 
 void seed_log(const fs::path& path, uint64_t size) {
@@ -1005,6 +1135,8 @@ int wmain(int argc, wchar_t** argv) {
                 scenario_initialize(plugin);
             } else if (scenario == L"hud-lifecycle") {
                 scenario_hud_lifecycle(plugin);
+            } else if (scenario == L"hud-lifecycle-installed") {
+                scenario_hud_lifecycle_installed(plugin);
             } else if (scenario == L"duplicate-start") {
                 scenario_duplicate_start(plugin);
             } else if (scenario == L"duplicate-load") {
@@ -1052,6 +1184,9 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(fake_invalid_script_waits() == 0);
         std::cout << "PASS: scenario\n";
         return 0;
+    } catch (const EnvironmentPending& pending) {
+        std::cerr << "ENVIRONMENT_PENDING: " << pending.what() << "\n";
+        return 77;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: scenario: " << error.what() << "\n";
         return 1;
