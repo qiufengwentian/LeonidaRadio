@@ -213,6 +213,38 @@ void test_rebuild_reason_follows_most_recent_request_after_cache_hit() {
     CHECK(cache->statistics().last_rebuild_reason == "font_size");
 }
 
+void test_rebuild_reason_reports_the_changed_style_not_the_first_cached_variant() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 8);
+    for (const auto& variant : {std::pair{48.0, -40}, std::pair{48.0, 0}, std::pair{96.0, -40}}) {
+        const auto layout = cache->layout_line(
+            L"海岸", {.font_size = variant.first, .spacing_percent = variant.second});
+        CHECK(layout != nullptr);
+    }
+    CHECK(cache->statistics().line_layout_builds == 3);
+    const auto spacing_only = cache->layout_line(
+        L"海岸", {.font_size = 96.0, .spacing_percent = -50});
+    CHECK(spacing_only != nullptr);
+    CHECK(cache->statistics().line_layout_builds == 4);
+    CHECK(cache->statistics().last_rebuild_reason == "spacing");
+
+    const auto resized = cache->layout_line(
+        L"海岸", {.font_size = 120.0, .spacing_percent = -50});
+    CHECK(resized != nullptr);
+    CHECK(cache->statistics().line_layout_builds == 5);
+    CHECK(cache->statistics().last_rebuild_reason == "font_size");
+
+    const auto new_content = cache->layout_line(
+        L"山路", {.font_size = 48.0, .spacing_percent = -50});
+    CHECK(new_content != nullptr);
+    CHECK(cache->statistics().line_layout_builds == 6);
+    CHECK(cache->statistics().last_rebuild_reason == "content");
+}
+
 void test_single_entry_cache_eviction_returns_requested_text_and_size() {
     auto font = load_font();
     CHECK(font != nullptr);
@@ -405,6 +437,7 @@ int main() {
     test_scale_and_cache_recompute_are_real_and_color_independent();
     test_cache_eviction_returns_the_new_layout_and_tracks_real_reason();
     test_rebuild_reason_follows_most_recent_request_after_cache_hit();
+    test_rebuild_reason_reports_the_changed_style_not_the_first_cached_variant();
     test_single_entry_cache_eviction_returns_requested_text_and_size();
     test_zero_spacing_preserves_directwrite_glyph_offsets_and_advances();
     test_token_caches_reuse_shared_han_clusters_and_latin_segments();

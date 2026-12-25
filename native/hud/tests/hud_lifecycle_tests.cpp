@@ -8,6 +8,7 @@
 namespace {
 
 int failures = 0;
+bool environment_unsupported = false;
 
 void check(bool condition, const char* expression, int line) {
     if (!condition) {
@@ -17,6 +18,11 @@ void check(bool condition, const char* expression, int line) {
 }
 
 #define CHECK(expression) check((expression), #expression, __LINE__)
+
+void skip_environment(const char* reason) {
+    environment_unsupported = true;
+    std::fprintf(stderr, "ENVIRONMENT_UNSUPPORTED: %s\n", reason);
+}
 
 std::filesystem::path module_path() {
     wchar_t path[MAX_PATH]{};
@@ -87,6 +93,10 @@ struct HostWindow {
 };
 
 bool bring_to_foreground(HWND window) {
+    if (const char* forced = std::getenv("LEONIDARADIO_HUD_TEST_FORCE_NO_FOREGROUND");
+        forced != nullptr && std::string(forced) == "1") {
+        return false;
+    }
     ShowWindow(window, SW_SHOWNORMAL);
     SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(window);
@@ -228,7 +238,7 @@ void test_reload_stop_after_resize_redraws_through_the_real_worker() {
     }
     const auto font = (source_root() / "demos" / "hud" / "Maple.ttf").wstring();
     if (!bring_to_foreground(host.hwnd)) {
-        std::fprintf(stderr, "ENVIRONMENT_UNSUPPORTED: lifecycle host could not become foreground\n");
+        skip_environment("lifecycle host could not become foreground");
         unload(api);
         return;
     }
@@ -265,7 +275,7 @@ void test_destructor_without_request_stop_owns_shutdown() {
     }
     const auto font = (source_root() / "demos" / "hud" / "Maple.ttf").wstring();
     if (!bring_to_foreground(host.hwnd)) {
-        std::fprintf(stderr, "ENVIRONMENT_UNSUPPORTED: lifecycle host could not become foreground\n");
+        skip_environment("lifecycle host could not become foreground");
         unload(api);
         return;
     }
@@ -305,6 +315,11 @@ int main() {
     if (failures != 0) {
         std::fprintf(stderr, "%d lifecycle test checks failed\n", failures);
         return 1;
+    }
+    if (environment_unsupported) {
+        std::fprintf(stderr,
+            "ENVIRONMENT_UNSUPPORTED: lifecycle test run incomplete; foreground-dependent scenarios did not execute\n");
+        return 77;
     }
     std::puts("HUD DLL lifecycle tests passed.");
     return 0;

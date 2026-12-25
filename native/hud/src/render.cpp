@@ -2,7 +2,11 @@
 
 #include <windows.h>
 #include <d2d1.h>
+#include <d2d1_1.h>
+#include <d2d1effects.h>
+#include <d3d11.h>
 #include <dwrite.h>
+#include <dxgi.h>
 #include <objbase.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -17,22 +21,30 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+// d2d1.lib does not export built-in effect CLSIDs; use the documented GUID
+// value from d2d1effects.h directly instead of requiring a symbol export.
+constexpr GUID kShadowEffectId{
+    0xC67EA361, 0x1863, 0x4E69, {0x89, 0xDB, 0x69, 0x5D, 0x3E, 0x9A, 0x5B, 0x6B}};
+
 class ScopedCom {
 public:
     ScopedCom() {
         const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        owned_ = SUCCEEDED(result);
+        initialized_ = SUCCEEDED(result);
+        succeeded_ = initialized_ || result == RPC_E_CHANGED_MODE;
     }
     ~ScopedCom() {
-        if (owned_) {
+        if (initialized_) {
             CoUninitialize();
         }
     }
+    [[nodiscard]] bool succeeded() const noexcept { return succeeded_; }
     ScopedCom(const ScopedCom&) = delete;
     ScopedCom& operator=(const ScopedCom&) = delete;
 
 private:
-    bool owned_ = false;
+    bool initialized_ = false;
+    bool succeeded_ = false;
 };
 
 D2D1_COLOR_F to_color(std::uint32_t bgra, double opacity) {
@@ -117,19 +129,13 @@ HRESULT save_png(IWICImagingFactory* factory, IWICBitmap* bitmap, const std::fil
     return encoder->Commit();
 }
 
-}  // namespace
-
-NativeTextRenderer::NativeTextRenderer() = default;
-NativeTextRenderer::~NativeTextRenderer() = default;
-
-bool NativeTextRenderer::draw_glyph_runs(
-    void* render_target,
+bool record_glyph_runs(
+    ID2D1DeviceContext* target,
     const LineLayout& layout,
     double origin_x,
     double origin_y,
     std::uint32_t text_color,
-    double opacity) const {
-    auto* target = static_cast<ID2D1RenderTarget*>(render_target);
+    double opacity) {
     auto* font_face = static_cast<IDWriteFontFace*>(layout.native_font_face);
     if (target == nullptr || font_face == nullptr || opacity <= 0.0) {
         return false;
@@ -179,6 +185,91 @@ bool NativeTextRenderer::draw_glyph_runs(
     return drew_any;
 }
 
+}  // namespace
+
+NativeTextRenderer::NativeTextRenderer() = default;
+NativeTextRenderer::~NativeTextRenderer() = default;
+
+bool NativeTextRenderer::clear_target(void* render_target) const {
+    auto* target = static_cast<ID2D1DeviceContext*>(render_target);
+    if (target == nullptr) {
+        return false;
+    }
+    target->BeginDraw();
+    target->Clear(D2D1::ColorF(0, 0.0f));
+    return SUCCEEDED(target->EndDraw());
+}
+
+bool NativeTextRenderer::draw_glyph_runs(
+    void* render_target,
+    const LineLayout& layout,
+    double origin_x,
+    double origin_y,
+    std::uint32_t text_color,
+    double opacity,
+    const TextShadowStyle& shadow) const {
+    auto* target = static_cast<ID2D1DeviceContext*>(render_target);
+    if (target == nullptr || layout.native_font_face == nullptr || opacity <= 0.0) {
+        return false;
+    }
+    if (!shadow.enabled || shadow.color == 0) {
+        target->BeginDraw();
+        const bool drew = record_glyph_runs(
+            target, layout, origin_x, origin_y, text_color, opacity);
+        return SUCCEEDED(target->EndDraw()) && drew;
+    }
+    // DrawGlyphRun cannot draw into a command list's own target while the
+    // shadow effect consumes that list (D1159). Record closed text geometry
+    // once, blur its alpha with Direct2D's built-in shadow effect, then draw
+    // the unmodified glyphs over it.
+    ComPtr<ID2D1Image> previous_target;
+    target->GetTarget(previous_target.GetAddressOf());
+    ComPtr<ID2D1CommandList> glyphs;
+    if (FAILED(target->CreateCommandList(glyphs.GetAddressOf()))) {
+        return false;
+    }
+    target->SetTarget(glyphs.Get());
+    target->BeginDraw();
+    // Only the glyph alpha feeds the shadow effect. The actual copy of the
+    // text is drawn directly afterward with its requested color and opacity.
+    bool recorded = false;
+    recorded = record_glyph_runs(
+        target, layout, origin_x, origin_y, 0xFFFFFFFFu, opacity);
+    const HRESULT recorded_result = target->EndDraw();
+    const HRESULT close_result = glyphs->Close();
+    target->SetTarget(previous_target.Get());
+    if (!recorded || FAILED(recorded_result) || FAILED(close_result)) {
+        return false;
+    }
+    ComPtr<ID2D1Effect> effect;
+    if (FAILED(target->CreateEffect(kShadowEffectId, effect.GetAddressOf()))) {
+        // Keep a readable baseline if a driver rejects the optional effect.
+        return record_glyph_runs(
+            target, layout, origin_x, origin_y, text_color, opacity);
+    }
+    const FLOAT sigma = static_cast<FLOAT>(std::max(0.0, shadow.blur_sigma));
+    const D2D1_VECTOR_4F color{
+        static_cast<FLOAT>((shadow.color >> 16) & 0xFFu) / 255.0f,
+        static_cast<FLOAT>((shadow.color >> 8) & 0xFFu) / 255.0f,
+        static_cast<FLOAT>(shadow.color & 0xFFu) / 255.0f,
+        static_cast<FLOAT>((shadow.color >> 24) & 0xFFu) / 255.0f};
+    if (FAILED(effect->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, sigma)) ||
+        FAILED(effect->SetValue(D2D1_SHADOW_PROP_COLOR, color))) {
+        return record_glyph_runs(
+            target, layout, origin_x, origin_y, text_color, opacity);
+    }
+    effect->SetInput(0, glyphs.Get());
+    const D2D1_POINT_2F shadow_offset{
+        static_cast<FLOAT>(shadow.offset_x), static_cast<FLOAT>(shadow.offset_y)};
+    target->BeginDraw();
+    target->DrawImage(
+        effect.Get(), &shadow_offset, nullptr,
+        D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    const bool drew = record_glyph_runs(
+        target, layout, origin_x, origin_y, text_color, opacity);
+    return SUCCEEDED(target->EndDraw()) && drew;
+}
+
 OffscreenFrame NativeTextRenderer::render_offscreen(
     const MapleFont&,
     const LineLayout& layout,
@@ -188,7 +279,8 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
     double origin_y,
     std::uint32_t text_color,
     double opacity,
-    const std::filesystem::path& png_path) const {
+    const std::filesystem::path& png_path,
+    const TextShadowStyle& shadow) const {
     OffscreenFrame frame;
     if (width == 0 || height == 0) {
         return frame;
@@ -201,6 +293,9 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
         return frame;
     }
     const ScopedCom com;
+    if (!com.succeeded()) {
+        return frame;
+    }
     ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(
             CLSID_WICImagingFactory,
@@ -209,68 +304,115 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
             IID_PPV_ARGS(&wic)))) {
         return frame;
     }
-    ComPtr<IWICBitmap> bitmap;
-    if (FAILED(wic->CreateBitmap(
-            width,
-            height,
-            GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapCacheOnLoad,
-            bitmap.GetAddressOf()))) {
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<ID3D11DeviceContext> d3d_context;
+    ComPtr<IDXGIDevice> dxgi_device;
+    if (FAILED(D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_WARP,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr,
+            0,
+            D3D11_SDK_VERSION,
+            d3d.GetAddressOf(),
+            nullptr,
+            d3d_context.GetAddressOf()))) {
         return frame;
     }
-    ComPtr<ID2D1Factory> d2d_factory;
+    D3D11_TEXTURE2D_DESC texture_description{};
+    texture_description.Width = width;
+    texture_description.Height = height;
+    texture_description.MipLevels = 1;
+    texture_description.ArraySize = 1;
+    texture_description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture_description.SampleDesc.Count = 1;
+    texture_description.Usage = D3D11_USAGE_DEFAULT;
+    texture_description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(d3d->CreateTexture2D(&texture_description, nullptr, texture.GetAddressOf()))) {
+        return frame;
+    }
+    ComPtr<IDXGISurface> surface;
+    if (FAILED(texture.As(&surface))) {
+        return frame;
+    }
+    if (FAILED(d3d.As(&dxgi_device))) {
+        return frame;
+    }
+    ComPtr<ID2D1Factory1> d2d_factory;
+    ComPtr<ID2D1Device> d2d_device;
+    ComPtr<ID2D1DeviceContext> target;
     if (FAILED(D2D1CreateFactory(
             D2D1_FACTORY_TYPE_SINGLE_THREADED,
-            __uuidof(ID2D1Factory),
-            reinterpret_cast<void**>(d2d_factory.GetAddressOf())))) {
+            __uuidof(ID2D1Factory1),
+            nullptr,
+            reinterpret_cast<void**>(d2d_factory.GetAddressOf()))) ||
+        FAILED(d2d_factory->CreateDevice(dxgi_device.Get(), d2d_device.GetAddressOf())) ||
+        FAILED(d2d_device->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, target.GetAddressOf()))) {
         return frame;
     }
-    const D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    const D2D1_BITMAP_PROPERTIES1 bitmap_properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f,
         96.0f);
-    ComPtr<ID2D1RenderTarget> target;
-    if (FAILED(d2d_factory->CreateWicBitmapRenderTarget(bitmap.Get(), properties, target.GetAddressOf()))) {
+    ComPtr<ID2D1Bitmap1> render_bitmap;
+    if (FAILED(target->CreateBitmapFromDxgiSurface(
+            surface.Get(), &bitmap_properties, render_bitmap.GetAddressOf()))) {
         return frame;
     }
+    target->SetTarget(render_bitmap.Get());
     target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    target->BeginDraw();
-    target->Clear(D2D1::ColorF(0, 0.0f));
-    (void)draw_glyph_runs(
-        target.Get(),
-        layout,
-        origin_x,
-        origin_y,
-        text_color,
-        opacity);
-    if (FAILED(target->EndDraw())) {
+    if (!clear_target(target.Get())) {
         return frame;
     }
-    ComPtr<IWICBitmapLock> lock;
-    WICRect rectangle{0, 0, static_cast<INT>(width), static_cast<INT>(height)};
-    if (FAILED(bitmap->Lock(&rectangle, WICBitmapLockRead, lock.GetAddressOf()))) {
+    const bool drew = draw_glyph_runs(
+        target.Get(), layout, origin_x, origin_y, text_color, opacity, shadow);
+    target->SetTarget(nullptr);
+    if (!drew) {
         return frame;
     }
-    UINT buffer_size = 0;
-    BYTE* buffer = nullptr;
-    UINT stride = 0;
-    if (FAILED(lock->GetDataPointer(&buffer_size, &buffer)) ||
-        FAILED(lock->GetStride(&stride)) ||
-        buffer == nullptr ||
-        buffer_size < frame.premultiplied_bgra.size() ||
-        stride < frame.stride) {
+    // D2D1.1 flushes device-context commands with Flush (not a D3D11 immediate
+    // context call), so issue the readback after the rendered batch is done.
+    target->Flush(nullptr, nullptr);
+    D3D11_TEXTURE2D_DESC staging_description = texture_description;
+    staging_description.Usage = D3D11_USAGE_STAGING;
+    staging_description.BindFlags = 0;
+    staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_description.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(d3d->CreateTexture2D(&staging_description, nullptr, staging.GetAddressOf()))) {
+        return frame;
+    }
+    d3d_context->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d3d_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) ||
+        mapped.pData == nullptr || mapped.RowPitch < frame.stride) {
         return frame;
     }
     for (std::uint32_t row = 0; row < height; ++row) {
         std::memcpy(
             frame.premultiplied_bgra.data() + static_cast<std::size_t>(row) * frame.stride,
-            buffer + static_cast<std::size_t>(row) * stride,
+            static_cast<const std::uint8_t*>(mapped.pData) +
+                static_cast<std::size_t>(row) * mapped.RowPitch,
             frame.stride);
     }
+    d3d_context->Unmap(staging.Get(), 0);
     if (!png_path.empty()) {
-        save_png(wic.Get(), bitmap.Get(), png_path);
+        ComPtr<IWICBitmap> bitmap;
+        if (SUCCEEDED(wic->CreateBitmapFromMemory(
+                width,
+                height,
+                GUID_WICPixelFormat32bppPBGRA,
+                frame.stride,
+                static_cast<UINT>(frame.premultiplied_bgra.size()),
+                frame.premultiplied_bgra.data(),
+                bitmap.GetAddressOf()))) {
+            save_png(wic.Get(), bitmap.Get(), png_path);
+        }
     }
     return frame;
 }
