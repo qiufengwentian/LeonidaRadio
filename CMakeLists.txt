@@ -48,6 +48,7 @@ target_include_directories(LeonidaRadio PRIVATE
   "${LEONIDARADIO_VICEHOOK_SDK}/inc"
   "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(LeonidaRadio PRIVATE "${LEONIDARADIO_VICEHOOK_SDK}/lib/ViceHook.lib")
+target_link_libraries(LeonidaRadio PRIVATE leonidaradio_radio)
 target_compile_definitions(LeonidaRadio PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
   LEONIDARADIO_PLUGIN_VERSION="${PROJECT_VERSION}")
@@ -55,6 +56,7 @@ target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 
 include(CTest)
 add_subdirectory(native/resources)
+add_subdirectory(native/radio)
 
 if(BUILD_TESTING)
   add_library(fake_vicehook SHARED
@@ -174,7 +176,8 @@ if(BUILD_TESTING)
       old-hook
       reload-diagnostic-once
       host-io-failure-isolated
-      stability-isolated)
+      stability-isolated
+      radio-provider-selection-and-switch)
     add_test(
       NAME "LeonidaRadio.Capability.${scenario}"
       COMMAND $<TARGET_FILE:leonidaradio_capability_tests_modern> "${scenario}" $<TARGET_FILE:LeonidaRadio>)

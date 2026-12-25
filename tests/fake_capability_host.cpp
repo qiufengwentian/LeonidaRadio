@@ -38,6 +38,7 @@ bool g_feature_search_ready = true;
 void* g_runner_fiber = nullptr;
 ScriptEntry* g_current_script = nullptr;
 uint32_t g_hook_version = 0x002000u;
+uint32_t g_radio_station = 0x1234u;
 uint32_t g_game_version = 1794606036u;
 std::string g_hook_build = "0.32.0 release test";
 std::string g_game_build = "Xbox Series 1.0.2.1";
@@ -52,6 +53,7 @@ void initialize_defaults() {
     g_hook_build = "0.32.0 release test";
 #endif
     g_game_version = 1794606036u;
+    g_radio_station = 0x1234u;
     g_game_build = "Xbox Series 1.0.2.1";
     g_layer = "larp (larp.exe; game image larp-image-test.dll)";
     g_features.clear();
@@ -183,7 +185,7 @@ __declspec(dllexport) int getHookFeature(const char* name) {
 }
 
 __declspec(dllexport) uint32_t radioStationNow() {
-    return 0x1234u;
+    return g_radio_station;
 }
 
 #ifndef CAPABILITY_HOST_LEGACY
@@ -312,6 +314,10 @@ __declspec(dllexport) void cap_fake_set_feature(const char* name, int value) {
         const std::string key(name);
         g_features[key] = value;
     }
+}
+
+__declspec(dllexport) void cap_fake_set_radio_station(uint32_t station) {
+    g_radio_station = station;
 }
 
 __declspec(dllexport) void cap_fake_set_feature_ready(bool ready) {

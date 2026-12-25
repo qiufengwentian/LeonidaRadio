@@ -15,6 +15,7 @@ __declspec(dllexport) void cap_fake_set_game_build_name(const char* name);
 __declspec(dllexport) void cap_fake_set_hook_build(const char* name);
 __declspec(dllexport) void cap_fake_set_layer_name(const char* name);
 __declspec(dllexport) void cap_fake_set_feature(const char* name, int value);
+__declspec(dllexport) void cap_fake_set_radio_station(uint32_t station);
 __declspec(dllexport) void cap_fake_set_feature_ready(bool ready);
 __declspec(dllexport) uint32_t cap_fake_feature_query_count();
 __declspec(dllexport) bool cap_fake_is_exported(const char* name);

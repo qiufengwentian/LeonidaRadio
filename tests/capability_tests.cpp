@@ -771,6 +771,38 @@ void scenario_stability_isolated(const fs::path& source_plugin) {
     CHECK(occurrences(host_logs(), "event=capability kind=channel") == 4);
 }
 
+void scenario_radio_provider_selection_and_switch(const fs::path& source_plugin) {
+    cap_fake_reset();
+    cap_fake_set_radio_station(0x1234u);
+    const InstallPaths paths = prepare_install(L"radio-provider-selection-and-switch", source_plugin);
+    load_and_start(paths.plugin, 2);
+
+    const std::string initial =
+        "event=radio_provider state=invalid_state generation=0 station=4660 powered=no "
+        "retuning=no audible=unverified identity=absent position=absent mapping=unverified "
+        "missing=verified_audible_evidence,verified_recording_identity,trusted_progress,"
+        "verified_recording_to_audio_id_mapping "
+        "reasons=not_audible,invalid_position,invalid_recording";
+    require_in_both_logs(paths, initial);
+    CHECK(!contains(host_logs(), "state=playing"));
+    CHECK(!contains(host_logs(), "audio_id="));
+
+    cap_fake_set_radio_station(0x5678u);
+    cap_fake_run_ticks(1);
+    CHECK(!contains(host_logs(), "station=22136"));
+    cap_fake_advance_time(300);
+    cap_fake_run_ticks(1);
+    require_in_both_logs(
+        paths,
+        "event=radio_provider state=invalid_state generation=0 station=22136 powered=no "
+        "retuning=no audible=unverified identity=absent position=absent mapping=unverified "
+        "missing=verified_audible_evidence,verified_recording_identity,trusted_progress,"
+        "verified_recording_to_audio_id_mapping");
+    cap_fake_run_ticks(20);
+    CHECK(occurrences(host_logs(), "event=radio_provider ") == 2);
+    CHECK(occurrences(read_text(paths.log_file), "event=radio_provider ") == 2);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -826,6 +858,8 @@ int wmain(int argc, wchar_t** argv) {
             scenario_host_io_failure_isolated(plugin);
         } else if (scenario == L"stability-isolated") {
             scenario_stability_isolated(plugin);
+        } else if (scenario == L"radio-provider-selection-and-switch") {
+            scenario_radio_provider_selection_and_switch(plugin);
         } else {
             std::cerr << "unknown scenario\n";
             return 2;
