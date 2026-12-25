@@ -185,3 +185,34 @@ if(BUILD_TESTING)
     COMMAND $<TARGET_FILE:leonidaradio_capability_tests_legacy> "legacy-031" $<TARGET_FILE:LeonidaRadio>)
   set_tests_properties("LeonidaRadio.Capability.legacy-031" PROPERTIES TIMEOUT 30)
 endif()
+
+# The standalone packaging project owns its build directory and manifest checks.
+# Register a root target that configures and builds it against the ASI from
+# this same build tree, after the production library has been linked.
+set(LEONIDARADIO_PACKAGE_BUILD_DIR "${CMAKE_BINARY_DIR}/packaging")
+if(DEFINED ENV{LEONIDARADIO_PACKAGE_PYTHON} AND NOT "$ENV{LEONIDARADIO_PACKAGE_PYTHON}" STREQUAL "")
+  set(LEONIDARADIO_ROOT_PACKAGE_PYTHON "-DLEONIDARADIO_PACKAGE_PYTHON=$ENV{LEONIDARADIO_PACKAGE_PYTHON}")
+endif()
+set(LEONIDARADIO_ROOT_PACKAGE_ARGS
+  -S "${CMAKE_CURRENT_SOURCE_DIR}/packaging"
+  -B "${LEONIDARADIO_PACKAGE_BUILD_DIR}"
+  -G "${CMAKE_GENERATOR}"
+  -DCMAKE_BUILD_TYPE=Release
+  -DBUILD_TESTING=OFF
+  "${LEONIDARADIO_ROOT_PACKAGE_PYTHON}")
+if(CMAKE_GENERATOR_PLATFORM)
+  list(APPEND LEONIDARADIO_ROOT_PACKAGE_ARGS -A "${CMAKE_GENERATOR_PLATFORM}")
+endif()
+if(CMAKE_GENERATOR_TOOLSET)
+  list(APPEND LEONIDARADIO_ROOT_PACKAGE_ARGS -T "${CMAKE_GENERATOR_TOOLSET}")
+endif()
+if(CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_MAKE_PROGRAM)
+  list(APPEND LEONIDARADIO_ROOT_PACKAGE_ARGS "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
+endif()
+add_custom_target(package
+  COMMAND "${CMAKE_COMMAND}" ${LEONIDARADIO_ROOT_PACKAGE_ARGS}
+    "-DLEONIDARADIO_PRODUCTION_ASI=$<TARGET_FILE:LeonidaRadio>"
+  COMMAND "${CMAKE_COMMAND}" --build "${LEONIDARADIO_PACKAGE_BUILD_DIR}" --config Release --target package
+  DEPENDS LeonidaRadio
+  COMMENT "Packaging LeonidaRadio from this clean build"
+  VERBATIM)
