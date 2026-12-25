@@ -248,7 +248,6 @@ struct ShapedToken {
 
 struct Shaper {
     ComPtr<IDWriteTextAnalyzer> analyzer;
-    ComPtr<IDWriteTextAnalyzer1> analyzer1;
     std::wstring locale = L"zh-CN";
 
     Shaper() {
@@ -262,7 +261,6 @@ struct Shaper {
         if (FAILED(factory->CreateTextAnalyzer(analyzer.GetAddressOf()))) {
             return;
         }
-        analyzer.As(&analyzer1);
     }
 
     bool ready() const noexcept {
@@ -636,19 +634,30 @@ std::shared_ptr<const LineLayout> TextLayoutCache::layout_line(
     if (impl_->stats.line_layout_builds == 0) {
         rebuild_reason = "initial";
     } else {
+        const Impl::LineKey* closest = nullptr;
+        int fewest_changes = 4;
         for (const auto& [cached_key, cached] : impl_->lines) {
             (void)cached;
             if (cached_key.content != key.content) {
                 continue;
             }
-            if (cached_key.font_size != key.font_size) {
+            const int changes =
+                static_cast<int>(cached_key.font_size != key.font_size) +
+                static_cast<int>(cached_key.spacing_percent != key.spacing_percent) +
+                static_cast<int>(cached_key.minimum_gap_em != key.minimum_gap_em);
+            if (changes < fewest_changes) {
+                fewest_changes = changes;
+                closest = &cached_key;
+            }
+        }
+        if (closest != nullptr) {
+            if (closest->font_size != key.font_size) {
                 rebuild_reason = "font_size";
-            } else if (cached_key.spacing_percent != key.spacing_percent) {
+            } else if (closest->spacing_percent != key.spacing_percent) {
                 rebuild_reason = "spacing";
-            } else {
+            } else if (closest->minimum_gap_em != key.minimum_gap_em) {
                 rebuild_reason = "constraint";
             }
-            break;
         }
     }
     auto layout = impl_->build(text, normalized);

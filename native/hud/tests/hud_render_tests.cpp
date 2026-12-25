@@ -134,6 +134,36 @@ void test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable()
     CHECK(analyze(color_only).middle > 1000);
 }
 
+void test_glyph_runs_have_a_light_shadow_and_can_disable_it() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto layout = cache->layout_line(
+        L"海风 Shaping", {.font_size = 48.0, .spacing_percent = -40});
+    CHECK(layout != nullptr);
+    if (!layout) {
+        return;
+    }
+    const auto shadowed = renderer->render_offscreen(
+        *font, *layout, 760, 180, 40.0, 90.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "shadow.pbgra.png");
+    const auto plain = renderer->render_offscreen(
+        *font, *layout, 760, 180, 40.0, 90.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    CHECK(shadowed.premultiplied_bgra != plain.premultiplied_bgra);
+    CHECK(shadowed.premultiplied_bgra.size() == plain.premultiplied_bgra.size());
+    const auto shadow_stats = analyze(shadowed);
+    const auto plain_stats = analyze(plain);
+    CHECK(shadow_stats.transparent < plain_stats.transparent);
+    CHECK(shadow_stats.premultiplied_violations == 0);
+    CHECK(plain_stats.premultiplied_violations == 0);
+    CHECK(shadow_stats.max_alpha >= 240 && shadow_stats.max_alpha <= 255);
+}
+
 void test_font_size_and_spacing_change_the_native_pixels() {
     auto font = load_font();
     CHECK(font != nullptr);
@@ -172,7 +202,17 @@ void test_font_size_and_spacing_change_the_native_pixels() {
     const auto normal_box = analyze(normal_pixels);
     const auto tight_box = analyze(tight_pixels);
     CHECK(tight_box.max_x - tight_box.min_x < normal_box.max_x - normal_box.min_x);
-    CHECK(tight_box.max_y - tight_box.min_y == normal_box.max_y - normal_box.min_y);
+    // The shadow blur expands the ink box beyond the glyph outline. Compare
+    // the actual top rows using no shadow to isolate glyph geometry.
+    const auto normal_plain = renderer->render_offscreen(
+        *font, *normal, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    const auto tight_plain = renderer->render_offscreen(
+        *font, *tight, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    const auto normal_plain_box = analyze(normal_plain);
+    const auto tight_plain_box = analyze(tight_plain);
+    CHECK(tight_plain_box.max_y - tight_plain_box.min_y == normal_plain_box.max_y - normal_plain_box.min_y);
 }
 
 }  // namespace
@@ -186,6 +226,7 @@ int main() {
     std::error_code ignored;
     std::filesystem::create_directories(output_dir(), ignored);
     test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable();
+    test_glyph_runs_have_a_light_shadow_and_can_disable_it();
     test_font_size_and_spacing_change_the_native_pixels();
     CoUninitialize();
     if (failures != 0) {
