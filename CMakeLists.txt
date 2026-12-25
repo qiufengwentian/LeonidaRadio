@@ -26,11 +26,12 @@ endif()
 
 if(NOT EXISTS "${LEONIDARADIO_VICEHOOK_SDK}/inc/main.h" OR NOT EXISTS "${LEONIDARADIO_VICEHOOK_SDK}/lib/ViceHook.lib")
   message(FATAL_ERROR
-    "ViceHook SDK 0.31.0 was not found. Pass -DLEONIDARADIO_VICEHOOK_SDK=<path to the SDK folder from the official release>.")
+    "ViceHook SDK 0.31.0 or newer was not found. Pass -DLEONIDARADIO_VICEHOOK_SDK=<path to the SDK folder from the official release>.")
 endif()
 
 add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
+  src/runtime/lifecycle_log.cpp
   src/runtime/plugin_runtime.cpp)
 set_target_properties(LeonidaRadio PROPERTIES SUFFIX ".asi")
 target_include_directories(LeonidaRadio PRIVATE
@@ -75,9 +76,14 @@ if(BUILD_TESTING)
       duplicate-load
       unload-before-first-tick
       initialization-failure
+      bounded-reload-log
+      reload-resource-cleanup
+      log-contention
       future-hook-version
+      released-hook-version
       unsupported-hook-version
-      process-exit)
+      process-exit
+      process-exit-during-reload)
     add_test(
       NAME "LeonidaRadio.Lifecycle.${scenario}"
       COMMAND "${CMAKE_COMMAND}"

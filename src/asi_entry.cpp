@@ -17,13 +17,14 @@ void unloadHandler() {
 
 }  // namespace
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = module;
         scriptRegister(module, scriptMain);
         unloadHandlerRegister(module, unloadHandler);
     } else if (reason == DLL_PROCESS_DETACH) {
         scriptUnregister(module);
+        leonidaradio::runtime::finalize(reserved != nullptr);
     }
     return TRUE;
 }

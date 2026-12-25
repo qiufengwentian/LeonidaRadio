@@ -1,22 +1,23 @@
 #include "runtime/plugin_runtime.hpp"
 
+#include "runtime/lifecycle_log.hpp"
+
 #include "main.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <ctime>
-#include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace leonidaradio::runtime {
 
 namespace {
 
 constexpr uint32_t kMinimumSupportedHookVersion = 0x001F00u;
+constexpr DWORD kWorkerAppendRetryMs = 500;
+constexpr size_t kPathCapacity = 1024;
 
 enum class State {
     fresh,
@@ -34,9 +35,25 @@ struct HostApi {
     LogLineFn log_line = nullptr;
 };
 
+struct WorkerState {
+    HANDLE signal = nullptr;
+    HANDLE instance_mutex = nullptr;
+    wchar_t current_path[kPathCapacity]{};
+    wchar_t rotated_path[kPathCapacity]{};
+    std::atomic<bool> reload_requested{false};
+    std::atomic<bool> process_exiting{false};
+    std::atomic<bool> running_when_signaled{false};
+};
+
+// Exactly one lifecycle worker owns an extra module reference. A reload
+// callback only publishes a flag and signals a pre-created event. The worker
+// writes the final non-blocking notice, then releases that final reference
+// with FreeLibraryAndExitThread so it never returns into an unloaded module.
+std::atomic<bool> g_instance_claimed{false};
+std::atomic<WorkerState*> g_worker{nullptr};
+std::unique_ptr<LifecycleLog> g_log;
 HostApi g_host;
 std::atomic<State> g_state{State::fresh};
-std::ofstream* g_log = nullptr;
 
 HostApi resolve_host() noexcept {
     HostApi host;
@@ -63,78 +80,194 @@ std::string format_hook_version(uint32_t version) {
     return length > 0 ? std::string(text, static_cast<size_t>(length)) : std::string("unknown");
 }
 
-std::string timestamp() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t raw = std::chrono::system_clock::to_time_t(now);
-    std::tm utc{};
-    gmtime_s(&utc, &raw);
-    char text[32];
-    const size_t length = std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return std::string(text, length);
-}
-
-void forward_to_host(const HostApi& host, const std::string& line) noexcept {
+void forward_to_host(const HostApi& host, std::string_view line) noexcept {
     if (host.log_line == nullptr) {
         return;
     }
-    const std::string forwarded = "LeonidaRadio: " + line;
-    host.log_line(forwarded.c_str());
-}
-
-bool write_log_line(std::ofstream& log, const std::string& line) noexcept {
     try {
-        log << timestamp() << ' ' << line << '\n';
-        log.flush();
-        return log.good();
+        const std::string forwarded = "LeonidaRadio: " + std::string(line);
+        host.log_line(forwarded.c_str());
     } catch (...) {
-        return false;
     }
-}
-
-std::filesystem::path module_path(HMODULE module) {
-    if (module == nullptr) {
-        return {};
-    }
-    wchar_t buffer[32768];
-    const DWORD length = GetModuleFileNameW(module, buffer, static_cast<DWORD>(std::size(buffer)));
-    if (length == 0 || length >= std::size(buffer)) {
-        return {};
-    }
-    return std::filesystem::path(std::wstring(buffer, length));
-}
-
-std::unique_ptr<std::ofstream> open_log_file(HMODULE module, std::filesystem::path& log_path) {
-    const std::filesystem::path plugin = module_path(module);
-    if (plugin.empty()) {
-        return nullptr;
-    }
-    const std::filesystem::path logs_dir = plugin.parent_path() / L"LeonidaRadio" / L"logs";
-    std::error_code error;
-    std::filesystem::create_directories(logs_dir, error);
-    if (error || !std::filesystem::is_directory(logs_dir, error) || error) {
-        return nullptr;
-    }
-    log_path = logs_dir / L"leonidaradio.log";
-    auto log = std::make_unique<std::ofstream>();
-    log->open(log_path, std::ios::out | std::ios::app | std::ios::binary);
-    if (!log->is_open() || !log->good()) {
-        return nullptr;
-    }
-    return log;
 }
 
 void report_failed_initialization(
     const HostApi& host,
-    const std::string& reason,
-    const std::string& hook_text) noexcept {
-    const std::string line =
-        "event=init result=failed reason=" + reason + " hook=" + hook_text;
-    forward_to_host(host, line);
+    std::string_view reason,
+    std::string_view hook_text) noexcept {
+    try {
+        const std::string line =
+            "event=init result=failed reason=" + std::string(reason) +
+            " hook=" + std::string(hook_text);
+        forward_to_host(host, line);
+    } catch (...) {
+    }
+}
+
+bool copy_path(wchar_t (&target)[kPathCapacity], const std::wstring& source) noexcept {
+    if (source.empty() || source.size() >= std::size(target)) {
+        return false;
+    }
+    for (size_t index = 0; index <= source.size(); ++index) {
+        target[index] = source[index];
+    }
+    return true;
+}
+
+DWORD WINAPI lifecycle_worker(void* raw) noexcept {
+    WorkerState* state = static_cast<WorkerState*>(raw);
+    bool process_exiting = false;
+    try {
+    for (;;) {
+        const DWORD wait = WaitForSingleObject(state->signal, INFINITE);
+        if (wait != WAIT_OBJECT_0) {
+            break;
+        }
+        const bool exiting = state->process_exiting.load(std::memory_order_acquire);
+        const bool reload = state->reload_requested.exchange(false, std::memory_order_acq_rel);
+        if (!reload && !exiting) {
+            continue;
+        }
+        process_exiting = exiting;
+        if (exiting) {
+            break;
+        }
+        const bool write_shutdown = state->running_when_signaled.load(std::memory_order_acquire);
+        if (g_host.log_line != nullptr) {
+            try {
+                g_host.log_line(
+                    write_shutdown
+                        ? "LeonidaRadio: event=shutdown result=ok reason=reload"
+                        : "LeonidaRadio: event=shutdown result=skipped reason=not_running");
+            } catch (...) {
+            }
+        }
+        if (write_shutdown) {
+            constexpr char kShutdown[] = "event=shutdown result=ok reason=reload";
+            append_timestamped_entry(
+                state->instance_mutex,
+                state->current_path,
+                state->rotated_path,
+                kShutdown,
+                std::size(kShutdown) - 1,
+                kWorkerAppendRetryMs);
+        }
+        break;
+    }
+    } catch (...) {
+    }
+
+    if (state->instance_mutex != nullptr) {
+        CloseHandle(state->instance_mutex);
+        state->instance_mutex = nullptr;
+    }
+    if (state->signal != nullptr) {
+        CloseHandle(state->signal);
+        state->signal = nullptr;
+    }
+    g_worker.store(nullptr, std::memory_order_release);
+    delete state;
+
+    if (!process_exiting) {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&lifecycle_worker),
+                &module)) {
+            FreeLibraryAndExitThread(module, 0);
+        }
+    }
+    return 0;
+}
+
+void release_worker_on_start_failure(WorkerState* state) noexcept {
+    if (state == nullptr) {
+        return;
+    }
+    if (state->instance_mutex != nullptr) {
+        CloseHandle(state->instance_mutex);
+        state->instance_mutex = nullptr;
+    }
+    if (state->signal != nullptr) {
+        CloseHandle(state->signal);
+        state->signal = nullptr;
+    }
+    delete state;
+}
+
+bool start_worker(WorkerState*& out_worker) noexcept {
+    auto* state = new (std::nothrow) WorkerState();
+    if (state == nullptr) {
+        return false;
+    }
+    state->signal = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool has_log_paths = g_log != nullptr;
+    if (state->signal == nullptr ||
+        (has_log_paths &&
+            (!copy_path(state->current_path, g_log->current_path()) ||
+                !copy_path(state->rotated_path, g_log->rotated_path()) ||
+                (state->instance_mutex = g_log->duplicate_instance_mutex()) == nullptr))) {
+        release_worker_on_start_failure(state);
+        return false;
+    }
+    g_worker.store(state, std::memory_order_release);
+    const HANDLE thread = CreateThread(
+        nullptr,
+        0,
+        lifecycle_worker,
+        state,
+        CREATE_SUSPENDED,
+        nullptr);
+    if (thread == nullptr) {
+        g_worker.store(nullptr, std::memory_order_release);
+        release_worker_on_start_failure(state);
+        return false;
+    }
+    // Give the worker its own module hold without changing the load count the
+    // simulated or real ViceHook later releases for this load.
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&lifecycle_worker),
+            &self)) {
+        TerminateThread(thread, 1);
+        CloseHandle(thread);
+        g_worker.store(nullptr, std::memory_order_release);
+        release_worker_on_start_failure(state);
+        return false;
+    }
+    ResumeThread(thread);
+    CloseHandle(thread);
+    out_worker = state;
+    return true;
+}
+
+void start_failure_worker(std::string_view reason, std::string_view hook_text) noexcept {
+    WorkerState* worker = nullptr;
+    (void)start_worker(worker);
+    report_failed_initialization(g_host, reason, hook_text);
+    g_state.store(State::failed);
+}
+
+void signal_reload(WorkerState& state, bool running) noexcept {
+    state.running_when_signaled.store(running, std::memory_order_release);
+    state.reload_requested.store(true, std::memory_order_release);
+    SetEvent(state.signal);
+}
+
+void signal_process_exit(WorkerState& state) noexcept {
+    state.process_exiting.store(true, std::memory_order_release);
+    SetEvent(state.signal);
 }
 
 void initialize_once(HMODULE module) noexcept {
     State expected = State::fresh;
     if (!g_state.compare_exchange_strong(expected, State::initializing)) {
+        return;
+    }
+    if (g_instance_claimed.exchange(true, std::memory_order_acq_rel)) {
+        g_state.store(State::failed);
         return;
     }
 
@@ -147,47 +280,39 @@ void initialize_once(HMODULE module) noexcept {
         supported_version = version >= kMinimumSupportedHookVersion;
     }
 
+    std::unique_ptr<LifecycleLog> log;
     try {
-        std::filesystem::path log_path;
-        std::unique_ptr<std::ofstream> opened = open_log_file(module, log_path);
-
-        if (!supported_version) {
-            if (opened != nullptr) {
-                const std::string failed =
-                    "event=init result=failed reason=unsupported_vicehook hook=" + hook_text;
-                write_log_line(*opened, failed);
-                opened->close();
-            }
-            report_failed_initialization(g_host, "unsupported_vicehook", hook_text);
-            g_state.store(State::failed);
-            return;
-        }
-        if (opened == nullptr) {
-            report_failed_initialization(g_host, "log_unavailable", hook_text);
-            g_state.store(State::failed);
-            return;
-        }
-
-        const std::string initialized =
-            "event=init result=ok hook=" + hook_text + " compatible=yes";
-        if (!write_log_line(*opened, initialized)) {
-            opened->close();
-            report_failed_initialization(g_host, "log_write_failed", hook_text);
-            g_state.store(State::failed);
-            return;
-        }
-        g_log = opened.release();
-        g_state.store(State::running);
-        forward_to_host(g_host, initialized);
+        log = std::make_unique<LifecycleLog>();
     } catch (...) {
-        if (g_log != nullptr) {
-            g_log->close();
-            delete g_log;
-            g_log = nullptr;
-        }
-        report_failed_initialization(g_host, "unexpected_exception", hook_text);
-        g_state.store(State::failed);
+        start_failure_worker("unexpected_exception", hook_text);
+        return;
     }
+    if (!log->prepare(module) || !log->ensure_ready()) {
+        start_failure_worker("log_unavailable", hook_text);
+        return;
+    }
+    if (!supported_version) {
+        log->append(
+            "event=init result=failed reason=unsupported_vicehook hook=" + hook_text);
+        start_failure_worker("unsupported_vicehook", hook_text);
+        return;
+    }
+
+    const std::string initialized =
+        "event=init result=ok hook=" + hook_text + " compatible=yes";
+    if (!log->append(initialized)) {
+        start_failure_worker("log_write_failed", hook_text);
+        return;
+    }
+    g_log = std::move(log);
+    WorkerState* worker = nullptr;
+    if (!start_worker(worker)) {
+        g_log.reset();
+        start_failure_worker("worker_unavailable", hook_text);
+        return;
+    }
+    g_state.store(State::running);
+    forward_to_host(g_host, initialized);
 }
 
 }  // namespace
@@ -201,19 +326,17 @@ void run_script(HMODULE module) noexcept {
 
 void shutdown() noexcept {
     const State state = g_state.exchange(State::stopped);
-    if (state == State::running) {
-        const std::string line = "event=shutdown result=ok reason=reload";
-        if (g_log != nullptr) {
-            write_log_line(*g_log, line);
-            g_log->close();
-            delete g_log;
-            g_log = nullptr;
-        }
-        forward_to_host(g_host, line);
-        return;
+    const bool running = state == State::running;
+    WorkerState* worker = g_worker.load(std::memory_order_acquire);
+    if (worker != nullptr) {
+        signal_reload(*worker, running);
     }
-    if (state != State::stopped) {
-        forward_to_host(g_host, "event=shutdown result=skipped reason=not_running");
+}
+
+void finalize(bool process_exiting) noexcept {
+    WorkerState* worker = g_worker.load(std::memory_order_acquire);
+    if (process_exiting && worker != nullptr) {
+        signal_process_exit(*worker);
     }
 }
 
