@@ -11,7 +11,7 @@ $cmake = (Get-Command cmake -ErrorAction Stop).Source
 $sdk = '<ViceHook SDK 目录；包含 inc/main.h 与 lib/ViceHook.lib>'
 $generator = '<本机 MSVC 生成器名称，例如 Ninja>'
 # 如未预先加载 x64 MSVC，先在同一会话调用本机开发者环境脚本。
-& $cmake -S . -B .tmp/package-clean -G $generator -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF "-DLEONIDARADIO_VICEHOOK_SDK=$sdk" "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Brepro" "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/Brepro"
+& $cmake -S . -B .tmp/package-clean -G $generator -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF "-DLEONIDARADIO_VICEHOOK_SDK=$sdk" "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Brepro" "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro"
 if ($LASTEXITCODE -ne 0) { throw 'clean Release configure failed' }
 & $cmake --build .tmp/package-clean --config Release --target LeonidaRadio
 if ($LASTEXITCODE -ne 0) { throw 'clean Release build failed' }
@@ -25,6 +25,8 @@ if ($LASTEXITCODE -ne 0) { throw 'package failed' }
 ```
 
 `LEONIDARADIO_PRODUCTION_ASI` 必填并指向真实生产目标 `LeonidaRadio` 的 Release 输出；清单核对其名称为 `LeonidaRadio.asi`，归档器核对 AMD64 PE DLL 格式和字节。不得把 `fake_vicehook.dll`、测试宿主或测试夹具当生产产物。`package` 开始时会清理自己的 `dist/` 和临时 stage，避免失败后留下上次归档。随后从 `Runtime` 安装组件重新生成 stage 并写 ZIP。`cmake --install <打包构建目录> --prefix <安装目录>` 只安装清单列出的文件与空目录，不会顺带写出 ZIP。最终 `package` 目标只归档 `Runtime` 安装组件，清单外文件不会进入 ZIP。
+
+集成后的根工程也注册 `package` 目标，它只接受 `Release` 配置并从当前根构建树取得真实 `LeonidaRadio.asi`，再转调本目录。多配置生成器须显式调用 `& $cmake --build .tmp/package-clean --config Release --target package`；省略 `--config` 或传入 `Debug` 等其它配置会在打包前失败并给出正确调用方式，不生成 ZIP。单配置构建树须先单独配置为 `Release`，再调用 `--build <release-build-directory> --target package`。常规 Debug ASI 开发构建可继续使用，不作为测试包输入。
 
 清单是安装白名单、空目录、源资源、依赖和归档文件名的单一来源。CMake 读取 `schema_version: 2` 的 `packaging/manifest.json`：`files` 映射安装相对路径到仓库源，`directories` 列空目录，`licenses` 通过 `asset` 引用同一 `files` 表，归档器逐项验证实际 stage 与清单及源字节一致。更改安装资源只需更新清单和对应源文件；缺源、多余文件、空文件、损坏 JSON 或失败校验会拒绝打包。ZIP 先写同目录临时文件再原子替换，失败清理临时文件。
 
@@ -54,16 +56,16 @@ node --test tests/packaging.test.cjs
 | `LEONIDARADIO_PACKAGE_GENERATOR`、`LEONIDARADIO_PACKAGE_GENERATOR_PLATFORM` | 可选，明确指定 MSVC 生成器与平台，例如 Ninja 或 Visual Studio 多配置生成器 | 未指定时使用 CMake 默认生成器；调用环境必须已能使用 C++20 MSVC |
 | `LEONIDARADIO_PACKAGE_DEVELOPER_COMMAND` | 可选，指向 x64 环境初始化脚本，让子进程先加载该环境再调用 CMake | 未指定时不调用任何固定 IDE 路径，要求当前进程已有可用 MSVC |
 
-正式两次干净构建需要真实生产源码与真实 SDK。SDK 是本机或验收机上的明确外部输入，不随测试包分发；没有该输入时不用替代 DLL 或模拟宿主冒充生产编译。正式验收尚未运行的唯一已知前置是 #2 根构建入口未合入，保留待通知再续；不将 `.worktrees/issue-2` 的 WIP 或临时产物当作最终生产输入。
+正式两次干净构建需要真实生产源码与真实 SDK。SDK 是本机或验收机上的明确外部输入，不随测试包分发；没有该输入时不用替代 DLL 或模拟宿主冒充生产编译。集成根入口已合入后，正式验收从最终主干连续两次独立构建和打包；不将票工作树的 WIP 或临时产物当作最终生产输入。自动构建通过不代表 M8 实机通过，实测与跟踪器状态由主协调依据回传证据维护。
 
 ## 内容与可重复性
 
 - `packaging/manifest.json` 是版本、归档文件名、资源映射、空目录与许可引用的单一来源。`docs/installation.md` 原样安装为 `LeonidaRadio/README.md`。
 - `packaging/locales/{zh-CN,zh-TW,en}.json` 是随包正式插件词典，保留 89 项相同稳定键和正式产品文案，去掉离线 Demo、模拟资源、模拟警情等文案。每份词典固定 UTF-8 无 BOM、LF 换行的原始 SHA-256；安装和归档原字节复用。契约详情见 `packaging/locales/README.md`。原生加载、系统语言检测、回退、保存和即时切换由 `#17` 实现；`#50` 只发布实际可用资源，不宣称完成原生 i18n 运行时或人为依赖 `#17`。
 - `demos/hud/Maple.ttf`、`demos/hud/LICENSE.txt` 原字节复用，另附项目 `LICENSE` 全文。没有新增第三方包或下载依赖。
-- 可重复性锁定范围：ZIP 归档器固定 Python 3.14.6、zlib 1.3.2、deflate 9 级、ZIP 时间 1980-01-01 00:00:00、条目排序、POSIX 权限、文件名编码与创建版本，不读取当前时间或本地时区；清单与三份词典固定原字节，字体与许可原字节取自仓库。生产 ASI 的可重复范围是同一 MSVC 工具集、同一 CMake 生成器与 SDK 输入、同一源码及固定的 Release `/O2 /Ob2 /DNDEBUG` 与编译/链接 `/Brepro`，比较两次干净构建的 ASI 与 ZIP 摘要。不同 MSVC、SDK、CMake 或生成器版本之间不承诺相同 ASI 字节；本票不声称跨平台复现。
+- 可重复性锁定范围：ZIP 归档器固定 Python 3.14.6、zlib 1.3.2、deflate 9 级、ZIP 时间 1980-01-01 00:00:00、条目排序、POSIX 权限、文件名编码与创建版本，不读取当前时间或本地时区；清单与三份词典固定原字节，字体与许可原字节取自仓库。生产 ASI 的可重复范围是同一 MSVC 工具集、同一 CMake 生成器与 SDK 输入、同一源码及固定的 Release `/O2 /Ob2 /DNDEBUG`、关闭增量链接 `/INCREMENTAL:NO` 与编译/链接 `/Brepro`，比较两次干净构建的 ASI 与 ZIP 摘要。不同 MSVC、SDK、CMake 或生成器版本之间不承诺相同 ASI 字节；本票不声称跨平台复现。
 - 第三方 API 仅采用已有工具链能力：CMake `string(JSON)`、安装与测试环境属性，Python 标准库 `zipfile`。已通过 Context7 查阅 CMake 与 Python 官方文档，并用 GitHub MCP 读取公开 Kitware/CMake 文档核对对象遍历、`ENVIRONMENT_MODIFICATION` 与 `ZipInfo` 用法。没有新增运行库、依赖包、测试 ASI 或虚构资源。
 
 ## 人工待测
 
-**需人工辅助测试 · M8 · 待实测**：在预装 ViceHook 的干净 Larp 模组目录解压测试包，记录 ZIP 和 ASI 的 SHA-256、游戏/ViceHook/插件版本、启动退出日志及资源与显示结果。原生界面语言显示与切换依赖 `#17` 接线，正式两次干净构建等待放行的 `#2` 集成根，二者均未实测。没有实机证据时保留待测，不把自动检查记作实测通过。
+**需人工辅助测试 · M8 · 待实测**：在预装 ViceHook 的干净 Larp 模组目录解压测试包，记录 ZIP 和 ASI 的 SHA-256、游戏/ViceHook/插件版本、启动退出日志及资源与显示结果。原生界面语言显示与切换依赖 `#17` 接线；正式两次干净构建已有自动证据，M8 实机加载、资源显示与切换均未实测。没有实机证据时保留待测，不把自动检查记作实测通过。
