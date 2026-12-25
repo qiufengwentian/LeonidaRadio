@@ -10,7 +10,6 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -121,11 +120,110 @@ enum class JsonKind { null_value, boolean, number, string, array, object };
 struct JsonValue {
     JsonKind kind = JsonKind::null_value;
     bool boolean = false;
-    double number = 0.0;
+    std::string number_token;
     std::string string;
     std::vector<JsonValue> array;
     std::map<std::string, JsonValue> object;
 };
+
+bool parse_integer_value(std::string_view token, std::int64_t& integer) {
+    const bool negative = !token.empty() && token.front() == '-';
+    std::size_t end = negative ? 1 : 0;
+    std::string digits;
+    if (end < token.size() && token[end] == '0') {
+        digits.push_back(token[end++]);
+        if (end < token.size() && token[end] >= '0' && token[end] <= '9') {
+            return false;
+        }
+    } else if (end < token.size() && token[end] >= '1' && token[end] <= '9') {
+        do {
+            digits.push_back(token[end++]);
+        } while (end < token.size() && token[end] >= '0' && token[end] <= '9');
+    } else {
+        return false;
+    }
+    std::int64_t fraction_digits = 0;
+    if (end < token.size() && token[end] == '.') {
+        ++end;
+        const std::size_t first_fraction_digit = end;
+        while (end < token.size() && token[end] >= '0' && token[end] <= '9') {
+            digits.push_back(token[end++]);
+            ++fraction_digits;
+        }
+        if (end == first_fraction_digit) {
+            return false;
+        }
+    }
+    std::int64_t exponent = 0;
+    bool negative_exponent = false;
+    if (end < token.size() && (token[end] == 'e' || token[end] == 'E')) {
+        ++end;
+        if (end < token.size() && (token[end] == '+' || token[end] == '-')) {
+            negative_exponent = token[end] == '-';
+            ++end;
+        }
+        const std::size_t first_exponent_digit = end;
+        while (end < token.size() && token[end] >= '0' && token[end] <= '9') {
+            const std::int64_t cap = static_cast<std::int64_t>(digits.size()) + 20;
+            exponent = std::min(exponent * 10 + (token[end] - '0'), cap);
+            ++end;
+        }
+        if (end == first_exponent_digit) {
+            return false;
+        }
+    }
+    if (end != token.size()) {
+        return false;
+    }
+    if (negative_exponent) {
+        exponent = -exponent;
+    }
+    const std::size_t first_nonzero = digits.find_first_not_of('0');
+    if (first_nonzero == std::string::npos) {
+        integer = 0;
+        return true;
+    }
+    const std::int64_t scale = exponent - fraction_digits;
+    if (scale > 19 || scale < -static_cast<std::int64_t>(digits.size())) {
+        return false;
+    }
+    digits.erase(0, first_nonzero);
+    if (scale < 0) {
+        const std::size_t fractional = digits.find_last_not_of('0') + 1;
+        const std::size_t trailing_zeros = digits.size() - fractional;
+        if (static_cast<std::int64_t>(trailing_zeros) < -scale) {
+            return false;
+        }
+        digits.resize(digits.size() - static_cast<std::size_t>(-scale));
+        if (digits.empty()) {
+            integer = 0;
+            return true;
+        }
+    } else {
+        digits.append(static_cast<std::size_t>(scale), '0');
+    }
+    if (digits.size() > 19) {
+        return false;
+    }
+    std::uint64_t magnitude = 0;
+    const std::uint64_t limit =
+        negative ? std::uint64_t{1} << 63 : static_cast<std::uint64_t>(INT64_MAX);
+    for (const char digit_character : digits) {
+        const std::uint64_t digit = static_cast<std::uint64_t>(digit_character - '0');
+        if (magnitude > (limit - digit) / 10) {
+            return false;
+        }
+        magnitude = magnitude * 10 + digit;
+    }
+    if (negative) {
+        integer = magnitude == (std::uint64_t{1} << 63)
+                      ? INT64_MIN
+                      : -static_cast<std::int64_t>(magnitude);
+    } else {
+        integer = static_cast<std::int64_t>(magnitude);
+    }
+    return true;
+}
 
 class JsonParser {
 public:
@@ -365,35 +463,58 @@ private:
 
     bool parse_number(JsonValue& out) {
         skip_whitespace();
-        const std::size_t start = 0;
+        const std::string_view remaining = input_;
         std::size_t index = 0;
-        while (index < input_.size()) {
-            const char ch = input_[index];
-            if (std::isdigit(static_cast<unsigned char>(ch)) ||
-                ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
-                ++index;
-            } else {
-                break;
-            }
+        if (remaining.starts_with('-')) {
+            index = 1;
         }
-        if (index == 0) {
+        if (index >= remaining.size()) {
             return false;
         }
-        const std::string token(input_.substr(start, index));
-        try {
-            std::size_t consumed = 0;
-            const double value = std::stod(token, &consumed);
-            if (consumed != token.size() || !std::isfinite(value)) {
+        if (remaining[index] == '0') {
+            ++index;
+            if (index < remaining.size() && remaining[index] >= '0' && remaining[index] <= '9') {
                 return false;
             }
-            input_.remove_prefix(index);
-            out = {};
-            out.kind = JsonKind::number;
-            out.number = value;
-            return true;
-        } catch (...) {
+        } else if (remaining[index] >= '1' && remaining[index] <= '9') {
+            do {
+                ++index;
+            } while (index < remaining.size() && remaining[index] >= '0' &&
+                     remaining[index] <= '9');
+        } else {
             return false;
         }
+        if (index < remaining.size() && remaining[index] == '.') {
+            ++index;
+            const std::size_t first_fraction_digit = index;
+            while (index < remaining.size() && remaining[index] >= '0' &&
+                   remaining[index] <= '9') {
+                ++index;
+            }
+            if (index == first_fraction_digit) {
+                return false;
+            }
+        }
+        if (index < remaining.size() && (remaining[index] == 'e' || remaining[index] == 'E')) {
+            ++index;
+            if (index < remaining.size() &&
+                (remaining[index] == '+' || remaining[index] == '-')) {
+                ++index;
+            }
+            const std::size_t first_exponent_digit = index;
+            while (index < remaining.size() && remaining[index] >= '0' &&
+                   remaining[index] <= '9') {
+                ++index;
+            }
+            if (index == first_exponent_digit) {
+                return false;
+            }
+        }
+        out = {};
+        out.kind = JsonKind::number;
+        out.number_token = std::string(remaining.substr(0, index));
+        input_.remove_prefix(index);
+        return true;
     }
 
     std::string_view input_;
@@ -411,13 +532,9 @@ struct ParsedCatalogCue {
 bool parse_integer_field(const JsonValue& object, const char* name, std::int64_t& out) {
     const auto found = object.object.find(name);
     if (found == object.object.end() || found->second.kind != JsonKind::number ||
-        !std::isfinite(found->second.number) ||
-        std::trunc(found->second.number) != found->second.number ||
-        found->second.number < static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
-        found->second.number > static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+        !parse_integer_value(found->second.number_token, out)) {
         return false;
     }
-    out = static_cast<std::int64_t>(found->second.number);
     return true;
 }
 
@@ -443,6 +560,15 @@ bool valid_cue_id(std::string_view cue_id) {
                 return false;
             }
         } else if (!alpha_num && ch != '_' && ch != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_blank(std::string_view value) {
+    for (const char character : value) {
+        if (!std::isspace(static_cast<unsigned char>(character))) {
             return false;
         }
     }
@@ -525,9 +651,12 @@ SubtitlePack::SubtitlePack(SubtitlePack&& other) noexcept
     : database_(other.database_),
       resource_id_(std::move(other.resource_id_)),
       audio_revision_(std::move(other.audio_revision_)),
+      pack_language_(std::move(other.pack_language_)),
       has_native_identity_(other.has_native_identity_),
+      local_language_(std::move(other.local_language_)),
       catalog_by_id_(std::move(other.catalog_by_id_)),
-      catalog_by_time_(std::move(other.catalog_by_time_)) {
+      catalog_by_time_(std::move(other.catalog_by_time_)),
+      local_overrides_(std::move(other.local_overrides_)) {
     other.database_ = nullptr;
     other.has_native_identity_ = false;
 }
@@ -540,9 +669,12 @@ SubtitlePack& SubtitlePack::operator=(SubtitlePack&& other) noexcept {
         database_ = other.database_;
         resource_id_ = std::move(other.resource_id_);
         audio_revision_ = std::move(other.audio_revision_);
+        pack_language_ = std::move(other.pack_language_);
         has_native_identity_ = other.has_native_identity_;
+        local_language_ = std::move(other.local_language_);
         catalog_by_id_ = std::move(other.catalog_by_id_);
         catalog_by_time_ = std::move(other.catalog_by_time_);
+        local_overrides_ = std::move(other.local_overrides_);
         other.database_ = nullptr;
         other.has_native_identity_ = false;
     }
@@ -553,8 +685,6 @@ ResourceError SubtitlePack::open(
     const std::filesystem::path& database_path,
     const ExpectedIdentity& expected,
     std::optional<SubtitlePack>& out) {
-    out.reset();
-
     sqlite3* database = nullptr;
     const std::filesystem::path absolute_path = std::filesystem::absolute(database_path);
     const std::string utf8_path = path_to_utf8(absolute_path);
@@ -629,6 +759,10 @@ ResourceError SubtitlePack::open(
     SubtitlePack opened(database);
     opened.resource_id_ = *stored_resource;
     opened.audio_revision_ = *stored_audio_revision;
+    if (auto stored_language = read_meta(database, "language");
+        stored_language.has_value() && !stored_language->empty()) {
+        opened.pack_language_ = std::move(*stored_language);
+    }
     opened.has_native_identity_ = has_cue_id && has_source_rev;
     out = std::move(opened);
     return ResourceError::none;
@@ -772,6 +906,83 @@ ResourceError SubtitlePack::attach_catalog(
     return ResourceError::none;
 }
 
+ResourceError SubtitlePack::attach_local_overrides(
+    const std::filesystem::path& overrides_file,
+    const std::string& language) {
+    if (database_ == nullptr) {
+        return ResourceError::open_failed;
+    }
+    if (language.empty() ||
+        (pack_language_.has_value() && *pack_language_ != language)) {
+        return ResourceError::language_mismatch;
+    }
+    std::string text;
+    if (!read_text_file(overrides_file, text)) {
+        return ResourceError::open_failed;
+    }
+    JsonValue root;
+    if (!JsonParser(text).parse(root) || root.kind != JsonKind::object) {
+        return ResourceError::invalid_schema;
+    }
+    std::int64_t schema_version = 0;
+    std::string resource_id;
+    if (!parse_integer_field(root, "schema_version", schema_version) ||
+        schema_version != 1 ||
+        !parse_string_field(root, "resource_id", resource_id)) {
+        return ResourceError::invalid_schema;
+    }
+    if (resource_id != resource_id_) {
+        return ResourceError::resource_mismatch;
+    }
+    const auto entries = root.object.find("overrides");
+    if (entries == root.object.end() || entries->second.kind != JsonKind::array) {
+        return ResourceError::invalid_schema;
+    }
+    std::map<LocalTranslationKey, std::string> loaded;
+    for (const JsonValue& entry : entries->second.array) {
+        if (entry.kind != JsonKind::object) {
+            return ResourceError::invalid_schema;
+        }
+        std::string entry_language;
+        std::string audio_id;
+        std::string cue_id;
+        std::int64_t source_rev = 0;
+        std::string translated_text;
+        if (!parse_string_field(entry, "language", entry_language) ||
+            !parse_string_field(entry, "audio_id", audio_id) ||
+            !parse_string_field(entry, "cue_id", cue_id) ||
+            !parse_integer_field(entry, "source_rev", source_rev) ||
+            !parse_string_field(entry, "translated_text", translated_text)) {
+            return ResourceError::invalid_schema;
+        }
+        if (is_blank(entry_language) || is_blank(audio_id) ||
+            !valid_cue_id(cue_id) || source_rev < 1 ||
+            translated_text.empty()) {
+            return ResourceError::invalid_schema;
+        }
+        LocalTranslationKey key{
+            std::move(entry_language), std::move(audio_id),
+            std::move(cue_id), source_rev};
+        if (!loaded.emplace(std::move(key), std::move(translated_text)).second) {
+            return ResourceError::invalid_schema;
+        }
+    }
+    local_language_ = language;
+    local_overrides_ = std::move(loaded);
+    return ResourceError::none;
+}
+
+void SubtitlePack::apply_local_translation(SubtitleCue& cue) const {
+    if (local_language_.empty() || cue.cue_id.empty() || !cue.source_rev.has_value()) {
+        return;
+    }
+    const auto found = local_overrides_.find(
+        {local_language_, cue.audio_id, cue.cue_id, *cue.source_rev});
+    if (found != local_overrides_.end()) {
+        cue.translated_text = found->second;
+    }
+}
+
 ResourceError SubtitlePack::query_at_time(
     const std::string& audio_id,
     double seconds,
@@ -815,6 +1026,7 @@ ResourceError SubtitlePack::query_at_time(
             cue.cue_id = found->second.cue_id;
             cue.source_rev = found->second.source_rev;
         }
+        apply_local_translation(cue);
         result.cue = std::move(cue);
         return ResourceError::none;
     }
@@ -878,6 +1090,7 @@ ResourceError SubtitlePack::query_by_cue_id(
         }
         cue.cue_id = identity.cue_id;
         cue.source_rev = identity.source_rev;
+        apply_local_translation(cue);
         result.cue = std::move(cue);
         return ResourceError::none;
     }
@@ -899,6 +1112,7 @@ ResourceError SubtitlePack::query_by_cue_id(
     if (step == SQLITE_ROW) {
         SubtitleCue cue;
         read_cue(statement.statement, true, cue);
+        apply_local_translation(cue);
         result.cue = std::move(cue);
         return ResourceError::none;
     }

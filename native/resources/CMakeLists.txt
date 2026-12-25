@@ -28,6 +28,7 @@ if(BUILD_TESTING)
     target_link_libraries(leonidaradio_resources_tests PRIVATE leonidaradio_resources)
     target_compile_definitions(leonidaradio_resources_tests PRIVATE
         LEONIDARADIO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output"
     )
     add_test(NAME leonidaradio_resources_tests COMMAND leonidaradio_resources_tests)
 endif()

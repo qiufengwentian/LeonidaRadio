@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace leonidaradio::resources {
 
@@ -17,7 +18,8 @@ enum class ResourceError {
     audio_revision_mismatch,
     identity_unavailable,
     identity_mismatch,
-    query_failed
+    query_failed,
+    language_mismatch
 };
 
 struct ExpectedIdentity {
@@ -68,6 +70,10 @@ public:
         const std::filesystem::path& catalog_resource_directory,
         const ExpectedIdentity& expected);
 
+    [[nodiscard]] ResourceError attach_local_overrides(
+        const std::filesystem::path& overrides_file,
+        const std::string& language);
+
     [[nodiscard]] ResourceError query_at_time(
         const std::string& audio_id,
         double seconds,
@@ -93,12 +99,20 @@ private:
         std::int64_t source_rev = 0;
     };
 
+    using LocalTranslationKey =
+        std::tuple<std::string, std::string, std::string, std::int64_t>;
+
+    void apply_local_translation(SubtitleCue& cue) const;
+
     void* database_ = nullptr;
     std::string resource_id_;
     std::string audio_revision_;
+    std::optional<std::string> pack_language_;
     bool has_native_identity_ = false;
+    std::string local_language_;
     std::map<std::pair<std::string, std::string>, CatalogCueIdentity> catalog_by_id_;
     std::map<std::pair<std::string, double>, CatalogCueIdentity> catalog_by_time_;
+    std::map<LocalTranslationKey, std::string> local_overrides_;
 };
 
 }  // namespace leonidaradio::resources

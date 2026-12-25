@@ -21,6 +21,44 @@
 中的 `a`、`b` 保持秒单位；catalog 中的 `start_ms`/`end_ms` 转换为秒后验证。
 引用的 SQLite 文本均通过预编译语句参数绑定或表名白名单访问。
 
+## 玩家本地覆盖译文
+
+`attach_local_overrides(overrides_file, language)` 加载独立于正式语言包保存的
+UTF-8 JSON 本地覆盖译文。文件随后只读使用，不会因加载、官方包更新或失败而
+被改写。格式如下：
+
+```json
+{
+  "schema_version": 1,
+  "resource_id": "radio",
+  "overrides": [
+    {
+      "language": "zh-Hans",
+      "audio_id": "audio_1141c7000_00000000_007e6f88",
+      "cue_id": "radio_audio_1141c7000_00000000_007e6f88_c0001",
+      "source_rev": 1,
+      "translated_text": "玩家保存的译文"
+    }
+  ]
+}
+```
+
+- 文件只绑定 `resource_id`，不绑定 `audio_revision` 或正式语言包版本，因此同一
+  份文件可跨官方包更新与回滚继续使用。调用参数 `language` 为空，或与所附官方
+  包元数据 `meta.language` 不一致时返回 `ResourceError::language_mismatch`
+  （包未声明语言时以调用参数为准）。
+- 条目按 `language`、`audio_id`、`cue_id` 与 `source_rev` 精确匹配。官方的
+  `cue_id` 与 `source_rev` 来自包内原生列，或六列包的官方 catalog 联查；身份
+  不可用、不匹配或修订不适用时保留该条目并回退正式译文，不按时间或文本猜测。
+- 查询 `query_by_cue_id` 与 `query_at_time` 在得到官方 cue 后使用当前语言的
+  有效个人译文替换 `translated_text`，原文、说话人、时间与身份保持官方值。
+  正式缺译时，有效的个人译文可直接补全译文。
+- 同一 `language`、`audio_id`、`cue_id`、`source_rev` 只允许一条个人译文。
+  未知扩展字段会被忽略；非法 JSON、缺失必填字段、空译文、空白条目标识、
+  非正整数修订、非法 `cue_id` 或重复条目会使整次加载返回
+  `ResourceError::invalid_schema`。任何失败都保留此前已激活的覆盖译文与官方
+  查询能力。
+
 ## 测试与真实包验收
 
 默认 CTest 不需要网络，使用官方虚构示例文本与符合真实 schema 的小型 SQLite
@@ -32,6 +70,11 @@
   用于验证真实缺译保留原文。
 - `LEONIDARADIO_REAL_CATALOG`：固定 commit `0919b8a` 的官方
   `catalog/radio` 目录路径，用于核对真实包与 catalog 身份一致性。
+
+真实 `v1.3.0` 发布的 radio SQLite 为包含 `cue_id` 与 `source_rev` 的八列
+原生身份格式；严格六列是 SPEC 基础契约，仍需官方 catalog 才能参与身份匹配。
+`LEONIDARADIO_REAL_SQLITE` 同时验证真实包的本地覆盖优先级、语言拒绝与玩家
+文件字节不变。
 
 ## 依赖与许可
 
