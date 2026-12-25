@@ -270,19 +270,27 @@ bool append_record_with_retry(
         record_size == 0 || record_size > kMaxLifecycleLogBytes) {
         return false;
     }
-    const ULONGLONG deadline = GetTickCount64() + retry_budget_ms;
+    const ULONGLONG started = GetTickCount64();
+    const ULONGLONG deadline = started + retry_budget_ms;
     for (;;) {
         bool lock_held = instance_mutex == nullptr;
         if (!lock_held) {
-            const DWORD wait = WaitForSingleObject(instance_mutex, kMutexLeaseMs);
+            const ULONGLONG before_wait = GetTickCount64();
+            if (before_wait >= deadline) {
+                return false;
+            }
+            const ULONGLONG remaining_before_wait = deadline - before_wait;
+            const DWORD wait = WaitForSingleObject(
+                instance_mutex,
+                static_cast<DWORD>(
+                    std::min<ULONGLONG>(remaining_before_wait, kMutexLeaseMs)));
             lock_held = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-            if (!lock_held && wait != WAIT_TIMEOUT) {
+            if (!lock_held && wait != WAIT_TIMEOUT && wait != WAIT_ABANDONED) {
                 return false;
             }
         }
-        DWORD error = ERROR_TIMEOUT;
         if (lock_held) {
-            error = append_bounded_record_locked(
+            const DWORD error = append_bounded_record_locked(
                 current_path,
                 rotated_path,
                 record,
@@ -290,16 +298,26 @@ bool append_record_with_retry(
             if (instance_mutex != nullptr) {
                 ReleaseMutex(instance_mutex);
             }
+            if (error == ERROR_SUCCESS) {
+                return true;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                return false;
+            }
+            // A failed file operation may retry only while budget remains.
+            if (!retryable(error)) {
+                return false;
+            }
+            const ULONGLONG remaining = deadline - now;
+            Sleep(static_cast<DWORD>(std::min<ULONGLONG>(remaining, kRetrySleepMs)));
+            continue;
         }
-        if (error == ERROR_SUCCESS) {
-            return true;
-        }
-        const ULONGLONG now = GetTickCount64();
-        if (!retryable(error) || now >= deadline) {
+        // A lease timeout only says the other instance still owns the mutex.
+        // Keep the remaining budget; the worker's retry must stay bounded.
+        if (GetTickCount64() >= deadline) {
             return false;
         }
-        const ULONGLONG remaining = deadline - now;
-        Sleep(static_cast<DWORD>(std::min<ULONGLONG>(remaining, kRetrySleepMs)));
     }
 }
 

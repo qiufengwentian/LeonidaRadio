@@ -79,6 +79,9 @@ if(BUILD_TESTING)
       bounded-reload-log
       reload-resource-cleanup
       log-contention
+      instance-mutex-init-retry
+      instance-mutex-reload-retry
+      instance-mutex-budget-exhausted
       future-hook-version
       released-hook-version
       unsupported-hook-version

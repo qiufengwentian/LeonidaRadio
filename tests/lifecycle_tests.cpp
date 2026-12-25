@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <cstdint>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,6 +18,12 @@ namespace fs = std::filesystem;
 constexpr uint64_t kMaxLifecycleLogBytes = 1024u * 1024u;
 constexpr double kMaxUnloadHandlerMs = 50.0;
 constexpr DWORD kSlowHostLogMs = 120;
+constexpr DWORD kMutexLeaseMs = 120;
+constexpr DWORD kMutexContentionHoldMs = 240;
+constexpr ULONGLONG kInitAppendBudgetMs = 750;
+constexpr ULONGLONG kWorkerAppendBudgetMs = 500;
+constexpr ULONGLONG kMinBudgetObservedMs = 180;
+constexpr ULONGLONG kMaxBudgetSchedulingSlackMs = 400;
 
 class TestFailure : public std::runtime_error {
 public:
@@ -197,6 +205,107 @@ void seed_log(const fs::path& path, uint64_t size) {
     CHECK(output.good());
 }
 
+std::wstring instance_mutex_name_for_directory(const fs::path& logs_directory) {
+    uint64_t hash = 14695981039346656037ull;
+    for (const wchar_t character : logs_directory.wstring()) {
+        const wchar_t folded = character >= L'A' && character <= L'Z'
+            ? static_cast<wchar_t>(character + (L'a' - L'A'))
+            : character;
+        hash ^= static_cast<uint64_t>(folded);
+        hash *= 1099511628211ull;
+    }
+    wchar_t name[64]{};
+    const int length = std::swprintf(
+        name,
+        std::size(name),
+        L"Local\\LeonidaRadio.LifecycleLog.%016llx",
+        static_cast<unsigned long long>(hash));
+    CHECK(length > 0);
+    return std::wstring(name, static_cast<size_t>(length));
+}
+
+// Models another instance that already owns the lifecycle log for this
+// directory. The lock is a real Windows mutex, not a test-only hook.
+class InstanceMutexHold final {
+public:
+    InstanceMutexHold(const fs::path& logs_directory, DWORD hold_ms) {
+        hold_ms_ = hold_ms;
+        const std::wstring name = instance_mutex_name_for_directory(logs_directory);
+        mutex_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        CHECK(mutex_ != nullptr);
+        acquired_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        release_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(acquired_ != nullptr);
+        CHECK(release_ != nullptr);
+        thread_ = CreateThread(
+            nullptr,
+            0,
+            &InstanceMutexHold::thread_main,
+            this,
+            0,
+            nullptr);
+        CHECK(thread_ != nullptr);
+        const DWORD ready = WaitForSingleObject(acquired_, 5000);
+        if (ready != WAIT_OBJECT_0) {
+            finish();
+            CHECK(false);
+        }
+    }
+
+    ~InstanceMutexHold() noexcept {
+        finish();
+    }
+
+    InstanceMutexHold(const InstanceMutexHold&) = delete;
+    InstanceMutexHold& operator=(const InstanceMutexHold&) = delete;
+
+    void release() noexcept {
+        finish();
+    }
+
+private:
+    static DWORD WINAPI thread_main(void* raw) noexcept {
+        auto* self = static_cast<InstanceMutexHold*>(raw);
+        const DWORD owned = WaitForSingleObject(self->mutex_, INFINITE);
+        if (owned != WAIT_OBJECT_0 && owned != WAIT_ABANDONED) {
+            return 1;
+        }
+        SetEvent(self->acquired_);
+        WaitForSingleObject(self->release_, self->hold_ms_);
+        ReleaseMutex(self->mutex_);
+        return 0;
+    }
+
+    void finish() noexcept {
+        if (release_ != nullptr) {
+            SetEvent(release_);
+        }
+        if (thread_ != nullptr) {
+            WaitForSingleObject(thread_, INFINITE);
+            CloseHandle(thread_);
+            thread_ = nullptr;
+        }
+        if (mutex_ != nullptr) {
+            CloseHandle(mutex_);
+            mutex_ = nullptr;
+        }
+        if (acquired_ != nullptr) {
+            CloseHandle(acquired_);
+            acquired_ = nullptr;
+        }
+        if (release_ != nullptr) {
+            CloseHandle(release_);
+            release_ = nullptr;
+        }
+    }
+
+    DWORD hold_ms_ = 0;
+    HANDLE mutex_ = nullptr;
+    HANDLE acquired_ = nullptr;
+    HANDLE release_ = nullptr;
+    HANDLE thread_ = nullptr;
+};
+
 struct ShutdownObservation {
     uint32_t host_shutdown_lines = 0;
     uint32_t failures = 0;
@@ -367,6 +476,118 @@ void scenario_log_contention(const fs::path& source_plugin) {
     const std::string resumed = read_text_retry(paths.log_file, 1200);
     CHECK(occurrences(resumed, "event=init result=ok") == 3);
     CHECK(occurrences(resumed, "event=shutdown result=ok reason=reload") == 2);
+}
+
+void scenario_instance_mutex_init_retry(const fs::path& source_plugin) {
+    const InstallPaths paths =
+        prepare_install(L"instance-mutex-init-retry", source_plugin);
+    InstanceMutexHold holder(paths.log_file.parent_path(), kMutexContentionHoldMs);
+    CHECK(fake_load_plugin_fresh(paths.plugin.c_str()) == 1);
+    const ULONGLONG started = GetTickCount64();
+    fake_run_ticks(2);
+    const ULONGLONG elapsed = GetTickCount64() - started;
+
+    CHECK(elapsed >= static_cast<ULONGLONG>(kMutexLeaseMs) + 40);
+    CHECK(contains(host_logs(), "event=init result=ok hook=0.31.0 compatible=yes"));
+    CHECK(!contains(host_logs(), "event=init result=failed"));
+    CHECK(fake_active_scripts() == 1);
+    CHECK(fake_invalid_script_waits() == 0);
+    const std::string initialized = read_text(paths.log_file);
+    CHECK(occurrences(initialized, "event=init result=ok") == 1);
+    holder.release();
+
+    reload_and_wait();
+    CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
+    CHECK(wait_for_file(paths.log_file, "event=shutdown result=ok reason=reload", 1200));
+    const std::string completed = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(completed, "event=init result=ok") == 1);
+    CHECK(occurrences(completed, "event=shutdown result=ok reason=reload") == 1);
+}
+
+void scenario_instance_mutex_reload_retry(const fs::path& source_plugin) {
+    const InstallPaths paths =
+        prepare_install(L"instance-mutex-reload-retry", source_plugin);
+    load_and_start(paths.plugin);
+    CHECK(contains(host_logs(), "event=init result=ok hook=0.31.0 compatible=yes"));
+    CHECK(contains(read_text(paths.log_file), "event=init result=ok"));
+
+    InstanceMutexHold holder(paths.log_file.parent_path(), INFINITE);
+    const ULONGLONG started = GetTickCount64();
+    fake_reload_all();
+    CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
+    Sleep(kMutexContentionHoldMs);
+    // The mutex was held for longer than one lease but released inside the
+    // worker's budget. Only a worker waiting on that real lock still has its
+    // module reference at this point.
+    CHECK(GetTickCount64() - started > kMutexLeaseMs);
+    CHECK(fake_wait_for_unloads(1) == 0);
+    holder.release();
+
+    CHECK(fake_wait_for_unloads(3000) == 1);
+    CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
+    CHECK(wait_for_file(paths.log_file, "event=shutdown result=ok reason=reload", 1200));
+    const std::string completed = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(completed, "event=init result=ok") == 1);
+    CHECK(occurrences(completed, "event=shutdown result=ok reason=reload") == 1);
+}
+
+void scenario_instance_mutex_budget_exhausted(const fs::path& source_plugin) {
+    const InstallPaths paths =
+        prepare_install(L"instance-mutex-budget-exhausted", source_plugin);
+
+    // Initialization must consume its 750 ms budget rather than fail after one
+    // 120 ms lease, then report the failure and leave the script responsive.
+    {
+        InstanceMutexHold holder(paths.log_file.parent_path(), INFINITE);
+        CHECK(fake_load_plugin_fresh(paths.plugin.c_str()) == 1);
+        const ULONGLONG started = GetTickCount64();
+        fake_run_ticks(2);
+        const ULONGLONG elapsed = GetTickCount64() - started;
+        CHECK(elapsed >= kInitAppendBudgetMs - kMinBudgetObservedMs);
+        CHECK(elapsed <= kInitAppendBudgetMs + kMaxBudgetSchedulingSlackMs);
+        CHECK(contains(
+            host_logs(),
+            "event=init result=failed reason=log_write_failed hook=0.31.0"));
+        CHECK(!contains(host_logs(), "event=init result=ok"));
+        CHECK(fake_active_scripts() == 1);
+        CHECK(fake_script_waits() >= 2);
+        CHECK(fake_invalid_script_waits() == 0);
+        CHECK(fs::exists(paths.log_file));
+        CHECK(present_file_size(paths.log_file) == 0);
+        holder.release();
+    }
+    reload_and_wait();
+    CHECK(contains(host_logs(), "event=shutdown result=skipped reason=not_running"));
+
+    // A running instance writes its initialization record after the holder is
+    // gone. Reload then keeps the lock for the worker's entire 500 ms budget.
+    load_and_start(paths.plugin);
+    CHECK(contains(host_logs(), "event=init result=ok hook=0.31.0 compatible=yes"));
+    const std::string before_reload = read_text(paths.log_file);
+    CHECK(contains(before_reload, "event=init result=ok"));
+    const DWORD unload_handler_started = GetTickCount();
+    {
+        InstanceMutexHold holder(paths.log_file.parent_path(), INFINITE);
+        const ULONGLONG started = GetTickCount64();
+        fake_reload_all();
+        CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
+        CHECK(fake_wait_for_unloads(3000) == 1);
+        const ULONGLONG elapsed = GetTickCount64() - started;
+        CHECK(elapsed >= kWorkerAppendBudgetMs - kMinBudgetObservedMs);
+        CHECK(elapsed <= kWorkerAppendBudgetMs + kMaxBudgetSchedulingSlackMs);
+        CHECK(contains(host_logs(), "event=shutdown result=ok reason=reload"));
+        CHECK(present_file_size(paths.log_file) == before_reload.size());
+        CHECK(!contains(read_text(paths.log_file), "event=shutdown"));
+        CHECK(GetTickCount() - unload_handler_started < 3000);
+        holder.release();
+    }
+    load_and_start(paths.plugin);
+    CHECK(contains(host_logs(), "event=init result=ok hook=0.31.0 compatible=yes"));
+    reload_and_wait();
+    CHECK(wait_for_file(paths.log_file, "event=shutdown result=ok reason=reload", 1200));
+    const std::string recovered = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(recovered, "event=init result=ok") == 2);
+    CHECK(occurrences(recovered, "event=shutdown result=ok reason=reload") == 1);
 }
 
 void scenario_duplicate_start(const fs::path& source_plugin) {
@@ -662,6 +883,12 @@ int wmain(int argc, wchar_t** argv) {
                 scenario_bounded_reload_log(plugin);
             } else if (scenario == L"log-contention") {
                 scenario_log_contention(plugin);
+            } else if (scenario == L"instance-mutex-init-retry") {
+                scenario_instance_mutex_init_retry(plugin);
+            } else if (scenario == L"instance-mutex-reload-retry") {
+                scenario_instance_mutex_reload_retry(plugin);
+            } else if (scenario == L"instance-mutex-budget-exhausted") {
+                scenario_instance_mutex_budget_exhausted(plugin);
             } else if (scenario == L"reload-resource-cleanup") {
                 scenario_reload_resource_cleanup(plugin);
             } else if (scenario == L"future-hook-version") {
