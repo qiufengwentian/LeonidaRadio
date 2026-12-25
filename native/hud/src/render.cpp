@@ -1,4 +1,5 @@
 #include "leonidaradio/hud/render.hpp"
+#include "leonidaradio/hud/overlay.hpp"
 
 #include <windows.h>
 #include <d2d1.h>
@@ -12,7 +13,9 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace leonidaradio::hud {
@@ -127,6 +130,148 @@ HRESULT save_png(IWICImagingFactory* factory, IWICBitmap* bitmap, const std::fil
         return result;
     }
     return encoder->Commit();
+}
+
+OffscreenFrame empty_frame(std::uint32_t width, std::uint32_t height) {
+    OffscreenFrame frame;
+    if (width == 0 || height == 0) {
+        return frame;
+    }
+    frame.width = width;
+    frame.height = height;
+    frame.stride = width * 4;
+    frame.premultiplied_bgra.assign(static_cast<std::size_t>(frame.stride) * height, 0);
+    return frame;
+}
+
+// Both offscreen entry points render on the real WARP Direct2D target and keep
+// the same readback path, so normal scene tests observe production drawing.
+template <typename Draw>
+OffscreenFrame render_warp_offscreen(
+    std::uint32_t width,
+    std::uint32_t height,
+    const std::filesystem::path& png_path,
+    Draw&& draw) {
+    OffscreenFrame frame = empty_frame(width, height);
+    if (frame.premultiplied_bgra.empty()) {
+        return frame;
+    }
+    const ScopedCom com;
+    if (!com.succeeded()) {
+        return frame;
+    }
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(
+            CLSID_WICImagingFactory,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&wic)))) {
+        return frame;
+    }
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<ID3D11DeviceContext> d3d_context;
+    ComPtr<IDXGIDevice> dxgi_device;
+    if (FAILED(D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_WARP,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr,
+            0,
+            D3D11_SDK_VERSION,
+            d3d.GetAddressOf(),
+            nullptr,
+            d3d_context.GetAddressOf()))) {
+        return frame;
+    }
+    D3D11_TEXTURE2D_DESC texture_description{};
+    texture_description.Width = width;
+    texture_description.Height = height;
+    texture_description.MipLevels = 1;
+    texture_description.ArraySize = 1;
+    texture_description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture_description.SampleDesc.Count = 1;
+    texture_description.Usage = D3D11_USAGE_DEFAULT;
+    texture_description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(d3d->CreateTexture2D(&texture_description, nullptr, texture.GetAddressOf()))) {
+        return frame;
+    }
+    ComPtr<IDXGISurface> surface;
+    if (FAILED(texture.As(&surface)) || FAILED(d3d.As(&dxgi_device))) {
+        return frame;
+    }
+    ComPtr<ID2D1Factory1> d2d_factory;
+    ComPtr<ID2D1Device> d2d_device;
+    ComPtr<ID2D1DeviceContext> target;
+    if (FAILED(D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory1),
+            nullptr,
+            reinterpret_cast<void**>(d2d_factory.GetAddressOf()))) ||
+        FAILED(d2d_factory->CreateDevice(dxgi_device.Get(), d2d_device.GetAddressOf())) ||
+        FAILED(d2d_device->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, target.GetAddressOf()))) {
+        return frame;
+    }
+    const D2D1_BITMAP_PROPERTIES1 bitmap_properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+    ComPtr<ID2D1Bitmap1> render_bitmap;
+    if (FAILED(target->CreateBitmapFromDxgiSurface(
+            surface.Get(), &bitmap_properties, render_bitmap.GetAddressOf()))) {
+        return frame;
+    }
+    target->SetTarget(render_bitmap.Get());
+    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    const RenderOutcome outcome = draw(target.Get());
+    target->SetTarget(nullptr);
+    if (outcome != RenderOutcome::ok) {
+        return frame;
+    }
+    // D2D1.1 flushes device-context commands with Flush (not a D3D11 immediate
+    // context call), so issue the readback after the rendered batch is done.
+    target->Flush(nullptr, nullptr);
+    D3D11_TEXTURE2D_DESC staging_description = texture_description;
+    staging_description.Usage = D3D11_USAGE_STAGING;
+    staging_description.BindFlags = 0;
+    staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_description.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(d3d->CreateTexture2D(&staging_description, nullptr, staging.GetAddressOf()))) {
+        return frame;
+    }
+    d3d_context->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d3d_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) ||
+        mapped.pData == nullptr || mapped.RowPitch < frame.stride) {
+        return frame;
+    }
+    for (std::uint32_t row = 0; row < height; ++row) {
+        std::memcpy(
+            frame.premultiplied_bgra.data() + static_cast<std::size_t>(row) * frame.stride,
+            static_cast<const std::uint8_t*>(mapped.pData) +
+                static_cast<std::size_t>(row) * mapped.RowPitch,
+            frame.stride);
+    }
+    d3d_context->Unmap(staging.Get(), 0);
+    if (!png_path.empty()) {
+        ComPtr<IWICBitmap> bitmap;
+        if (SUCCEEDED(wic->CreateBitmapFromMemory(
+                width,
+                height,
+                GUID_WICPixelFormat32bppPBGRA,
+                frame.stride,
+                static_cast<UINT>(frame.premultiplied_bgra.size()),
+                frame.premultiplied_bgra.data(),
+                bitmap.GetAddressOf()))) {
+            save_png(wic.Get(), bitmap.Get(), png_path);
+        }
+    }
+    return frame;
 }
 
 bool record_glyph_runs(
@@ -304,11 +449,13 @@ RenderOutcome NativeTextRenderer::draw_glyph_runs(
     }
     target->SetTarget(glyphs.Get());
     target->BeginDraw();
-    // Only the glyph alpha feeds the shadow effect. The actual copy of the
-    // text is drawn directly afterward with its requested color and opacity.
+    // Shadow colors carry their own alpha. Standard scenes fade the whole
+    // line, shadow included, while the radio caption's second-layer shadow
+    // keeps its own opacity independent of the text line.
+    const double shadow_opacity = shadow.second_enabled ? 1.0 : opacity;
     bool recorded = false;
     recorded = record_glyph_runs(
-        target, layout, origin_x, origin_y, 0xFFFFFFFFu, opacity);
+        target, layout, origin_x, origin_y, 0xFFFFFFFFu, shadow_opacity);
     const HRESULT recorded_result = target->EndDraw();
     const HRESULT close_result = glyphs->Close();
     target->SetTarget(previous_target.Get());
@@ -390,6 +537,127 @@ RenderOutcome NativeTextRenderer::draw_glyph_runs(
     return render_outcome_from_end_draw(target->EndDraw(), drew);
 }
 
+RenderOutcome NativeTextRenderer::draw_scene(
+    void* render_target,
+    TextLayoutCache& layouts,
+    const HudScene& scene,
+    std::uint32_t width,
+    std::uint32_t height) const {
+    auto* target = static_cast<ID2D1DeviceContext*>(render_target);
+    if (target == nullptr) {
+        return RenderOutcome::failed;
+    }
+    const DesignStage stage = fit_design_stage(width, height);
+    const double scale = stage.scale;
+    std::vector<std::shared_ptr<const LineLayout>> line_layouts;
+    line_layouts.reserve(scene.lines.size());
+    for (const HudLineSpec& line : scene.lines) {
+        if (line.opacity <= 0.0 || line.text.empty()) {
+            continue;
+        }
+        line_layouts.push_back(layouts.layout_line(
+            line.text,
+            TextStyle{
+                .font_size = line.design_font_size * scale,
+                .spacing_percent = scene.spacing_percent,
+                .minimum_gap_em = 0.02,
+                .text_color = line.color}));
+    }
+    const RenderOutcome clear_outcome = clear_target(target);
+    if (clear_outcome != RenderOutcome::ok) {
+        return clear_outcome;
+    }
+    bool drew_any = false;
+    TextShadowStyle shadow;
+    shadow.design_scale = scale;
+    RadioCaptionBackdrop backdrop;
+    if (scene.style == HudSceneStyle::radio_caption) {
+        shadow.offset_x = 0.0;
+        shadow.offset_y = 2.0;
+        shadow.blur_sigma = 2.0;
+        shadow.color = 0xFF000000u;
+        shadow.second_enabled = true;
+        shadow.second_offset_x = 0.0;
+        shadow.second_offset_y = 0.0;
+        shadow.second_blur_sigma = 7.5;
+        shadow.second_color = 0x99000000u;
+        // The Demo's `.radio-caption` background covers the complete CSS box:
+        // 15px top padding, a 16px normal-line-height speaker strip, its 11px
+        // gap, the paragraph line boxes and 21px bottom padding. Maple's
+        // hhea metrics (1.02 ascent, 0.30 descent) put the baseline 0.36em
+        // below the line box center, so derive each paragraph's complete
+        // 1.55 line box from its rendered baseline instead of using ink.
+        double text_left = std::numeric_limits<double>::infinity();
+        double paragraph_top = std::numeric_limits<double>::infinity();
+        double text_right = -std::numeric_limits<double>::infinity();
+        double paragraph_bottom = -std::numeric_limits<double>::infinity();
+        constexpr double kRadioLineHeight = 1.55;
+        constexpr double kMapleBaselineBelowCenter = 0.36;
+        constexpr double kRadioAboveParagraphs = 15.0 + 16.0 + 11.0;
+        constexpr double kRadioPaddingBottom = 21.0;
+        constexpr double kRadioPaddingHorizontal = 37.0;
+        std::size_t candidate = 0;
+        for (const HudLineSpec& line : scene.lines) {
+            if (line.opacity <= 0.0 || line.text.empty()) {
+                continue;
+            }
+            const std::shared_ptr<const LineLayout>& line_layout = line_layouts[candidate++];
+            if (line_layout == nullptr) {
+                continue;
+            }
+            const double origin_x =
+                stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
+            const double origin_y = stage.offset_y + line.design_baseline_y * scale;
+            const double font_size = line.design_font_size * scale;
+            const double line_box_height = font_size * kRadioLineHeight;
+            const double line_box_top = origin_y - line_box_height / 2.0 -
+                                        font_size * kMapleBaselineBelowCenter;
+            text_left = std::min(text_left, origin_x);
+            text_right = std::max(text_right, origin_x + line_layout->width);
+            paragraph_top = std::min(paragraph_top, line_box_top);
+            paragraph_bottom = std::max(paragraph_bottom, line_box_top + line_box_height);
+        }
+        if (std::isfinite(text_left) && std::isfinite(paragraph_top) &&
+            std::isfinite(text_right) && std::isfinite(paragraph_bottom)) {
+            backdrop.left = text_left - kRadioPaddingHorizontal * scale;
+            backdrop.top = paragraph_top - kRadioAboveParagraphs * scale;
+            backdrop.right = text_right + kRadioPaddingHorizontal * scale;
+            backdrop.bottom = paragraph_bottom + kRadioPaddingBottom * scale;
+            const RenderOutcome backdrop_outcome =
+                draw_radio_caption_backdrop(target, backdrop);
+            if (backdrop_outcome != RenderOutcome::ok) {
+                return backdrop_outcome;
+            }
+        }
+    }
+    std::size_t layout_index = 0;
+    for (const HudLineSpec& line : scene.lines) {
+        if (line.opacity <= 0.0 || line.text.empty()) {
+            continue;
+        }
+        const std::shared_ptr<const LineLayout>& line_layout = line_layouts[layout_index++];
+        if (line_layout == nullptr) {
+            continue;
+        }
+        const double origin_x =
+            stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
+        const double origin_y = stage.offset_y + line.design_baseline_y * scale;
+        const RenderOutcome draw_outcome = draw_glyph_runs(
+            target,
+            *line_layout,
+            origin_x,
+            origin_y,
+            line.color,
+            line.opacity,
+            shadow);
+        if (draw_outcome != RenderOutcome::ok) {
+            return draw_outcome;
+        }
+        drew_any = true;
+    }
+    return drew_any ? RenderOutcome::ok : RenderOutcome::failed;
+}
+
 OffscreenFrame NativeTextRenderer::render_offscreen(
     const MapleFont&,
     const LineLayout& layout,
@@ -402,146 +670,34 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
     const std::filesystem::path& png_path,
     const TextShadowStyle& shadow,
     const RadioCaptionBackdrop& backdrop) const {
-    OffscreenFrame frame;
-    if (width == 0 || height == 0) {
-        return frame;
-    }
-    frame.width = width;
-    frame.height = height;
-    frame.stride = width * 4;
-    frame.premultiplied_bgra.assign(static_cast<std::size_t>(frame.stride) * height, 0);
     if (layout.native_font_face == nullptr) {
-        return frame;
+        return empty_frame(width, height);
     }
-    const ScopedCom com;
-    if (!com.succeeded()) {
-        return frame;
-    }
-    ComPtr<IWICImagingFactory> wic;
-    if (FAILED(CoCreateInstance(
-            CLSID_WICImagingFactory,
-            nullptr,
-            CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&wic)))) {
-        return frame;
-    }
-    ComPtr<ID3D11Device> d3d;
-    ComPtr<ID3D11DeviceContext> d3d_context;
-    ComPtr<IDXGIDevice> dxgi_device;
-    if (FAILED(D3D11CreateDevice(
-            nullptr,
-            D3D_DRIVER_TYPE_WARP,
-            nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            nullptr,
-            0,
-            D3D11_SDK_VERSION,
-            d3d.GetAddressOf(),
-            nullptr,
-            d3d_context.GetAddressOf()))) {
-        return frame;
-    }
-    D3D11_TEXTURE2D_DESC texture_description{};
-    texture_description.Width = width;
-    texture_description.Height = height;
-    texture_description.MipLevels = 1;
-    texture_description.ArraySize = 1;
-    texture_description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    texture_description.SampleDesc.Count = 1;
-    texture_description.Usage = D3D11_USAGE_DEFAULT;
-    texture_description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(d3d->CreateTexture2D(&texture_description, nullptr, texture.GetAddressOf()))) {
-        return frame;
-    }
-    ComPtr<IDXGISurface> surface;
-    if (FAILED(texture.As(&surface))) {
-        return frame;
-    }
-    if (FAILED(d3d.As(&dxgi_device))) {
-        return frame;
-    }
-    ComPtr<ID2D1Factory1> d2d_factory;
-    ComPtr<ID2D1Device> d2d_device;
-    ComPtr<ID2D1DeviceContext> target;
-    if (FAILED(D2D1CreateFactory(
-            D2D1_FACTORY_TYPE_SINGLE_THREADED,
-            __uuidof(ID2D1Factory1),
-            nullptr,
-            reinterpret_cast<void**>(d2d_factory.GetAddressOf()))) ||
-        FAILED(d2d_factory->CreateDevice(dxgi_device.Get(), d2d_device.GetAddressOf())) ||
-        FAILED(d2d_device->CreateDeviceContext(
-            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, target.GetAddressOf()))) {
-        return frame;
-    }
-    const D2D1_BITMAP_PROPERTIES1 bitmap_properties = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f,
-        96.0f);
-    ComPtr<ID2D1Bitmap1> render_bitmap;
-    if (FAILED(target->CreateBitmapFromDxgiSurface(
-            surface.Get(), &bitmap_properties, render_bitmap.GetAddressOf()))) {
-        return frame;
-    }
-    target->SetTarget(render_bitmap.Get());
-    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    if (clear_target(target.Get()) != RenderOutcome::ok) {
-        return frame;
-    }
-    if (backdrop.right > backdrop.left && backdrop.bottom > backdrop.top) {
-        if (draw_radio_caption_backdrop(target.Get(), backdrop) != RenderOutcome::ok) {
-            target->SetTarget(nullptr);
-            return frame;
+    return render_warp_offscreen(width, height, png_path, [&](ID2D1DeviceContext* target) {
+        if (clear_target(target) != RenderOutcome::ok) {
+            return RenderOutcome::failed;
         }
-    }
-    const RenderOutcome outcome = draw_glyph_runs(
-        target.Get(), layout, origin_x, origin_y, text_color, opacity, shadow);
-    target->SetTarget(nullptr);
-    if (outcome != RenderOutcome::ok) {
-        return frame;
-    }
-    // D2D1.1 flushes device-context commands with Flush (not a D3D11 immediate
-    // context call), so issue the readback after the rendered batch is done.
-    target->Flush(nullptr, nullptr);
-    D3D11_TEXTURE2D_DESC staging_description = texture_description;
-    staging_description.Usage = D3D11_USAGE_STAGING;
-    staging_description.BindFlags = 0;
-    staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    staging_description.MiscFlags = 0;
-    ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(d3d->CreateTexture2D(&staging_description, nullptr, staging.GetAddressOf()))) {
-        return frame;
-    }
-    d3d_context->CopyResource(staging.Get(), texture.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(d3d_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) ||
-        mapped.pData == nullptr || mapped.RowPitch < frame.stride) {
-        return frame;
-    }
-    for (std::uint32_t row = 0; row < height; ++row) {
-        std::memcpy(
-            frame.premultiplied_bgra.data() + static_cast<std::size_t>(row) * frame.stride,
-            static_cast<const std::uint8_t*>(mapped.pData) +
-                static_cast<std::size_t>(row) * mapped.RowPitch,
-            frame.stride);
-    }
-    d3d_context->Unmap(staging.Get(), 0);
-    if (!png_path.empty()) {
-        ComPtr<IWICBitmap> bitmap;
-        if (SUCCEEDED(wic->CreateBitmapFromMemory(
-                width,
-                height,
-                GUID_WICPixelFormat32bppPBGRA,
-                frame.stride,
-                static_cast<UINT>(frame.premultiplied_bgra.size()),
-                frame.premultiplied_bgra.data(),
-                bitmap.GetAddressOf()))) {
-            save_png(wic.Get(), bitmap.Get(), png_path);
+        if (backdrop.right > backdrop.left && backdrop.bottom > backdrop.top) {
+            const RenderOutcome backdrop_outcome =
+                draw_radio_caption_backdrop(target, backdrop);
+            if (backdrop_outcome != RenderOutcome::ok) {
+                return backdrop_outcome;
+            }
         }
-    }
-    return frame;
+        return draw_glyph_runs(
+            target, layout, origin_x, origin_y, text_color, opacity, shadow);
+    });
+}
+
+OffscreenFrame NativeTextRenderer::render_scene_offscreen(
+    TextLayoutCache& layouts,
+    const HudScene& scene,
+    std::uint32_t width,
+    std::uint32_t height,
+    const std::filesystem::path& png_path) const {
+    return render_warp_offscreen(width, height, png_path, [&](ID2D1DeviceContext* target) {
+        return draw_scene(target, layouts, scene, width, height);
+    });
 }
 
 }  // namespace leonidaradio::hud

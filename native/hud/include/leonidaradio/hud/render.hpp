@@ -12,6 +12,8 @@
 
 namespace leonidaradio::hud {
 
+struct HudScene;
+
 struct OffscreenFrame {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -82,6 +84,13 @@ public:
         double opacity,
         const TextShadowStyle& shadow = {}) const;
 
+    [[nodiscard]] RenderOutcome draw_scene(
+        void* render_target,
+        TextLayoutCache& layouts,
+        const HudScene& scene,
+        std::uint32_t width,
+        std::uint32_t height) const;
+
     [[nodiscard]] OffscreenFrame render_offscreen(
         const MapleFont& font,
         const LineLayout& layout,
@@ -94,6 +103,13 @@ public:
         const std::filesystem::path& png_path = {},
         const TextShadowStyle& shadow = {},
         const RadioCaptionBackdrop& backdrop = {}) const;
+
+    [[nodiscard]] OffscreenFrame render_scene_offscreen(
+        TextLayoutCache& layouts,
+        const HudScene& scene,
+        std::uint32_t width,
+        std::uint32_t height,
+        const std::filesystem::path& png_path = {}) const;
 };
 
 }  // namespace leonidaradio::hud
