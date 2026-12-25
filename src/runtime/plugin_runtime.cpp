@@ -1,5 +1,6 @@
 #include "runtime/plugin_runtime.hpp"
 
+#include "runtime/hud_owner.hpp"
 #include "leonidaradio/radio/radio_playback.hpp"
 #include "runtime/lifecycle_log.hpp"
 
@@ -64,6 +65,7 @@ std::unique_ptr<LifecycleLog> g_log;
 HostApi g_host;
 std::atomic<State> g_state{State::fresh};
 std::unique_ptr<platform::EnvironmentCapabilityMonitor> g_capabilities;
+std::unique_ptr<HudOwner> g_hud;
 std::unique_ptr<radio::RadioProvider> g_radio_provider;
 uint64_t g_next_radio_retry = 0;
 uint64_t g_radio_sample_sequence = 0;
@@ -248,6 +250,51 @@ void refresh_capabilities_on_tick(const HostApi& host) noexcept {
             report_capability_failure(host);
         }
     }
+}
+
+void hud_log_sink(void* context, const char* line) noexcept {
+    if (line == nullptr) {
+        return;
+    }
+    try {
+        if (g_log != nullptr) {
+            g_log->append(line);
+        }
+        if (context != nullptr) {
+            forward_to_host(*static_cast<const HostApi*>(context), line);
+        }
+    } catch (...) {
+    }
+}
+
+void log_owner_unavailable() noexcept {
+    constexpr char kOwnerUnavailable[] = "event=hud result=failed reason=owner_unavailable";
+    if (g_log != nullptr) {
+        g_log->append(kOwnerUnavailable);
+    }
+    forward_to_host(g_host, kOwnerUnavailable);
+}
+
+void start_production_hud(HMODULE module) noexcept {
+    try {
+        g_hud = std::make_unique<HudOwner>();
+    } catch (...) {
+        g_hud.reset();
+        log_owner_unavailable();
+        return;
+    }
+    if (!g_hud->start(module, &hud_log_sink, &g_host)) {
+        g_hud.reset();
+        log_owner_unavailable();
+    }
+}
+
+void start_production_hud_once(HMODULE module) noexcept {
+    if (g_state.load(std::memory_order_acquire) != State::running ||
+        g_hud != nullptr) {
+        return;
+    }
+    start_production_hud(module);
 }
 
 void report_failed_initialization(
@@ -461,11 +508,16 @@ void run_script(HMODULE module) noexcept {
     for (;;) {
         scriptWait(0);
         refresh_capabilities_on_tick(g_host);
+        start_production_hud_once(module);
         refresh_radio_on_tick(g_host);
     }
 }
 
 void shutdown() noexcept {
+    if (g_hud) {
+        g_hud->request_stop();
+        g_hud.reset();
+    }
     if (g_radio_provider) {
         g_radio_provider->invalidate();
     }

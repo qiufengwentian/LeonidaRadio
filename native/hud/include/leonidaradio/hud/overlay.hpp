@@ -21,13 +21,25 @@ struct HudLineSpec {
     double opacity = 1.0;
 };
 
+// The default keeps lyrics and pedestrian captions transparent with the
+// generic light text shadow. radio_caption selects the confirmed Demo bottom
+// caption: its dual text shadow and original radial backdrop.
+enum class HudSceneStyle {
+    standard,
+    radio_caption,
+};
+
 struct HudScene {
     std::wstring font_path;
     std::wstring expected_family = L"Maple Mono CN";
     int spacing_percent = -40;
     bool visible = true;
+    HudSceneStyle style = HudSceneStyle::standard;
     std::vector<HudLineSpec> lines;
 
+    // Bilingual 1080p diagnostic sample used by this ticket to prove Maple
+    // Chinese and English first display. Production bottom subtitles and their
+    // translation mode are supplied by the later timeline/resource binding.
     [[nodiscard]] static HudScene first_screen(const std::filesystem::path& maple_font_path);
 };
 
