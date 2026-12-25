@@ -78,6 +78,21 @@ struct MappedSection {
     std::uint32_t raw_size = 0;
 };
 
+
+struct PeHeaders {
+    bool valid = false;
+    std::uint32_t pe_offset = 0;
+    std::uint16_t section_count = 0;
+    std::uint16_t optional_size = 0;
+    std::uint32_t timestamp = 0;
+    std::uint32_t image_size = 0;
+    std::uint32_t header_size = 0;
+};
+
+// Validates every fixed PE header range before copying any field. Truncated,
+// malformed, or non-x64 optional headers return invalid without a partial read.
+PeHeaders validate_pe_headers(std::span<const unsigned char> file) noexcept;
+
 // Converts an RVA only through an explicit section table. No implicit
 // "RVA equals file offset" rule is permitted.
 bool rva_to_file_offset(std::span<const MappedSection> sections,

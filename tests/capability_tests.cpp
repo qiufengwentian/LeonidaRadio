@@ -518,6 +518,33 @@ void scenario_capability_loss_and_recovery(const fs::path& source_plugin) {
     CHECK(occurrences(host_logs(), "kind=environment") == 1);
     CHECK(cap_fake_feature_query_count() == 24);
     CHECK(occurrences(read_text(paths.log_file), "feature=radioStationNow") == 3);
+
+    // A capability loss must immediately clear the old station report and
+    // rotate the provider generation; recovery must publish a fresh report.
+    cap_fake_set_feature("radioStationNow", 0);
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    require_in_both_logs(paths, "event=radio_provider state=unavailable generation=2 station=0");
+    require_in_both_logs(
+        paths,
+        "station=0 powered=no retuning=no audible=unverified identity=absent position=absent");
+    require_in_both_logs(paths, "recording_kind=absent recording_scheme=absent");
+    require_in_both_logs(paths, "raw_position=absent raw_unit=absent raw_clock_source=absent");
+    require_in_both_logs(paths, "mapping=none");
+    CHECK(occurrences(host_logs(), "event=radio_provider ") == 4);
+    CHECK(occurrences(read_text(paths.log_file), "event=radio_provider ") == 4);
+    CHECK(!contains(host_logs(), "event=radio_provider state=playing"));
+
+    cap_fake_set_feature("radioStationNow", 1);
+    cap_fake_advance_time(kRefreshDelayMs);
+    cap_fake_run_ticks(1);
+    require_in_both_logs(paths, "event=radio_provider state=invalid_state generation=2 station=4660");
+    require_in_both_logs(
+        paths,
+        "station=4660 powered=no retuning=no audible=unverified identity=absent position=absent");
+    require_in_both_logs(paths, "mapping=unverified missing=verified_audible_evidence");
+    CHECK(occurrences(host_logs(), "event=radio_provider ") == 5);
+    CHECK(occurrences(read_text(paths.log_file), "event=radio_provider ") == 5);
 }
 
 void scenario_pending_to_available(const fs::path& source_plugin) {
@@ -809,13 +836,17 @@ void scenario_radio_provider_selection_and_switch(const fs::path& source_plugin)
     const InstallPaths paths = prepare_install(L"radio-provider-selection-and-switch", source_plugin);
     load_and_start(paths.plugin, 2);
 
-    const std::string initial =
-        "event=radio_provider state=invalid_state generation=0 station=4660 powered=no "
-        "retuning=no audible=unverified identity=absent position=absent mapping=unverified "
+    require_in_both_logs(paths, "event=radio_provider state=invalid_state generation=0 station=4660 powered=no");
+    require_in_both_logs(paths, "sample_sequence=1 sample_host_monotonic_ms=");
+    require_in_both_logs(paths, "sample_host_time_role=ordering_only recording_kind=absent");
+    require_in_both_logs(paths, "recording_kind=absent recording_scheme=absent");
+    require_in_both_logs(paths, "raw_unit=absent raw_clock_source=absent");
+    require_in_both_logs(paths, "mapping=unverified missing=verified_audible_evidence");
+    require_in_both_logs(
+        paths,
         "missing=verified_audible_evidence,verified_recording_identity,trusted_progress,"
         "verified_recording_to_audio_id_mapping "
-        "reasons=not_audible,invalid_position,invalid_recording";
-    require_in_both_logs(paths, initial);
+        "reasons=not_audible,invalid_position,invalid_recording");
     CHECK(!contains(host_logs(), "state=playing"));
     CHECK(!contains(host_logs(), "audio_id="));
 
@@ -826,10 +857,12 @@ void scenario_radio_provider_selection_and_switch(const fs::path& source_plugin)
     cap_fake_run_ticks(1);
     require_in_both_logs(
         paths,
-        "event=radio_provider state=invalid_state generation=0 station=22136 powered=no "
-        "retuning=no audible=unverified identity=absent position=absent mapping=unverified "
-        "missing=verified_audible_evidence,verified_recording_identity,trusted_progress,"
-        "verified_recording_to_audio_id_mapping");
+        "event=radio_provider state=invalid_state generation=0 station=22136 powered=no");
+    require_in_both_logs(paths, "sample_sequence=2 sample_host_monotonic_ms=");
+    require_in_both_logs(
+        paths,
+        "mapping=unverified missing=verified_audible_evidence,verified_recording_identity,"
+        "trusted_progress,verified_recording_to_audio_id_mapping");
     cap_fake_run_ticks(20);
     CHECK(occurrences(host_logs(), "event=radio_provider ") == 2);
     CHECK(occurrences(read_text(paths.log_file), "event=radio_provider ") == 2);

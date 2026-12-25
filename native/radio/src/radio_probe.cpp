@@ -33,6 +33,65 @@ bool rva_to_file_offset(std::span<const MappedSection> sections,
     return false;
 }
 
+
+PeHeaders validate_pe_headers(std::span<const unsigned char> file) noexcept {
+    PeHeaders result;
+    if (file.size() < 0x40 || file[0] != 'M' || file[1] != 'Z') {
+        return result;
+    }
+    std::uint32_t pe_offset = 0;
+    std::memcpy(&pe_offset, file.data() + 0x3c, sizeof(pe_offset));
+    constexpr std::uint64_t kDosHeaderAfterPESignature = 24u;
+    if (static_cast<std::uint64_t>(pe_offset) > file.size() ||
+        file.size() - pe_offset < kDosHeaderAfterPESignature ||
+        file[pe_offset] != 'P' || file[pe_offset + 1] != 'E' ||
+        file[pe_offset + 2] != 0 || file[pe_offset + 3] != 0) {
+        return result;
+    }
+    IMAGE_FILE_HEADER file_header{};
+    constexpr std::uint64_t kFileHeaderOffset = 4u;
+    const std::uint64_t file_header_start =
+        static_cast<std::uint64_t>(pe_offset) + kFileHeaderOffset;
+    if (file_header_start > file.size() ||
+        file.size() - file_header_start < sizeof(file_header)) {
+        return result;
+    }
+    std::memcpy(&file_header, file.data() + pe_offset + kFileHeaderOffset, sizeof(file_header));
+    if (file_header.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64)) {
+        return result;
+    }
+    constexpr std::uint64_t kOptionalHeaderOffset = 24u;
+    const std::uint64_t optional_start = static_cast<std::uint64_t>(pe_offset) + kOptionalHeaderOffset;
+    const std::uint64_t optional_end = optional_start + file_header.SizeOfOptionalHeader;
+    if (optional_start > file.size() || optional_end > file.size() ||
+        file_header.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        file.size() - optional_start < sizeof(IMAGE_OPTIONAL_HEADER64)) {
+        return result;
+    }
+    IMAGE_OPTIONAL_HEADER64 optional{};
+    std::memcpy(&optional, file.data() + optional_start, sizeof(optional));
+    if (optional.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        static_cast<std::uint64_t>(optional.SizeOfHeaders) > file.size() ||
+        optional.SizeOfHeaders < optional_end) {
+        return result;
+    }
+    const std::uint64_t section_table =
+        static_cast<std::uint64_t>(pe_offset) + kOptionalHeaderOffset + file_header.SizeOfOptionalHeader;
+    if (section_table > file.size() ||
+        static_cast<std::uint64_t>(file_header.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER) >
+            file.size() - section_table) {
+        return result;
+    }
+    result.valid = true;
+    result.pe_offset = pe_offset;
+    result.section_count = file_header.NumberOfSections;
+    result.optional_size = file_header.SizeOfOptionalHeader;
+    result.timestamp = file_header.TimeDateStamp;
+    result.image_size = optional.SizeOfImage;
+    result.header_size = optional.SizeOfHeaders;
+    return result;
+}
+
 GateResult check_image_gate(std::uint32_t pe_timestamp,
                             std::uint32_t image_size,
                             std::uint64_t mapped_bytes,

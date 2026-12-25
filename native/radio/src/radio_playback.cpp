@@ -2,6 +2,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 namespace leonidaradio::radio {
@@ -67,6 +69,38 @@ const char* mapping_text(MappingStatus status) noexcept {
     return "unverified";
 }
 
+const char* recording_kind_text(RecordingKind kind) noexcept {
+    switch (kind) {
+        case RecordingKind::unknown: return "unknown";
+        case RecordingKind::full_recording: return "full_recording";
+        case RecordingKind::edit: return "edit";
+    }
+    return "unknown";
+}
+
+const char* unit_text(RawUnit unit) noexcept {
+    switch (unit) {
+        case RawUnit::seconds: return "seconds";
+        case RawUnit::milliseconds: return "milliseconds";
+        case RawUnit::samples: return "samples";
+    }
+    return "samples";
+}
+
+const char* clock_source_text(ClockSource source) noexcept {
+    switch (source) {
+        case ClockSource::unvalidated: return "unvalidated";
+        case ClockSource::game_clock_candidate: return "game_clock_candidate";
+    }
+    return "unvalidated";
+}
+
+std::string decimal_number(double value) {
+    std::ostringstream stream;
+    stream << std::setprecision(15) << value;
+    return stream.str();
+}
+
 }  // namespace
 
 RadioProvider::RadioProvider(std::string expected_game_build, std::uint32_t mapping_version)
@@ -115,6 +149,8 @@ ProviderReport RadioProvider::observe(const RawPlaybackObservation& raw,
         next.audible_candidate = raw.audible.observed;
         next.recording = raw.recording;
         next.raw_position = raw.position;
+        next.sample_sequence = raw.sample_sequence;
+        next.sample_host_monotonic_ms = raw.host_monotonic_ms;
         next.mapping_status = mapping_installed_ ? MappingStatus::none : MappingStatus::unverified;
 
         RejectReasons reasons = 0;
@@ -141,18 +177,47 @@ ProviderReport RadioProvider::observe(const RawPlaybackObservation& raw,
                 reasons |= reject_bit(RejectReason::invalid_duration);
             }
         }
-
+        const bool same_recording_and_station = active_recording_.has_value() &&
+            raw.recording.has_value() && position.has_value() &&
+            same_recording(*active_recording_, *raw.recording) &&
+            active_station_hash_ == raw.selection.station_hash;
+        const bool position_regressed = same_recording_and_station &&
+            *position < active_position_ms_;
+        if (position_regressed) {
+            reasons |= reject_bit(RejectReason::invalid_position);
+        }
+        const bool sample_ordered = raw.sample_sequence != 0 && raw.host_monotonic_ms != 0 &&
+            (!has_seen_sample_ ||
+             (raw.sample_sequence > last_seen_sequence_ &&
+              raw.host_monotonic_ms >= last_seen_host_monotonic_ms_));
+        const bool late_sample = !sample_ordered;
+        if (late_sample) {
+            reasons |= reject_bit(RejectReason::invalid_sample_order);
+        }
         const bool active = reasons == 0;
-        const bool was_playing = report_.state == ReportState::playing;
-        if (active && raw.recording.has_value()) {
-            if (!active_recording_.has_value() || !same_recording(*active_recording_, *raw.recording)) {
+        if (active && raw.recording.has_value() && position.has_value()) {
+            const bool same_instance = same_recording_and_station &&
+                *position >= active_position_ms_;
+            if (!same_instance) {
                 ++generation_;
                 active_recording_ = raw.recording;
+                active_station_hash_ = raw.selection.station_hash;
             }
-        } else if (!active) {
+            active_position_ms_ = *position;
+            has_seen_sample_ = true;
+            last_seen_sequence_ = raw.sample_sequence;
+            last_seen_host_monotonic_ms_ = raw.host_monotonic_ms;
+        } else {
             active_recording_.reset();
-            if (was_playing) {
+            active_station_hash_ = 0;
+            active_position_ms_ = 0;
+            if (report_.state == ReportState::playing) {
                 ++generation_;
+            }
+            if (!late_sample) {
+                has_seen_sample_ = true;
+                last_seen_sequence_ = raw.sample_sequence;
+                last_seen_host_monotonic_ms_ = raw.host_monotonic_ms;
             }
         }
 
@@ -236,13 +301,18 @@ ProviderReport RadioProvider::observe(const RawPlaybackObservation& raw) noexcep
 void RadioProvider::invalidate() noexcept {
     ++generation_;
     active_recording_.reset();
-    report_.generation = generation_;
+    active_station_hash_ = 0;
+    active_position_ms_ = 0;
+    has_seen_sample_ = false;
+    last_seen_sequence_ = 0;
+    last_seen_host_monotonic_ms_ = 0;
+    const uint64_t invalid_generation = generation_;
+    report_ = ProviderReport{};
+    report_.generation = invalid_generation;
     report_.state = ReportState::unavailable;
     report_.reasons = reject_bit(RejectReason::no_selection);
-    report_.subtitle.generation = generation_;
-    report_.subtitle.playing = false;
-    report_.subtitle.audio_id.clear();
-    report_.subtitle.audio_revision.clear();
+    report_.mapping_status = MappingStatus::none;
+    report_.subtitle.generation = invalid_generation;
     report_.subtitle.position_ms = 0;
 }
 
@@ -272,6 +342,41 @@ std::string RadioProvider::diagnostics() const {
     line += " audible=" + std::string(report_.audible_candidate ? "candidate" : "unverified");
     line += " identity=" + std::string(report_.recording.has_value() ? "candidate" : "absent");
     line += " position=" + std::string(report_.raw_position.has_value() ? "candidate" : "absent");
+    line += " sample_sequence=" + std::to_string(report_.sample_sequence);
+    line += " sample_host_monotonic_ms=" + std::to_string(report_.sample_host_monotonic_ms);
+    line += " sample_host_time_role=ordering_only";
+    if (report_.recording.has_value()) {
+        const RecordingKey& key = *report_.recording;
+        line += " recording_kind=" + std::string(recording_kind_text(key.kind));
+        line += " recording_scheme=" + key.scheme;
+        line += " recording_primary=" + std::to_string(key.primary);
+        if (key.secondary.has_value()) {
+            line += " recording_secondary=" + std::to_string(*key.secondary);
+        } else {
+            line += " recording_secondary=none";
+        }
+        line += " recording_duration_ms=" + std::to_string(key.duration_ms);
+    } else {
+        line += " recording_kind=absent";
+        line += " recording_scheme=absent";
+        line += " recording_primary=absent";
+        line += " recording_secondary=absent";
+        line += " recording_duration_ms=absent";
+    }
+    if (report_.raw_position.has_value()) {
+        const RawClock& clock = *report_.raw_position;
+        line += " raw_position=" + decimal_number(clock.value);
+        line += " raw_unit=" + std::string(unit_text(clock.unit));
+        line += " raw_clock_source=" + std::string(clock_source_text(clock.source));
+        line += " raw_clock_version=" + std::to_string(clock.source_version);
+        line += " raw_clock_valid=" + std::string(clock.valid ? "yes" : "no");
+    } else {
+        line += " raw_position=absent";
+        line += " raw_unit=absent";
+        line += " raw_clock_source=absent";
+        line += " raw_clock_version=absent";
+        line += " raw_clock_valid=absent";
+    }
     line += " mapping=" + std::string(mapping_text(report_.mapping_status));
     line += " missing=";
     {
@@ -309,6 +414,7 @@ std::string RadioProvider::diagnostics() const {
             {RejectReason::invalid_recording, "invalid_recording"},
             {RejectReason::unknown_recording_kind, "unknown_recording_kind"},
             {RejectReason::invalid_duration, "invalid_duration"},
+            {RejectReason::invalid_sample_order, "invalid_sample_order"},
             {RejectReason::mapping_unavailable, "mapping_unavailable"},
         };
         for (const auto& [reason, name] : names) {

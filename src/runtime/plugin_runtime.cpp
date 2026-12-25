@@ -69,6 +69,7 @@ uint64_t g_next_radio_retry = 0;
 uint64_t g_radio_sample_sequence = 0;
 uint32_t g_radio_last_station = 0;
 bool g_radio_had_sample = false;
+bool g_radio_was_available = false;
 uint64_t g_next_capability_retry = 0;
 bool g_capability_failure_reported = false;
 size_t g_capability_failures = 0;
@@ -127,10 +128,43 @@ bool radio_station_available(const platform::EnvironmentCapabilityMonitor& monit
     return false;
 }
 
+bool radio_station_effectively_available(const HostApi& host,
+                                         const platform::EnvironmentCapabilityMonitor& monitor) noexcept {
+    return host.radio_station_now != nullptr && radio_station_available(monitor);
+}
+
+void invalidate_radio_on_capability_loss(const HostApi& host, bool available) noexcept {
+    if (available) {
+        g_radio_was_available = true;
+        return;
+    }
+    if (!g_radio_was_available) {
+        return;
+    }
+    g_radio_was_available = false;
+    try {
+        if (g_radio_provider) {
+            g_radio_provider->invalidate();
+            const std::string line = g_radio_provider->diagnostics();
+            if (g_log != nullptr) {
+                g_log->append(line);
+            }
+            forward_to_host(host, line);
+        }
+    } catch (...) {
+    }
+    g_radio_had_sample = false;
+    g_radio_last_station = 0;
+    g_next_radio_retry = 0;
+}
+
 void refresh_radio_on_tick(const HostApi& host) noexcept {
-    if (g_state.load(std::memory_order_acquire) != State::running ||
-        !g_capabilities || host.radio_station_now == nullptr ||
-        !radio_station_available(*g_capabilities)) {
+    if (g_state.load(std::memory_order_acquire) != State::running || !g_capabilities) {
+        return;
+    }
+    const bool available = radio_station_effectively_available(host, *g_capabilities);
+    invalidate_radio_on_capability_loss(host, available);
+    if (!available) {
         return;
     }
     try {
@@ -165,7 +199,11 @@ void refresh_radio_on_tick(const HostApi& host) noexcept {
         }
         forward_to_host(host, line);
     } catch (...) {
+        if (g_radio_provider) {
+            g_radio_provider->invalidate();
+        }
         g_radio_provider.reset();
+        g_radio_was_available = false;
         g_radio_had_sample = false;
         g_radio_last_station = 0;
     }
@@ -204,6 +242,7 @@ void refresh_capabilities_on_tick(const HostApi& host) noexcept {
         }
         g_capabilities.reset();
         g_capability_failures = 0;
+        invalidate_radio_on_capability_loss(host, false);
         if (!g_capability_failure_reported) {
             g_capability_failure_reported = true;
             report_capability_failure(host);
@@ -435,6 +474,7 @@ void shutdown() noexcept {
     g_radio_last_station = 0;
     g_next_radio_retry = 0;
     g_radio_sample_sequence = 0;
+    g_radio_was_available = false;
     g_capabilities.reset();
     g_capability_failure_reported = false;
     g_capability_failures = 0;

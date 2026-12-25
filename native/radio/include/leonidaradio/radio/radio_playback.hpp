@@ -75,6 +75,7 @@ enum class RejectReason : std::uint8_t {
     invalid_recording,
     unknown_recording_kind,
     invalid_duration,
+    invalid_sample_order,
     mapping_unavailable,
 };
 using RejectReasons = std::uint32_t;
@@ -132,6 +133,8 @@ struct ProviderReport {
     bool audible_candidate = false;
     std::optional<RecordingKey> recording;
     std::optional<RawClock> raw_position;
+    std::uint64_t sample_sequence = 0;
+    std::uint64_t sample_host_monotonic_ms = 0;
     SubtitleInput subtitle;
 
     [[nodiscard]] bool audible_playing() const noexcept {
@@ -188,6 +191,11 @@ private:
     std::function<MappingResult(const RecordingKey&)> lookup_;
     std::uint64_t generation_ = 0;
     std::optional<RecordingKey> active_recording_;
+    std::uint32_t active_station_hash_ = 0;
+    std::int64_t active_position_ms_ = 0;
+    bool has_seen_sample_ = false;
+    std::uint64_t last_seen_sequence_ = 0;
+    std::uint64_t last_seen_host_monotonic_ms_ = 0;
     ProviderReport report_;
 };
 

@@ -128,32 +128,17 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("event=radio_probe state=unavailable reason=image_read_failed\n");
         return 1;
     }
-    if (image.size < 64 || image.bytes[0] != 'M' || image.bytes[1] != 'Z') {
+    const PeHeaders headers = validate_pe_headers(
+        std::span<const unsigned char>(image.bytes, static_cast<std::size_t>(image.size)));
+    if (!headers.valid) {
         std::printf("event=radio_probe state=unavailable reason=pe_header_invalid gate=version_gate\n");
         return 1;
     }
-    std::uint32_t pe_offset = 0;
-    std::memcpy(&pe_offset, image.bytes + 0x3C, sizeof(pe_offset));
-    if (pe_offset > image.size - 24 || image.bytes[pe_offset] != 'P' ||
-        image.bytes[pe_offset + 1] != 'E' || image.bytes[pe_offset + 2] != 0 ||
-        image.bytes[pe_offset + 3] != 0) {
-        std::printf("event=radio_probe state=unavailable reason=pe_header_invalid gate=version_gate\n");
-        return 1;
-    }
-    IMAGE_FILE_HEADER file_header{};
-    std::memcpy(&file_header, image.bytes + pe_offset + 4, sizeof(file_header));
-    IMAGE_OPTIONAL_HEADER64 optional{};
-    if (file_header.SizeOfOptionalHeader < sizeof(optional)) {
-        std::printf("event=radio_probe state=unavailable reason=pe_format_unsupported gate=version_gate\n");
-        return 1;
-    }
-    std::memcpy(&optional, image.bytes + pe_offset + 24, sizeof(optional));
-    const std::uint32_t image_size = optional.SizeOfImage;
-    const std::uint32_t timestamp = file_header.TimeDateStamp;
-    if (static_cast<std::uint64_t>(optional.SizeOfHeaders) > image.size) {
-        std::printf("event=radio_probe state=unavailable reason=pe_header_invalid gate=version_gate\n");
-        return 1;
-    }
+    const std::uint32_t pe_offset = headers.pe_offset;
+    const std::uint32_t image_size = headers.image_size;
+    const std::uint32_t timestamp = headers.timestamp;
+    const std::uint16_t section_count = headers.section_count;
+    const std::uint16_t optional_size = headers.optional_size;
 
     if (timestamp != kConfirmedPeTimestamp || image_size != kConfirmedImageSize) {
         std::printf("event=radio_probe state=unavailable reason=build_mismatch gate=version_gate "
@@ -169,8 +154,6 @@ int wmain(int argc, wchar_t** argv) {
                     timestamp, image_size);
         return 0;
     }
-    const std::uint16_t section_count = file_header.NumberOfSections;
-    const std::uint16_t optional_size = file_header.SizeOfOptionalHeader;
     const std::vector<MappedSection> sections =
         read_sections(image, pe_offset, section_count, optional_size);
     std::string candidates;
