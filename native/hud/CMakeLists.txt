@@ -90,5 +90,6 @@ if(BUILD_TESTING)
     target_compile_options(leonidaradio_hud_lifecycle_tests PRIVATE /W4 /WX /utf-8)
     add_test(NAME leonidaradio_hud_lifecycle_tests COMMAND leonidaradio_hud_lifecycle_tests)
     set_tests_properties(leonidaradio_hud_lifecycle_tests PROPERTIES
-        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../..")
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        SKIP_RETURN_CODE 77)
 endif()

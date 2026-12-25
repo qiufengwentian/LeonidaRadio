@@ -232,9 +232,7 @@ struct GraphicsState {
     std::uint32_t surface_width = 0;
     std::uint32_t surface_height = 0;
     std::string adapter_name;
-    DXGI_ADAPTER_DESC1 adapter_description{};
     bool warp_device = false;
-    bool hardware_requested = false;
 
     void reset_surface() noexcept {
         if (d2d_context != nullptr) {
@@ -259,9 +257,7 @@ struct GraphicsState {
         dxgi.Reset();
         d3d.Reset();
         adapter_name.clear();
-        adapter_description = {};
         warp_device = false;
-        hardware_requested = false;
     }
 };
 
@@ -410,8 +406,6 @@ bool create_graphics(GraphicsState& graphics, HWND overlay,
                 &actual_level,
                 nullptr);
             if (SUCCEEDED(result)) {
-                graphics.adapter_description = description;
-                graphics.hardware_requested = true;
                 graphics.adapter_name = wide_to_utf8(description.Description);
                 return true;
             }
@@ -543,8 +537,13 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
     }
     graphics.d2d_context->SetTarget(bitmap.Get());
     graphics.d2d_context->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    graphics.d2d_context->BeginDraw();
-    graphics.d2d_context->Clear(D2D1::ColorF(0, 0.0f));
+    if (!renderer.clear_target(graphics.d2d_context.Get())) {
+        graphics.d2d_context->SetTarget(nullptr);
+        bitmap.Reset();
+        dxgi_surface.Reset();
+        graphics.surface->EndDraw();
+        return DrawOutcome::failed;
+    }
     bool drew_any = false;
     std::size_t layout_index = 0;
     for (std::size_t index = 0; index < scene.lines.size(); ++index) {
@@ -568,22 +567,20 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
             line.opacity) || drew_any;
     }
     if (!drew_any) {
-        graphics.d2d_context->EndDraw();
         graphics.d2d_context->SetTarget(nullptr);
         bitmap.Reset();
         dxgi_surface.Reset();
         graphics.surface->EndDraw();
         return DrawOutcome::failed;
     }
-    const HRESULT draw_result = graphics.d2d_context->EndDraw();
     graphics.d2d_context->SetTarget(nullptr);
     bitmap.Reset();
     dxgi_surface.Reset();
     const HRESULT surface_result = graphics.surface->EndDraw();
-    if (draw_result == D2DERR_RECREATE_TARGET || surface_result == D2DERR_RECREATE_TARGET) {
+    if (surface_result == D2DERR_RECREATE_TARGET) {
         return DrawOutcome::target_lost;
     }
-    if (FAILED(draw_result) || FAILED(surface_result)) {
+    if (FAILED(surface_result)) {
         return DrawOutcome::failed;
     }
     if (FAILED(graphics.composition->Commit())) {
