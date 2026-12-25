@@ -1,0 +1,466 @@
+#include "leonidaradio/settings/settings.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+namespace leonidaradio::settings {
+
+namespace {
+
+constexpr std::string_view kUiSimplify = "zh-CN";
+constexpr std::string_view kUiTraditional = "zh-TW";
+constexpr std::string_view kUiEnglish = "en";
+constexpr std::string_view kModeBilingual = "bilingual";
+constexpr std::string_view kModeOriginal = "original";
+constexpr std::string_view kModeTranslation = "translation";
+constexpr std::string_view kOrderTranslationFirst = "translation_first";
+constexpr std::string_view kOrderOriginalFirst = "original_first";
+
+std::string_view tag(UiLanguage value) noexcept {
+    switch (value) {
+        case UiLanguage::simplify_chinese:
+            return kUiSimplify;
+        case UiLanguage::traditional_chinese:
+            return kUiTraditional;
+        case UiLanguage::english:
+            return kUiEnglish;
+    }
+    return kUiSimplify;
+}
+
+std::string_view tag(CaptionMode value) noexcept {
+    switch (value) {
+        case CaptionMode::bilingual:
+            return kModeBilingual;
+        case CaptionMode::original:
+            return kModeOriginal;
+        case CaptionMode::translation:
+            return kModeTranslation;
+    }
+    return kModeBilingual;
+}
+
+std::string_view tag(BilingualOrder value) noexcept {
+    switch (value) {
+        case BilingualOrder::translation_first:
+            return kOrderTranslationFirst;
+        case BilingualOrder::original_first:
+            return kOrderOriginalFirst;
+    }
+    return kOrderTranslationFirst;
+}
+
+bool parse_ui_language(std::string_view value, UiLanguage& out) noexcept {
+    if (value == kUiSimplify) {
+        out = UiLanguage::simplify_chinese;
+    } else if (value == kUiTraditional) {
+        out = UiLanguage::traditional_chinese;
+    } else if (value == kUiEnglish) {
+        out = UiLanguage::english;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_caption_mode(std::string_view value, CaptionMode& out) noexcept {
+    if (value == kModeBilingual) {
+        out = CaptionMode::bilingual;
+    } else if (value == kModeOriginal) {
+        out = CaptionMode::original;
+    } else if (value == kModeTranslation) {
+        out = CaptionMode::translation;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_bilingual_order(std::string_view value, BilingualOrder& out) noexcept {
+    if (value == kOrderTranslationFirst) {
+        out = BilingualOrder::translation_first;
+    } else if (value == kOrderOriginalFirst) {
+        out = BilingualOrder::original_first;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+std::string serialize(const SettingsState& state) {
+    std::string text;
+    text.reserve(240);
+    text += "{\n";
+    text += "  \"schema_version\": " + std::to_string(state.schema_version) + ",\n";
+    text += "  \"ui_language\": \"" + std::string(tag(state.ui_language)) + "\",\n";
+    text += "  \"han_spacing_percent\": " + std::to_string(state.han_spacing_percent) + ",\n";
+    text += "  \"lyrics_mode\": \"" + std::string(tag(state.lyrics_mode)) + "\",\n";
+    text += "  \"bottom_caption_mode\": \"" + std::string(tag(state.bottom_caption_mode)) + "\",\n";
+    text += "  \"bilingual_order\": \"" + std::string(tag(state.bilingual_order)) + "\"\n";
+    text += "}\n";
+    return text;
+}
+
+class FlatJsonParser {
+public:
+    explicit FlatJsonParser(std::string_view input) noexcept : input_(input) {}
+
+    bool parse(SettingsState& raw) noexcept {
+        skip_space();
+        if (!consume('{')) {
+            return false;
+        }
+        skip_space();
+        if (consume('}')) {
+            return finish();
+        }
+        for (;;) {
+            std::string key;
+            if (!parse_string(key)) {
+                return false;
+            }
+            skip_space();
+            if (!consume(':')) {
+                return false;
+            }
+            skip_space();
+            if (peek() == '"') {
+                std::string value;
+                if (!parse_string(value)) {
+                    return false;
+                }
+                if (!assign_string(key, value, raw)) {
+                    return false;
+                }
+            } else {
+                std::int64_t number = 0;
+                if (!parse_integer(number)) {
+                    return false;
+                }
+                if (!assign_integer(key, number, raw)) {
+                    return false;
+                }
+            }
+            skip_space();
+            if (consume('}')) {
+                return finish();
+            }
+            if (!consume(',')) {
+                return false;
+            }
+            skip_space();
+        }
+    }
+
+private:
+    char peek() const noexcept {
+        return position_ < input_.size() ? input_[position_] : '\0';
+    }
+
+    void skip_space() noexcept {
+        while (position_ < input_.size()) {
+            const char value = input_[position_];
+            if (value != ' ' && value != '\n' && value != '\r' && value != '\t') {
+                break;
+            }
+            ++position_;
+        }
+    }
+
+    bool consume(char expected) noexcept {
+        if (peek() != expected) {
+            return false;
+        }
+        ++position_;
+        return true;
+    }
+
+    bool parse_string(std::string& out) noexcept {
+        if (!consume('"')) {
+            return false;
+        }
+        out.clear();
+        while (position_ < input_.size()) {
+            const char value = input_[position_++];
+            if (value == '"') {
+                return true;
+            }
+            if (static_cast<unsigned char>(value) < 0x20u) {
+                return false;
+            }
+            if (value == '\\') {
+                if (position_ >= input_.size()) {
+                    return false;
+                }
+                const char escaped = input_[position_++];
+                if (escaped == '"' || escaped == '\\' || escaped == '/') {
+                    out.push_back(escaped);
+                } else if (escaped == 'n') {
+                    out.push_back('\n');
+                } else if (escaped == 'r') {
+                    out.push_back('\r');
+                } else if (escaped == 't') {
+                    out.push_back('\t');
+                } else {
+                    return false;
+                }
+                continue;
+            }
+            out.push_back(value);
+        }
+        return false;
+    }
+
+    bool parse_integer(std::int64_t& out) noexcept {
+        const std::size_t start = position_;
+        if (peek() == '-') {
+            ++position_;
+        }
+        const std::size_t digits_start = position_;
+        while (peek() >= '0' && peek() <= '9') {
+            ++position_;
+        }
+        if (digits_start == position_) {
+            return false;
+        }
+        const std::string_view token = input_.substr(start, position_ - start);
+        const auto result = std::from_chars(token.data(), token.data() + token.size(), out);
+        return result.ec == std::errc{} && result.ptr == token.data() + token.size();
+    }
+
+    bool assign_string(
+        const std::string& key,
+        const std::string& value,
+        SettingsState& raw) noexcept {
+        if (key == "ui_language") {
+            UiLanguage parsed = raw.ui_language;
+            if (parse_ui_language(value, parsed)) {
+                raw.ui_language = parsed;
+            }
+        } else if (key == "lyrics_mode") {
+            CaptionMode parsed = raw.lyrics_mode;
+            if (parse_caption_mode(value, parsed)) {
+                raw.lyrics_mode = parsed;
+            }
+        } else if (key == "bottom_caption_mode") {
+            CaptionMode parsed = raw.bottom_caption_mode;
+            if (parse_caption_mode(value, parsed)) {
+                raw.bottom_caption_mode = parsed;
+            }
+        } else if (key == "bilingual_order") {
+            BilingualOrder parsed = raw.bilingual_order;
+            if (parse_bilingual_order(value, parsed)) {
+                raw.bilingual_order = parsed;
+            }
+        }
+        return true;
+    }
+
+    bool assign_integer(
+        const std::string& key,
+        std::int64_t value,
+        SettingsState& raw) noexcept {
+        if (key == "schema_version") {
+            if (value < -2147483648LL || value > 2147483647LL) {
+                raw.schema_version = 0;
+            } else {
+                raw.schema_version = static_cast<std::uint32_t>(value);
+            }
+        } else if (key == "han_spacing_percent") {
+            raw.han_spacing_percent = value < -2147483648LL
+                ? -50
+                : value > 2147483647LL ? 0 : static_cast<int>(value);
+        }
+        return true;
+    }
+
+    bool finish() noexcept {
+        skip_space();
+        return position_ == input_.size();
+    }
+
+    std::string_view input_;
+    std::size_t position_ = 0;
+};
+
+bool read_file(const std::filesystem::path& path, std::string& text) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input.is_open()) {
+        return false;
+    }
+    text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    return !input.bad();
+}
+
+bool quarantine_corrupt_file(const std::filesystem::path& path) noexcept {
+    std::filesystem::path backup = path;
+    backup += L".corrupt";
+    return MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+}
+
+bool write_atomic(const std::filesystem::path& path, const std::string& text) noexcept {
+    std::error_code error;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) {
+            return false;
+        }
+    }
+    std::filesystem::path temporary = path;
+    temporary += L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64());
+    const HANDLE file = CreateFileW(
+        temporary.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool ok = true;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(
+            text.size() - offset, 1024u * 1024u));
+        DWORD written = 0;
+        if (!WriteFile(file, text.data() + offset, chunk, &written, nullptr) ||
+            written == 0) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok) {
+        ok = FlushFileBuffers(file) != FALSE;
+    }
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+    if (!MoveFileExW(
+            temporary.c_str(),
+            path.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+SettingsState default_settings() noexcept {
+    SettingsState state;
+    state.schema_version = 1;
+    state.ui_language = UiLanguage::simplify_chinese;
+    state.han_spacing_percent = -40;
+    state.lyrics_mode = CaptionMode::bilingual;
+    state.bottom_caption_mode = CaptionMode::translation;
+    state.bilingual_order = BilingualOrder::translation_first;
+    return state;
+}
+
+bool valid(const SettingsState& state) noexcept {
+    return state.schema_version == 1 &&
+        state.ui_language >= UiLanguage::simplify_chinese &&
+        state.ui_language <= UiLanguage::english &&
+        state.han_spacing_percent >= -50 &&
+        state.han_spacing_percent <= 0 &&
+        state.lyrics_mode >= CaptionMode::bilingual &&
+        state.lyrics_mode <= CaptionMode::translation &&
+        state.bottom_caption_mode >= CaptionMode::bilingual &&
+        state.bottom_caption_mode <= CaptionMode::translation &&
+        state.bilingual_order >= BilingualOrder::translation_first &&
+        state.bilingual_order <= BilingualOrder::original_first;
+}
+
+SettingsState sanitize(SettingsState state) noexcept {
+    const SettingsState defaults = default_settings();
+    state.schema_version = 1;
+    state.han_spacing_percent = std::clamp(state.han_spacing_percent, -50, 0);
+    if (state.ui_language < UiLanguage::simplify_chinese ||
+        state.ui_language > UiLanguage::english) {
+        state.ui_language = defaults.ui_language;
+    }
+    if (state.lyrics_mode < CaptionMode::bilingual ||
+        state.lyrics_mode > CaptionMode::translation) {
+        state.lyrics_mode = defaults.lyrics_mode;
+    }
+    if (state.bottom_caption_mode < CaptionMode::bilingual ||
+        state.bottom_caption_mode > CaptionMode::translation) {
+        state.bottom_caption_mode = defaults.bottom_caption_mode;
+    }
+    if (state.bilingual_order < BilingualOrder::translation_first ||
+        state.bilingual_order > BilingualOrder::original_first) {
+        state.bilingual_order = defaults.bilingual_order;
+    }
+    return state;
+}
+
+LoadStatus load_settings_file(
+    const std::filesystem::path& path,
+    SettingsState& out) noexcept {
+    out = default_settings();
+    std::error_code error;
+    const bool exists = std::filesystem::exists(path, error);
+    if (error) {
+        return LoadStatus::unreadable;
+    }
+    if (!exists) {
+        return LoadStatus::defaults;
+    }
+    std::string text;
+    try {
+        if (!read_file(path, text)) {
+            return LoadStatus::unreadable;
+        }
+        SettingsState raw;
+        FlatJsonParser parser(text);
+        if (!parser.parse(raw)) {
+            if (!quarantine_corrupt_file(path)) {
+                return LoadStatus::unreadable;
+            }
+            out = default_settings();
+            (void)write_atomic(path, serialize(out));
+            return LoadStatus::recovered_corrupt_file;
+        }
+        out = sanitize(raw);
+        return LoadStatus::loaded;
+    } catch (...) {
+        return LoadStatus::unreadable;
+    }
+}
+
+SaveStatus save_settings_file(
+    const std::filesystem::path& path,
+    const SettingsState& state) noexcept {
+    try {
+        const SettingsState normalized = sanitize(state);
+        const std::string text = serialize(normalized);
+        std::error_code error;
+        if (std::filesystem::exists(path, error) && !error) {
+            std::string existing;
+            if (read_file(path, existing) && existing == text) {
+                return SaveStatus::unchanged;
+            }
+        }
+        return write_atomic(path, text) ? SaveStatus::saved : SaveStatus::failed;
+    } catch (...) {
+        return SaveStatus::failed;
+    }
+}
+
+}  // namespace leonidaradio::settings

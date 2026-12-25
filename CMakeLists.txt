@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 
+set(CMAKE_POLICY_DEFAULT_CMP0141 NEW)
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded CACHE STRING "Use embedded debug information with this MSVC toolchain" FORCE)
+set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1" CACHE STRING "Debug flags for this MSVC toolchain" FORCE)
+
 project(LeonidaRadio VERSION 0.1.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -43,6 +47,12 @@ target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 
 include(CTest)
 add_subdirectory(native/resources)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/CMakeLists.txt")
+  add_subdirectory(native/hud)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/CMakeLists.txt")
+  add_subdirectory(native/settings)
+endif()
 
 if(BUILD_TESTING)
   add_library(fake_vicehook SHARED
