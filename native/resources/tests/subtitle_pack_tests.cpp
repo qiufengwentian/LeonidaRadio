@@ -500,11 +500,14 @@ void test_local_translation_survives_official_pack_update_and_rollback() {
                old_bridge.cue->translated_text == "Mi revision antigua del puente.",
            "revision 1 personal text applies to the matching official revision");
 
-    std::optional<SubtitlePack> failed_update;
     expect(SubtitlePack::open(fixture("official_demo_native_identity_v2.sqlite"),
-                              ExpectedIdentity{"radio", "demo-audio-rev-v1"}, failed_update) ==
-               ResourceError::audio_revision_mismatch && !failed_update.has_value(),
-           "a mismatched update candidate is rejected");
+                              ExpectedIdentity{"radio", "demo-audio-rev-v1"}, v1) ==
+               ResourceError::audio_revision_mismatch,
+           "a mismatched update candidate is rejected when reopening into the active pack");
+    expect(v1.has_value(), "failed update keeps the active pack available");
+    if (!v1.has_value()) {
+        return;
+    }
     QueryResult after_failed_update;
     expect(v1->query_at_time("fictional_demo_radio_01", 3.0, after_failed_update) ==
                ResourceError::none &&
@@ -805,6 +808,84 @@ void test_personal_entries_with_different_revisions_and_extensions_coexist() {
     }
 }
 
+void test_large_source_revisions_match_without_rounding() {
+    const std::filesystem::path catalog_root = test_output("large-revision-catalog");
+    const std::filesystem::path radio = catalog_root / "radio";
+    std::filesystem::create_directories(radio / "original-demo");
+    write_text(radio / "resource.json",
+        "{\"resource_id\":\"radio\",\"audio_revision\":\"demo-audio-rev-v1\"}");
+    write_text(radio / "original-demo" / "cues.jsonl",
+        "{\"cue_id\":\"demo_radio_01_c001\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"start_ms\":0,\"end_ms\":2400,\"source_language\":\"en\",\"speaker\":\"host\","
+        "\"source_text\":\"You're listening to the night shift.\",\"source_rev\":9007199254740"
+        "993}\n"
+        "{\"cue_id\":\"demo_radio_01_c002\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"start_ms\":2600,\"end_ms\":5000,\"source_language\":\"en\",\"speaker\":\"host\","
+        "\"source_text\":\"Call us when the bridge reopens.\",\"source_rev\":9007199254740992}\n"
+        "{\"cue_id\":\"demo_radio_01_c003\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"start_ms\":5200,\"end_ms\":7900,\"source_language\":\"en\",\"speaker\":\"caller\","
+        "\"source_text\":\"I'll call once the ferry docks.\",\"source_rev\":9223372036854775807}\n");
+    const std::filesystem::path overrides = test_output("large-revision-overrides.json");
+    write_text(overrides,
+        "{\"schema_version\":1e0,\"resource_id\":\"radio\",\"extension_ratio\":1.5,"
+        "\"extension_large\":9223372036854775808,\"extension_zero\":0.0e+999,"
+        "\"overrides\":["
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":9007199254740992,"
+        "\"translated_text\":\"Revision redondeada.\"},"
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":9007199254740"
+        "993.0,"
+        "\"translated_text\":\"Revision exacta.\"},"
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c002\",\"source_rev\":9007199254740992,"
+        "\"translated_text\":\"Revision vecina.\"},"
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c003\",\"source_rev\":9223372036854775807,"
+        "\"translated_text\":\"Revision maxima.\"}]}");
+    std::optional<SubtitlePack> pack = open_demo_six_column();
+    if (!pack.has_value()) {
+        return;
+    }
+    expect(pack->attach_catalog(radio, kDemoExpected) == ResourceError::none,
+           "catalog with source revisions beyond double precision joins exactly");
+    expect(pack->attach_local_overrides(overrides, "es-419") == ResourceError::none,
+           "integer-valued JSON revisions beyond double precision remain valid and distinct");
+    QueryResult exact;
+    expect(pack->query_by_cue_id("fictional_demo_radio_01", "demo_radio_01_c001", exact) ==
+               ResourceError::none &&
+               exact.ok() && exact.cue->source_rev ==
+                   INT64_C(9007199254740992) + 1 &&
+               exact.cue->translated_text == "Revision exacta.",
+           "personal revision 2^53+1 applies only to its exact official revision");
+    QueryResult neighbour;
+    expect(pack->query_by_cue_id("fictional_demo_radio_01", "demo_radio_01_c002", neighbour) ==
+               ResourceError::none &&
+               neighbour.ok() && neighbour.cue->translated_text == "Revision vecina.",
+           "revision 2^53 retains its own personal text");
+    QueryResult maximum;
+    expect(pack->query_by_cue_id("fictional_demo_radio_01", "demo_radio_01_c003", maximum) ==
+               ResourceError::none &&
+               maximum.ok() && *maximum.cue->source_rev == INT64_MAX &&
+               maximum.cue->translated_text == "Revision maxima.",
+           "largest int64 revision remains valid and exact");
+    for (const std::string& outside : {
+             "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":["
+             "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+             "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":9223372036854775808,"
+             "\"translated_text\":\"Demasiado grande.\"}]}",
+             "{\"schema_version\":9223372036854775808,\"resource_id\":\"radio\",\"overrides\":[]}"}) {
+        write_text(overrides, outside);
+        expect(pack->attach_local_overrides(overrides, "es-419") == ResourceError::invalid_schema,
+               "integer beyond the int64 boundary is rejected");
+        QueryResult retained;
+        expect(pack->query_by_cue_id("fictional_demo_radio_01", "demo_radio_01_c001", retained) ==
+                   ResourceError::none &&
+                   retained.ok() && retained.cue->translated_text == "Revision exacta.",
+               "out-of-range integer update retains the previous personal text");
+    }
+}
+
 void test_invalid_personal_fields_do_not_replace_active_overrides() {
     const std::filesystem::path base = test_output("invalid-override-cases.json");
     write_text(base,
@@ -822,6 +903,15 @@ void test_invalid_personal_fields_do_not_replace_active_overrides() {
     const std::string invalid_files[] = {
         "[]",
         "{\"schema_version\":2,\"resource_id\":\"radio\",\"overrides\":[]}",
+        "{\"schema_version\":+1,\"resource_id\":\"radio\",\"overrides\":[]}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":01}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":1.}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":.5}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":1e}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":-}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":NaN}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":Infinity}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[],\"ignored\":0x1}",
         "{\"schema_version\":1,\"overrides\":[]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\"}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":{}}",
@@ -830,8 +920,12 @@ void test_invalid_personal_fields_do_not_replace_active_overrides() {
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":0,\"translated_text\":\"x\"}]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"\"}]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\" \",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"\\t\\r\\n\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"bad id\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\" \",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"\\t\\r\\n\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":\"x\"}]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1.5,\"translated_text\":\"x\"}]}",
         "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\",\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,\"translated_text\":1}]}",
         "{\"schema_version\":1,\"schema_version\":2,\"resource_id\":\"radio\",\"overrides\":[]}"
@@ -1022,6 +1116,7 @@ int main() {
     test_invalid_personal_updates_roll_back_and_retain_the_file();
     test_duplicate_personal_entries_are_rejected_without_changing_the_file();
     test_personal_entries_with_different_revisions_and_extensions_coexist();
+    test_large_source_revisions_match_without_rounding();
     test_invalid_personal_fields_do_not_replace_active_overrides();
     test_optional_real_release_local_translation();
     test_optional_real_release_pack();

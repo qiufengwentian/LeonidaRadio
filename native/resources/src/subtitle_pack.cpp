@@ -10,7 +10,6 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -121,11 +120,110 @@ enum class JsonKind { null_value, boolean, number, string, array, object };
 struct JsonValue {
     JsonKind kind = JsonKind::null_value;
     bool boolean = false;
-    double number = 0.0;
+    std::string number_token;
     std::string string;
     std::vector<JsonValue> array;
     std::map<std::string, JsonValue> object;
 };
+
+bool parse_integer_value(std::string_view token, std::int64_t& integer) {
+    const bool negative = !token.empty() && token.front() == '-';
+    std::size_t end = negative ? 1 : 0;
+    std::string digits;
+    if (end < token.size() && token[end] == '0') {
+        digits.push_back(token[end++]);
+        if (end < token.size() && token[end] >= '0' && token[end] <= '9') {
+            return false;
+        }
+    } else if (end < token.size() && token[end] >= '1' && token[end] <= '9') {
+        do {
+            digits.push_back(token[end++]);
+        } while (end < token.size() && token[end] >= '0' && token[end] <= '9');
+    } else {
+        return false;
+    }
+    std::int64_t fraction_digits = 0;
+    if (end < token.size() && token[end] == '.') {
+        ++end;
+        const std::size_t first_fraction_digit = end;
+        while (end < token.size() && token[end] >= '0' && token[end] <= '9') {
+            digits.push_back(token[end++]);
+            ++fraction_digits;
+        }
+        if (end == first_fraction_digit) {
+            return false;
+        }
+    }
+    std::int64_t exponent = 0;
+    bool negative_exponent = false;
+    if (end < token.size() && (token[end] == 'e' || token[end] == 'E')) {
+        ++end;
+        if (end < token.size() && (token[end] == '+' || token[end] == '-')) {
+            negative_exponent = token[end] == '-';
+            ++end;
+        }
+        const std::size_t first_exponent_digit = end;
+        while (end < token.size() && token[end] >= '0' && token[end] <= '9') {
+            const std::int64_t cap = static_cast<std::int64_t>(digits.size()) + 20;
+            exponent = std::min(exponent * 10 + (token[end] - '0'), cap);
+            ++end;
+        }
+        if (end == first_exponent_digit) {
+            return false;
+        }
+    }
+    if (end != token.size()) {
+        return false;
+    }
+    if (negative_exponent) {
+        exponent = -exponent;
+    }
+    const std::size_t first_nonzero = digits.find_first_not_of('0');
+    if (first_nonzero == std::string::npos) {
+        integer = 0;
+        return true;
+    }
+    const std::int64_t scale = exponent - fraction_digits;
+    if (scale > 19 || scale < -static_cast<std::int64_t>(digits.size())) {
+        return false;
+    }
+    digits.erase(0, first_nonzero);
+    if (scale < 0) {
+        const std::size_t fractional = digits.find_last_not_of('0') + 1;
+        const std::size_t trailing_zeros = digits.size() - fractional;
+        if (static_cast<std::int64_t>(trailing_zeros) < -scale) {
+            return false;
+        }
+        digits.resize(digits.size() - static_cast<std::size_t>(-scale));
+        if (digits.empty()) {
+            integer = 0;
+            return true;
+        }
+    } else {
+        digits.append(static_cast<std::size_t>(scale), '0');
+    }
+    if (digits.size() > 19) {
+        return false;
+    }
+    std::uint64_t magnitude = 0;
+    const std::uint64_t limit =
+        negative ? std::uint64_t{1} << 63 : static_cast<std::uint64_t>(INT64_MAX);
+    for (const char digit_character : digits) {
+        const std::uint64_t digit = static_cast<std::uint64_t>(digit_character - '0');
+        if (magnitude > (limit - digit) / 10) {
+            return false;
+        }
+        magnitude = magnitude * 10 + digit;
+    }
+    if (negative) {
+        integer = magnitude == (std::uint64_t{1} << 63)
+                      ? INT64_MIN
+                      : -static_cast<std::int64_t>(magnitude);
+    } else {
+        integer = static_cast<std::int64_t>(magnitude);
+    }
+    return true;
+}
 
 class JsonParser {
 public:
@@ -365,35 +463,58 @@ private:
 
     bool parse_number(JsonValue& out) {
         skip_whitespace();
-        const std::size_t start = 0;
+        const std::string_view remaining = input_;
         std::size_t index = 0;
-        while (index < input_.size()) {
-            const char ch = input_[index];
-            if (std::isdigit(static_cast<unsigned char>(ch)) ||
-                ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
-                ++index;
-            } else {
-                break;
-            }
+        if (remaining.starts_with('-')) {
+            index = 1;
         }
-        if (index == 0) {
+        if (index >= remaining.size()) {
             return false;
         }
-        const std::string token(input_.substr(start, index));
-        try {
-            std::size_t consumed = 0;
-            const double value = std::stod(token, &consumed);
-            if (consumed != token.size() || !std::isfinite(value)) {
+        if (remaining[index] == '0') {
+            ++index;
+            if (index < remaining.size() && remaining[index] >= '0' && remaining[index] <= '9') {
                 return false;
             }
-            input_.remove_prefix(index);
-            out = {};
-            out.kind = JsonKind::number;
-            out.number = value;
-            return true;
-        } catch (...) {
+        } else if (remaining[index] >= '1' && remaining[index] <= '9') {
+            do {
+                ++index;
+            } while (index < remaining.size() && remaining[index] >= '0' &&
+                     remaining[index] <= '9');
+        } else {
             return false;
         }
+        if (index < remaining.size() && remaining[index] == '.') {
+            ++index;
+            const std::size_t first_fraction_digit = index;
+            while (index < remaining.size() && remaining[index] >= '0' &&
+                   remaining[index] <= '9') {
+                ++index;
+            }
+            if (index == first_fraction_digit) {
+                return false;
+            }
+        }
+        if (index < remaining.size() && (remaining[index] == 'e' || remaining[index] == 'E')) {
+            ++index;
+            if (index < remaining.size() &&
+                (remaining[index] == '+' || remaining[index] == '-')) {
+                ++index;
+            }
+            const std::size_t first_exponent_digit = index;
+            while (index < remaining.size() && remaining[index] >= '0' &&
+                   remaining[index] <= '9') {
+                ++index;
+            }
+            if (index == first_exponent_digit) {
+                return false;
+            }
+        }
+        out = {};
+        out.kind = JsonKind::number;
+        out.number_token = std::string(remaining.substr(0, index));
+        input_.remove_prefix(index);
+        return true;
     }
 
     std::string_view input_;
@@ -411,13 +532,9 @@ struct ParsedCatalogCue {
 bool parse_integer_field(const JsonValue& object, const char* name, std::int64_t& out) {
     const auto found = object.object.find(name);
     if (found == object.object.end() || found->second.kind != JsonKind::number ||
-        !std::isfinite(found->second.number) ||
-        std::trunc(found->second.number) != found->second.number ||
-        found->second.number < static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
-        found->second.number > static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+        !parse_integer_value(found->second.number_token, out)) {
         return false;
     }
-    out = static_cast<std::int64_t>(found->second.number);
     return true;
 }
 
@@ -443,6 +560,15 @@ bool valid_cue_id(std::string_view cue_id) {
                 return false;
             }
         } else if (!alpha_num && ch != '_' && ch != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_blank(std::string_view value) {
+    for (const char character : value) {
+        if (!std::isspace(static_cast<unsigned char>(character))) {
             return false;
         }
     }
@@ -559,8 +685,6 @@ ResourceError SubtitlePack::open(
     const std::filesystem::path& database_path,
     const ExpectedIdentity& expected,
     std::optional<SubtitlePack>& out) {
-    out.reset();
-
     sqlite3* database = nullptr;
     const std::filesystem::path absolute_path = std::filesystem::absolute(database_path);
     const std::string utf8_path = path_to_utf8(absolute_path);
@@ -831,7 +955,7 @@ ResourceError SubtitlePack::attach_local_overrides(
             !parse_string_field(entry, "translated_text", translated_text)) {
             return ResourceError::invalid_schema;
         }
-        if (entry_language.empty() || audio_id.empty() ||
+        if (is_blank(entry_language) || is_blank(audio_id) ||
             !valid_cue_id(cue_id) || source_rev < 1 ||
             translated_text.empty()) {
             return ResourceError::invalid_schema;
