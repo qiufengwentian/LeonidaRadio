@@ -3,23 +3,38 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const vm = require('node:vm');
 const cp = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
-const cmake = 'C:/Program Files/CMake/bin/cmake.exe';
-const ninja = 'C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe';
-const vsDevCmd = 'C:/Program Files/Microsoft Visual Studio/18/Community/Common7/Tools/VsDevCmd.bat';
 const node = process.execPath;
-const python = process.env.LEONIDARADIO_PACKAGE_PYTHON || 'python';
+const python = resolvePython();
 const localeNames = ['zh-CN', 'zh-TW', 'en'];
 const read = relative => fs.readFileSync(path.join(root, relative));
 const sha = relative => crypto.createHash('sha256').update(read(relative)).digest('hex');
 const shaAbsolute = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const text = relative => read(relative).toString('utf8').replace(/^\uFEFF/, '');
 const manifest = JSON.parse(read('packaging/manifest.json'));
 const scratch = path.join(root, '.tmp', 'issue50-tests', `${process.pid}-${Date.now()}`);
 const acceptanceRoot = path.join(root, '.tmp', 'issue-50-acceptance');
+const localeVocabulary = [
+  'title', 'subtitle', 'appearance', 'captions', 'tactical', 'resources', 'diagnostics',
+  'appearanceDesc', 'captionsDesc', 'tacticalDesc', 'resourcesDesc', 'diagnosticsDesc',
+  'language', 'subtitleLanguage', 'followSystem', 'simplifiedChinese', 'traditionalChinese',
+  'english', 'resolution', 'spacing', 'compact', 'standard', 'live', 'sample', 'mica', 'micaHint',
+  'lyrics', 'bottom', 'ped', 'auto', 'head', 'bottomPos', 'both', 'original', 'translation',
+  'order', 'translationFirst', 'originalFirst', 'board', 'boardHint', 'lyricSettings',
+  'lyricSettingsDesc', 'theme', 'sunset', 'tide', 'neon', 'mono', 'karaoke', 'karaokeHint',
+  'showProgress', 'showProgressHint', 'showTime', 'showTimeHint', 'progressWidth',
+  'progressWidthHint', 'progressPreview', 'pedBackground', 'none', 'soft', 'pedOpacity',
+  'radio', 'music', 'npc', 'police', 'ready', 'disabled', 'enable', 'disable', 'check',
+  'checked', 'resourceNote', 'runtime', 'eventCount', 'activeResources', 'target', 'runCheck',
+  'clearLog', 'initialLog', 'passed', 'cleared', 'save', 'reset', 'saved', 'restored',
+  'changed', 'loaded', 'storageError', 'close', 'shortcut',
+];
+const localeBytes = {
+  'zh-CN': '5dcf8a55ddebc88a0000dd713cdec741cc47c9847c02fdc6d5a3da7a5d24e9c5',
+  'zh-TW': 'fdde542d914f8363b1cc5d23fe77ea3ecef4fd592fd53c611c7a8755d0089006',
+  en: 'f3bcd4881555bed1cf2ae03656ab692d37619b74dfed1620bf76075a410256ca',
+};
 const prebuiltRealAsi = process.env.LEONIDARADIO_PREBUILT_ASI
   ? path.resolve(root, process.env.LEONIDARADIO_PREBUILT_ASI)
   : null;
@@ -33,12 +48,60 @@ function run(command, args, options = {}) {
 }
 
 function runDeveloperCommand(args, options = {}) {
-  const line = [
-    `call "${vsDevCmd}" -arch=x64 -host_arch=x64 >nul`,
-    `"${cmake}" ${args.map(value => `"${value}"`).join(' ')}`,
-  ].join(' && ');
-  return run('cmd.exe', ['/d', '/s', '/c', line], { timeout: 180000, ...options });
+  const line = `"${cmake}" ${args.map(value => `"${value}"`).join(' ')}`;
+  if (!process.env.LEONIDARADIO_PACKAGE_DEVELOPER_COMMAND) {
+    return run(cmake, args, { timeout: 180000, ...options });
+  }
+  const command = `call "${process.env.LEONIDARADIO_PACKAGE_DEVELOPER_COMMAND}" >nul && ${line}`;
+  return run('cmd.exe', ['/d', '/s', '/c', command], { timeout: 180000, ...options });
 }
+
+function commandVersion(executable) {
+  const result = cp.spawnSync(executable, ['--version'], { encoding: 'utf8', timeout: 15000 });
+  if (result.error || result.status !== 0) return null;
+  return result.stdout;
+}
+
+function resolveCmake() {
+  const configured = process.env.LEONIDARADIO_PACKAGE_CMAKE || process.env.CMAKE_COMMAND;
+  const candidates = configured ? [configured] : ['cmake'];
+  const pathValue = configured ? '' : (process.env.PATH || process.env.Path || '');
+  const pathCandidates = pathValue.split(path.delimiter).filter(Boolean).map(directory => path.join(directory, 'cmake.exe'));
+  for (const executable of [...candidates, ...pathCandidates]) {
+    const version = commandVersion(executable);
+    const parsed = version?.match(/version\s+(\d+)\.(\d+)(?:\.(\d+))?/i);
+    if (parsed && (Number(parsed[1]) > 3 || (Number(parsed[1]) === 3 && Number(parsed[2]) >= 24))) {
+      return executable;
+    }
+  }
+  assert.fail('CMake 3.24 or newer was not found; set LEONIDARADIO_PACKAGE_CMAKE to its executable');
+}
+
+function resolvePython() {
+  const configured = process.env.LEONIDARADIO_PACKAGE_PYTHON;
+  const candidates = configured ? [configured] : ['python', 'python3', 'py'];
+  for (const executable of candidates) {
+    const result = cp.spawnSync(executable, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', timeout: 15000 });
+    if (!result.error && result.status === 0 && result.stdout.trim()) return executable;
+  }
+  assert.fail('Python was not found; set LEONIDARADIO_PACKAGE_PYTHON to its executable');
+}
+
+function resolveAcceptanceInputs() {
+  const sdk = process.env.LEONIDARADIO_PACKAGE_SDK || process.env.LEONIDARADIO_VICEHOOK_SDK;
+  assert.ok(sdk, 'formal acceptance requires LEONIDARADIO_PACKAGE_SDK (or LEONIDARADIO_VICEHOOK_SDK)');
+  const sdkRoot = path.resolve(sdk);
+  assert.ok(fs.existsSync(path.join(sdkRoot, 'inc', 'main.h')), `SDK header missing under ${sdkRoot}`);
+  assert.ok(fs.existsSync(path.join(sdkRoot, 'lib', 'ViceHook.lib')), `SDK import library missing under ${sdkRoot}`);
+  const generator = process.env.LEONIDARADIO_PACKAGE_GENERATOR || '';
+  const generatorPlatform = process.env.LEONIDARADIO_PACKAGE_GENERATOR_PLATFORM || '';
+  const developerCommand = process.env.LEONIDARADIO_PACKAGE_DEVELOPER_COMMAND || '';
+  if (developerCommand) assert.ok(fs.existsSync(developerCommand), `developer command environment was not found: ${developerCommand}`);
+  if (generatorPlatform) assert.ok(generator, 'generator platform requires LEONIDARADIO_PACKAGE_GENERATOR');
+  return { sdkRoot, generator, generatorPlatform, developerCommand };
+}
+
+const cmake = resolveCmake();
 
 function cleanDirectory(target) {
   assert.ok(target.startsWith(`${root}${path.sep}.tmp${path.sep}`), target);
@@ -47,22 +110,138 @@ function cleanDirectory(target) {
   return target;
 }
 
-function extract(archive, base) {
+function extract(archive, base, options = {}) {
   const target = cleanDirectory(path.join(base, 'extract', path.basename(archive, '.zip')));
   const relative = path.relative(root, target).replaceAll('\\', '/');
   const archiveFromTarget = path.relative(target, archive).replaceAll('\\', '/');
   const result = run(cmake, ['-E', 'tar', 'xf', archiveFromTarget], { cwd: target });
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(fs.readdirSync(target).filter(name => fs.statSync(path.join(target, name)).isFile()).length, 1);
+  if (options.requireSingleRootFile !== false) {
+    assert.equal(fs.readdirSync(target).filter(name => fs.statSync(path.join(target, name)).isFile()).length, 1);
+  }
   return { target, relative };
 }
 
-function walk(directory, visitor) {
+function createFixtureArchive(archive, entries) {
+  const script = `import json, sys, zipfile
+path, entries = sys.argv[1], json.loads(sys.argv[2])
+with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as output:
+    for name, value in entries.items():
+        info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        output.writestr(info, value.encode("utf-8"))
+`;
+  const result = run(python, ['-c', script, archive, JSON.stringify(entries)]);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(fs.statSync(archive).size > 0, archive);
+}
+
+function expectedInstalledLayout(packageManifest) {
+  const files = new Set([packageManifest.executable]);
+  const directories = new Set([packageManifest.companion]);
+  const addParents = installed => {
+    let parent = path.posix.dirname(installed);
+    while (parent !== '.' && parent !== '') {
+      directories.add(parent);
+      parent = path.posix.dirname(parent);
+    }
+  };
+  for (const relative of Object.keys(packageManifest.files)) {
+    const installed = path.posix.join(packageManifest.companion, relative);
+    files.add(installed);
+    addParents(installed);
+  }
+  for (const relative of packageManifest.directories) {
+    const installed = path.posix.join(packageManifest.companion, relative);
+    directories.add(installed);
+    addParents(installed);
+  }
+  return { files: [...files].sort(), directories: [...directories].sort() };
+}
+
+function treePaths(directory) {
+  const files = [];
+  const directories = [];
+  walk(directory, (relative, item) => {
+    (item.isDirectory() ? directories : files).push(relative);
+  });
+  return { files: files.sort(), directories: directories.sort() };
+}
+
+function assertRejectedWithDiagnostics(result, independentPaths) {
+  const diagnostic = `${result.stderr || ''}\n${result.stdout || ''}`.trim();
+  assert.notEqual(result.status, 0, 'packaging must fail');
+  assert.ok(diagnostic.length > 0, 'rejection must include a diagnostic');
+  assert.match(diagnostic, /ASI|DLL|PE|binary|executable/i, 'diagnostic identifies the rejected artifact');
+  assert.match(diagnostic, /fail|error|invalid|not |missing|no /i, 'diagnostic explains the rejection');
+  for (const target of independentPaths) {
+    if (!fs.existsSync(target)) continue;
+    assert.ok(!fs.readdirSync(target, { recursive: true }).some(name => /\.zip$|\.partial$/i.test(String(name))),
+      `no ZIP or partial output under ${target}`);
+  }
+}
+
+test('archive inventory keeps full relative paths for same-named files at different levels and rejects misplaced entries', () => {
+  const dir = cleanDirectory(path.join(scratch, 'archive-inventory'));
+  const name = 'LeonidaRadio/locales/en.json';
+  const sibling = 'LeonidaRadio/fonts/en.json';
+  const nested = 'LeonidaRadio/locales/nested/en.json';
+  const expectedFiles = {
+    [name]: 'locales-at-top',
+    [sibling]: 'fonts-at-top',
+    [nested]: 'locales-one-level-deeper',
+  };
+  const expectedChecksums = Object.fromEntries(Object.entries(expectedFiles).map(([entry, value]) => [
+    entry, crypto.createHash('sha256').update(value).digest('hex'),
+  ]));
+  const archive = path.join(dir, 'inventory.zip');
+  createFixtureArchive(archive, expectedFiles);
+  const { target } = extract(archive, path.join(dir, 'correct'), { requireSingleRootFile: false });
+  assert.deepEqual(checksums(target), expectedChecksums);
+  assert.equal(new Set(Object.values(checksums(target))).size, 3);
+  const directories = [];
+  walk(target, (relative, item) => { if (item.isDirectory()) directories.push(relative); });
+  assert.deepEqual(directories.sort(), [
+    'LeonidaRadio', 'LeonidaRadio/fonts', 'LeonidaRadio/locales', 'LeonidaRadio/locales/nested',
+  ]);
+
+  const changed = path.join(dir, 'changed');
+  fs.mkdirSync(changed, { recursive: true });
+  fs.cpSync(target, changed, { recursive: true });
+  fs.writeFileSync(path.join(changed, 'LeonidaRadio', 'locales', 'en.json'), expectedFiles[sibling]);
+  const changedChecksums = checksums(changed);
+  const expectedChangedHash = crypto.createHash('sha256').update(expectedFiles[sibling]).digest('hex');
+  assert.equal(changedChecksums[name], expectedChangedHash);
+  assert.equal(changedChecksums[sibling], expectedChecksums[sibling]);
+  assert.notEqual(changedChecksums[name], expectedChecksums[name]);
+  assert.notDeepEqual(changedChecksums, expectedChecksums);
+
+  const misplacedArchive = path.join(dir, 'misplaced.zip');
+  createFixtureArchive(misplacedArchive, {
+    'LeonidaRadio/en.json': expectedFiles[name],
+    [sibling]: expectedFiles[sibling],
+    [nested]: expectedFiles[nested],
+  });
+  const misplaced = extract(misplacedArchive, path.join(dir, 'misplaced'), { requireSingleRootFile: false });
+  const misplacedChecksums = checksums(misplaced.target);
+  assert.ok(Object.hasOwn(misplacedChecksums, 'LeonidaRadio/en.json'));
+  assert.equal(Object.hasOwn(misplacedChecksums, name), false);
+  assert.notDeepEqual(misplacedChecksums, expectedChecksums);
+});
+
+test('locale resources remain canonical UTF-8 LF bytes when checkout line endings are automatic', () => {
+  const attributes = read('packaging/locales/.gitattributes').toString('utf8').split(/\r?\n/);
+  for (const pattern of ['*.json', 'README.md']) {
+    assert.ok(attributes.some(line => line === `${pattern} text eol=lf`), pattern);
+  }
+});
+
+function walk(directory, visitor, base = directory) {
   for (const item of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const full = path.join(directory, item.name);
-    const relative = path.relative(directory, full).replaceAll('\\', '/');
+    const relative = path.relative(base, full).replaceAll('\\', '/');
     visitor(relative, item, full);
-    if (item.isDirectory()) walk(full, visitor);
+    if (item.isDirectory()) walk(full, visitor, base);
   }
 }
 
@@ -76,22 +255,15 @@ function checksums(directory) {
   return result;
 }
 
-function hudCatalogs() {
-  const source = text('demos/hud/settings.js').replace(
-    'const languages = {', 'const languages = globalThis.__languages = {');
-  const sandbox = {
-    window: {}, navigator: { languages: [] }, Intl,
-    document: { readyState: 'loading', addEventListener() {} },
-  };
-  vm.runInNewContext(source, sandbox, { filename: 'demos/hud/settings.js' });
-  return sandbox.__languages;
-}
-
 const relativeInstallCheck = `const fs = require("node:fs");
+const crypto = require("node:crypto");
 const titles = { "zh-CN": "叠加层设置", "zh-TW": "疊加層設定", en: "Overlay settings" };
+const localeBytes = ${JSON.stringify(localeBytes)};
 for (const locale of Object.keys(titles)) {
-  const resource = JSON.parse(fs.readFileSync("./LeonidaRadio/locales/" + locale + ".json", "utf8"));
-  if (resource.locale !== locale || Object.keys(resource.messages).length !== 86 || resource.messages.title !== titles[locale]) process.exit(1);
+  const bytes = fs.readFileSync("./LeonidaRadio/locales/" + locale + ".json");
+  const hash = crypto.createHash("sha256").update(bytes).digest("hex");
+  const resource = JSON.parse(bytes.toString("utf8"));
+  if (hash !== localeBytes[locale] || resource.locale !== locale || Object.keys(resource.messages).length !== 89 || resource.messages.title !== titles[locale]) process.exit(1);
 }
 const asi = fs.readFileSync("./LeonidaRadio.asi");
 if (asi.readUInt16LE(0) !== 0x5a4d) process.exit(2);
@@ -103,25 +275,32 @@ console.log("relative-install-ok");`;
 
 function configureAndPackage(target) {
   const buildRoot = path.relative(root, target).replaceAll('\\', '/');
+  const { sdkRoot, generator, generatorPlatform } = resolveAcceptanceInputs();
   const expectedRoot = path.join(root, 'CMakeLists.txt');
   assert.ok(fs.existsSync(expectedRoot), 'requires integrated root CMakeLists.txt containing #2');
   const rootSource = fs.readFileSync(expectedRoot, 'utf8');
   for (const token of ['project(LeonidaRadio', 'src/asi_entry.cpp', 'src/runtime/plugin_runtime.cpp']) {
     assert.ok(rootSource.includes(token), `production target requires ${token}`);
   }
-  const configure = runDeveloperCommand([
-    '-S', '.', '-B', buildRoot, '-G', 'Ninja',
-    `-DCMAKE_MAKE_PROGRAM=${ninja}`,
+  const configureArgs = ['-S', '.', '-B', buildRoot];
+  if (generator) configureArgs.push('-G', generator);
+  if (generatorPlatform) configureArgs.push('-A', generatorPlatform);
+  configureArgs.push(
     '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_TESTING=OFF',
-    '-DLEONIDARADIO_VICEHOOK_SDK=F:/Porject/LeonidaRadio/.tmp/vicehook/SDK',
+    `-DLEONIDARADIO_VICEHOOK_SDK=${sdkRoot.replaceAll('\\', '/')}`,
     '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Brepro',
     '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/Brepro',
-  ]);
+  );
+  const configure = runDeveloperCommand(configureArgs);
   assert.equal(configure.status, 0, configure.stderr || configure.stdout);
-  const build = runDeveloperCommand(['--build', buildRoot, '--target', 'LeonidaRadio']);
+  const build = runDeveloperCommand(['--build', buildRoot, '--config', 'Release', '--target', 'LeonidaRadio']);
   assert.equal(build.status, 0, build.stderr || build.stdout);
-  const asi = path.join(target, 'LeonidaRadio.asi');
-  assert.ok(fs.existsSync(asi), asi);
+  const candidates = [
+    path.join(target, 'LeonidaRadio.asi'),
+    path.join(target, 'Release', 'LeonidaRadio.asi'),
+  ];
+  const asi = candidates.find(candidate => fs.existsSync(candidate));
+  assert.ok(asi, `production target did not produce ${candidates.join(' or ')}`);
   const packageBuild = path.join(target, 'package');
   const configurePackage = run(cmake, [
     '-S', 'packaging', '-B', path.relative(root, packageBuild).replaceAll('\\', '/'),
@@ -137,27 +316,67 @@ function configureAndPackage(target) {
   return { asi, archive };
 }
 
-test('three real interface locales are complete and come from the existing HUD dictionary', () => {
-  const catalogs = hudCatalogs();
-  assert.deepEqual(Object.keys(catalogs).sort(), [...localeNames].sort());
-  const keySets = localeNames.map(locale => {
-    assert.ok(catalogs[locale].title);
-    assert.equal(typeof catalogs[locale].title, 'string');
-    return Object.keys(catalogs[locale]).sort().join(',');
-  });
-  assert.equal(new Set(keySets).size, 1);
-  assert.equal(keySets[0].split(',').length, 86);
-  for (const locale of localeNames) {
-    const actual = JSON.parse(read(`packaging/locales/${locale}.json`).toString('utf8'));
-    assert.equal(actual.locale, locale);
-    assert.equal(JSON.stringify(actual.messages), JSON.stringify(catalogs[locale]));
-    assert.ok(Object.values(actual.messages).every(value => typeof value === 'string' && value.trim()));
+const pluginVocabulary = {
+  title: ['叠加层设置', '疊加層設定', 'Overlay settings'],
+  language: ['界面语言', '介面語言', 'Interface language'],
+  subtitleLanguage: ['字幕语言', '字幕語言', 'Subtitle language'],
+  followSystem: ['跟随系统', '跟隨系統', 'Follow system'],
+  simplifiedChinese: ['简体中文', '簡體中文', 'Simplified Chinese'],
+  traditionalChinese: ['繁體中文', '繁體中文', 'Traditional Chinese'],
+  english: ['English', 'English', 'English'],
+  resources: ['资源管理', '資源管理', 'Resources'],
+  diagnostics: ['运行诊断', '執行診斷', 'Diagnostics'],
+  radio: ['电台与播客', '電台與播客', 'Radio & podcasts'],
+  music: ['音乐字幕', '音樂字幕', 'Music captions'],
+  npc: ['行人对话', '行人對話', 'NPC dialogue'],
+  police: ['警用无线电', '警用無線電', 'Police radio'],
+  save: ['保存设置', '儲存設定', 'Save settings'],
+  reset: ['恢复默认', '恢復預設', 'Reset defaults'],
+  storageError: ['无法保存设置，更改仅在本次运行中生效。', '無法儲存設定，變更僅在本次執行中生效。', 'Could not save settings. Changes apply only to this session.'],
+};
+const demoWording = /离线演示|離線展示|OFFLINE DEMO|本地模拟|本機模擬|模拟资源|模擬資源|模拟态势|模擬態勢|模拟校验|模擬校驗|占位内容|佔位內容|simulated|simulation|placeholder|\bdemo\b/i;
+
+test('packaged interface dictionaries are complete plugin vocabulary with independently pinned UTF-8 bytes', () => {
+  assert.deepEqual(Object.keys(localeBytes), localeNames);
+  assert.equal(localeVocabulary.length, 89);
+  assert.equal(new Set(localeVocabulary).size, localeVocabulary.length);
+  const expectedKeys = [...localeVocabulary].sort();
+  for (const [index, locale] of localeNames.entries()) {
+    const bytes = read(`packaging/locales/${locale}.json`);
+    assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), localeBytes[locale], `${locale}.json original bytes`);
+    assert.notEqual(bytes[0], 0xef, 'UTF-8 without BOM');
+    assert.equal(bytes.includes(0x0d), false, 'canonical LF line endings');
+    assert.equal(bytes.at(-1), 0x0a, 'trailing newline');
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const resource = JSON.parse(decoded);
+    assert.deepEqual(Object.keys(resource), ['locale', 'messages']);
+    assert.equal(resource.locale, locale);
+    assert.deepEqual(Object.keys(resource.messages).sort(), expectedKeys);
+    for (const [key, value] of Object.entries(resource.messages)) {
+      assert.equal(typeof value, 'string', `${locale}.${key}`);
+      assert.ok(value.trim(), `${locale}.${key} must be nonempty`);
+      assert.doesNotMatch(value, demoWording, `${locale}.${key} must describe the plugin`);
+    }
+    for (const [key, translations] of Object.entries(pluginVocabulary)) {
+      assert.equal(resource.messages[key], translations[index], `${locale}.${key}`);
+    }
+    for (const key of ['offline', 'simulated']) assert.equal(Object.hasOwn(resource.messages, key), false, key);
   }
-  assert.deepEqual(localeNames.map(locale => JSON.parse(read(`packaging/locales/${locale}.json`).toString('utf8')).messages.title),
-    ['叠加层设置', '疊加層設定', 'Overlay settings']);
+  assert.equal(new Set(localeNames.map(locale => JSON.parse(read(`packaging/locales/${locale}.json`).toString('utf8')).messages.title)).size, 3);
+  const contract = read('packaging/locales/README.md').toString('utf8');
+  for (const [locale, digest] of Object.entries(localeBytes)) {
+    assert.ok(contract.includes(`\`${locale}.json\``) && contract.includes(`\`${digest}\``), `${locale} contract hash`);
+  }
+  for (const token of ['#50', '#17', 'locale', 'messages', '89', 'UTF-8', 'LF']) assert.ok(contract.includes(token), token);
+  for (const phrase of [
+    '原生加载、系统语言检测、英语回退、手动选择持久化和即时切换由 `#17` 负责',
+    '保留原字节进入归档',
+    '不增删单个语言的独有键',
+  ]) assert.ok(contract.includes(phrase), phrase);
 });
 
 test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and real locale resources', () => {
+  assert.equal(manifest.schema_version, 2);
   assert.equal(manifest.executable, 'LeonidaRadio.asi');
   assert.equal(manifest.companion, 'LeonidaRadio');
   assert.equal(manifest.version, '0.1.0');
@@ -183,13 +402,21 @@ test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and
   assert.deepEqual(manifest.licenses.map(item => [item.component, item.identifier]), [
     ['Maple Mono CN Regular', 'OFL-1.1'], ['LeonidaRadio', 'GPL-3.0-only'],
   ]);
-  assert.equal(manifest.licenses[0].source, 'demos/hud/LICENSE.txt');
-  assert.equal(manifest.licenses[1].source, 'LICENSE');
+  for (const license of manifest.licenses) {
+    assert.deepEqual(Object.keys(license).sort(), ['asset', 'component', 'identifier']);
+    assert.ok(Object.hasOwn(manifest.files, license.asset), license.asset);
+  }
+  assert.equal(manifest.files[manifest.licenses[0].asset], 'demos/hud/LICENSE.txt');
+  assert.equal(manifest.files[manifest.licenses[1].asset], 'LICENSE');
   const guide = read('docs/installation.md').toString('utf8');
   for (const phrase of ['ViceHook', 'LeonidaRadio.asi', 'LeonidaRadio/', 'locales', 'OFL 1.1', 'GPL 3.0', 'M8 · 待实测']) {
     assert.ok(guide.includes(phrase), phrase);
   }
   assert.ok(read('packaging/README.md').toString('utf8').includes('M8 · 待实测'));
+  const packagingGuide = read('packaging/README.md').toString('utf8');
+  for (const phrase of ['LEONIDARADIO_PACKAGE_CMAKE', 'LEONIDARADIO_PACKAGE_SDK', 'schema_version: 2', 'Python 3.14.6', 'zlib 1.3.2', '/Brepro']) {
+    assert.ok(packagingGuide.includes(phrase), phrase);
+  }
 });
 
 test('archive source pins standard-library compression and fails closed without a validated production DLL', () => {
@@ -213,8 +440,31 @@ test('packaging CTest entry registers the contents check and waits for the real 
   assert.ok(wrapper.includes('add_custom_target(package'));
   assert.ok(wrapper.includes('LeonidaRadio.Packaging.Acceptance'));
   assert.ok(wrapper.includes('LeonidaRadio.Packaging.Contents'));
-  assert.ok(wrapper.includes('install(FILES'));
-  assert.ok(wrapper.includes('RENAME "LeonidaRadio.asi"'));
+  assert.ok(wrapper.includes('string(JSON package_executable GET'));
+  assert.ok(wrapper.includes('string(JSON installed_relative MEMBER'));
+  assert.ok(wrapper.includes('string(JSON empty_directory GET'));
+  assert.ok(wrapper.includes('DEPENDS ${LEONIDARADIO_PACKAGE_DEPENDENCIES}'));
+  assert.equal(/RENAME "LeonidaRadio\.asi"/.test(wrapper), false, 'installation names come from the manifest');
+});
+
+test('ctest registration forwards configured tools and never embeds a fixed host path', () => {
+  const wrapper = read('packaging/CMakeLists.txt').toString('utf8');
+  assert.ok(wrapper.includes('ENVIRONMENT_MODIFICATION'));
+  for (const variable of [
+    'LEONIDARADIO_PACKAGE_CMAKE', 'LEONIDARADIO_PACKAGE_PYTHON',
+    'LEONIDARADIO_PACKAGE_SDK', 'LEONIDARADIO_VICEHOOK_SDK',
+    'LEONIDARADIO_PACKAGE_GENERATOR', 'LEONIDARADIO_PACKAGE_GENERATOR_PLATFORM',
+    'LEONIDARADIO_PACKAGE_DEVELOPER_COMMAND',
+  ]) assert.ok(wrapper.includes(variable), variable);
+  const testSource = read('tests/packaging.test.cjs').toString('utf8');
+  assert.doesNotMatch(testSource, /[A-Za-z]:[\\/](?:Program Files|Porject)/i);
+  assert.doesNotMatch(testSource, /Visual Studio[\\/]\d+/i);
+  assert.doesNotMatch(testSource, /\b(?:vsDevCmd|vcvars64)\.bat\b/i);
+  assert.doesNotMatch(testSource, /\bninja\.exe\b/i);
+  assert.doesNotMatch(wrapper, /[A-Za-z]:[\\/]/);
+  assert.doesNotMatch(wrapper, /Visual Studio/i);
+  assert.ok(testSource.includes('LEONIDARADIO_PACKAGE_CMAKE'));
+  assert.ok(testSource.includes('LEONIDARADIO_PACKAGE_SDK'));
 });
 
 test('the package target installs only whitelisted content, writes the ZIP under dist, and rejects wrong ASI',
@@ -225,22 +475,20 @@ test('the package target installs only whitelisted content, writes the ZIP under
   const asi = prebuiltRealAsi;
   const build = path.join(dir, 'package');
   const configure = run(cmake, [
-    '-S', 'packaging', '-B', build, '-G', 'Ninja',
-    `-DCMAKE_MAKE_PROGRAM=${ninja}`,
+    '-S', 'packaging', '-B', build,
     `-DLEONIDARADIO_PRODUCTION_ASI=${asi.replaceAll('\\', '/')}`,
   ]);
   assert.equal(configure.status, 0, configure.stderr || configure.stdout);
   const install = path.join(dir, 'install-root');
   const installed = run(cmake, ['--install', build, '--prefix', install]);
   assert.equal(installed.status, 0, installed.stderr || installed.stdout);
-  assert.deepEqual(fs.readdirSync(install).sort(), ['LeonidaRadio', 'LeonidaRadio.asi']);
+  const layout = expectedInstalledLayout(manifest);
+  assert.deepEqual(treePaths(install), layout);
   assert.equal(shaAbsolute(path.join(install, 'LeonidaRadio.asi')), shaAbsolute(asi));
   for (const locale of localeNames) {
-    const installedLocale = JSON.parse(fs.readFileSync(path.join(install, 'LeonidaRadio/locales', `${locale}.json`), 'utf8'));
-    assert.equal(installedLocale.locale, locale);
-    assert.equal(Object.keys(installedLocale.messages).length, 86);
+    const installedBytes = fs.readFileSync(path.join(install, 'LeonidaRadio/locales', `${locale}.json`));
+    assert.equal(crypto.createHash('sha256').update(installedBytes).digest('hex'), localeBytes[locale], `${locale}.json original bytes`);
   }
-  assert.ok(fs.statSync(path.join(install, 'LeonidaRadio/resources')).isDirectory());
   const built = run(cmake, ['--build', build, '--target', 'package']);
   assert.equal(built.status, 0, built.stderr || built.stdout);
   const archive = path.join(build, 'dist', manifest.archive.filename);
@@ -248,41 +496,110 @@ test('the package target installs only whitelisted content, writes the ZIP under
   assert.ok(!fs.readdirSync(path.dirname(archive)).some(name => name.endsWith('.partial')));
   assert.equal(fs.existsSync(path.join(install, 'dist')), false);
   const extracted = extract(archive, path.join(dir, 'extract-contract'));
-  assert.deepEqual(fs.readdirSync(extracted.target).sort(), ['LeonidaRadio', 'LeonidaRadio.asi']);
+  assert.deepEqual(treePaths(extracted.target), layout);
   assert.equal(shaAbsolute(path.join(extracted.target, 'LeonidaRadio.asi')), shaAbsolute(asi));
-
-  const wrongInput = path.join(dir, 'wrong-asi', 'LeonidaRadio.asi');
-  fs.mkdirSync(path.dirname(wrongInput), { recursive: true });
-  fs.writeFileSync(wrongInput, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(254)]));
-  const wrongBuild = path.join(dir, 'wrong-package');
-  const configureWrong = run(cmake, [
-    '-S', 'packaging', '-B', wrongBuild, '-G', 'Ninja',
-    `-DCMAKE_MAKE_PROGRAM=${ninja}`,
-    `-DLEONIDARADIO_PRODUCTION_ASI=${wrongInput}`,
-  ]);
-  assert.equal(configureWrong.status, 0, configureWrong.stderr || configureWrong.stdout);
-  const wrongDist = path.join(wrongBuild, 'dist');
-  fs.mkdirSync(wrongDist, { recursive: true });
-  fs.writeFileSync(path.join(wrongDist, manifest.archive.filename), 'stale archive from an earlier run');
-  const rejected = run(cmake, ['--build', wrongBuild, '--target', 'package']);
-  assert.notEqual(rejected.status, 0);
-  assert.match(rejected.stderr + rejected.stdout, /PACKAGING FAILED: Production ASI has no PE header/);
-  assert.ok(!fs.existsSync(wrongDist) || !fs.readdirSync(wrongDist).some(name => name.endsWith('.zip') || name.endsWith('.partial')));
+  for (const locale of localeNames) {
+    assert.equal(shaAbsolute(path.join(extracted.target, 'LeonidaRadio/locales', `${locale}.json`)), localeBytes[locale]);
+  }
+  for (const relative of layout.directories) assert.ok(fs.statSync(path.join(extracted.target, relative)).isDirectory(), relative);
 });
 
-test('packaging rejects a non-DLL input instead of writing an archive', () => {
+test('packaging project rejects a missing Python interpreter at configuration time', () => {
+  const dir = cleanDirectory(path.join(scratch, 'missing-python'));
+  const configure = run(cmake, [
+    '-S', 'packaging', '-B', path.join(dir, 'build'), '-G', 'Ninja',
+    '-DLEONIDARADIO_PRODUCTION_ASI=tests/packaging.test.cjs',
+    `-DLEONIDARADIO_PACKAGE_PYTHON=${path.join(dir, 'absent-python.exe')}`,
+  ]);
+  assert.notEqual(configure.status, 0);
+  assert.match(`${configure.stderr || ''}\n${configure.stdout || ''}`, /Python 3\.14\.6[^\n]*(not found|missing|executable)/i,
+    'missing interpreter has a direct diagnostic');
+  assert.equal(fs.existsSync(path.join(dir, 'build', 'dist')), false);
+});
+
+test('manifest is the single source of installed files, empty directories and package dependencies',
+  { skip: !prebuiltRealAsi ? 'requires LEONIDARADIO_PREBUILT_ASI for the independent installation harness' : false }, () => {
+  const dir = cleanDirectory(path.join(scratch, 'manifest-harness'));
+  const source = path.join(dir, 'source');
+  fs.cpSync(path.join(root, 'packaging'), path.join(source, 'packaging'), { recursive: true });
+  for (const relative of [
+    'docs/installation.md', 'demos/hud/Maple.ttf', 'demos/hud/LICENSE.txt', 'LICENSE',
+  ]) {
+    fs.mkdirSync(path.dirname(path.join(source, relative)), { recursive: true });
+    fs.copyFileSync(path.join(root, relative), path.join(source, relative));
+  }
+  fs.copyFileSync(prebuiltRealAsi, path.join(source, 'LeonidaRadio.asi'));
+  fs.mkdirSync(path.join(source, 'extras'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'extras', 'probe.txt'), 'manifest probe\n');
+  const probe = JSON.parse(JSON.stringify(manifest));
+  probe.archive.filename = 'probe-manifest.zip';
+  probe.companion = 'Probe';
+  probe.files = { 'docs/probe.txt': 'extras/probe.txt' };
+  probe.directories = ['empty-a', 'nested/empty-b'];
+  probe.licenses = [];
+  fs.writeFileSync(path.join(source, 'packaging', 'manifest.json'), `${JSON.stringify(probe, null, 2)}\n`);
+  const build = path.join(dir, 'build');
+  const configure = run(cmake, [
+    '-S', path.join(source, 'packaging'), '-B', build,
+    `-DLEONIDARADIO_PRODUCTION_ASI=${path.join(source, 'LeonidaRadio.asi').replaceAll('\\', '/')}`,
+  ]);
+  assert.equal(configure.status, 0, configure.stderr || configure.stdout);
+  const built = run(cmake, ['--build', build, '--target', 'package']);
+  assert.equal(built.status, 0, built.stderr || built.stdout);
+  const archive = path.join(build, 'dist', probe.archive.filename);
+  assert.ok(fs.existsSync(archive), archive);
+  const extracted = extract(archive, path.join(dir, 'extracted'));
+  assert.deepEqual(treePaths(extracted.target), {
+    files: ['LeonidaRadio.asi', 'Probe/docs/probe.txt'],
+    directories: ['Probe', 'Probe/docs', 'Probe/empty-a', 'Probe/nested', 'Probe/nested/empty-b'],
+  });
+  assert.equal(shaAbsolute(path.join(extracted.target, 'LeonidaRadio.asi')), shaAbsolute(prebuiltRealAsi));
+  const projectFiles = fs.readdirSync(build, { recursive: true })
+    .map(name => path.join(build, String(name)))
+    .filter(file => path.basename(file) === 'package.vcxproj' || path.basename(file) === 'build.make');
+  assert.ok(projectFiles.length > 0, 'generated package project or makefile');
+  const gen = projectFiles.map(file => fs.readFileSync(file, 'utf8')).join('\n');
+  for (const dependency of [
+    'LeonidaRadio.asi', 'manifest.json', 'make_package.py', 'extras/probe.txt',
+  ]) assert.ok(gen.replaceAll('\\', '/').includes(dependency), `package target dependency: ${dependency}`);
+});
+
+test('invalid ASI is rejected at configuration or packaging with diagnostics and no archive residue', () => {
+  const dir = cleanDirectory(path.join(scratch, 'invalid-asi-contract'));
+  const wrongInput = path.join(dir, 'input', manifest.executable);
+  fs.mkdirSync(path.dirname(wrongInput), { recursive: true });
+  fs.writeFileSync(wrongInput, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(254)]));
+  const build = path.join(dir, 'build');
+  const dist = path.join(build, 'dist');
+  const configure = run(cmake, [
+    '-S', 'packaging', '-B', build,
+    `-DLEONIDARADIO_PRODUCTION_ASI=${wrongInput.replaceAll('\\', '/')}`,
+  ]);
+  if (configure.status !== 0) {
+    assertRejectedWithDiagnostics(configure, [dir]);
+    return;
+  }
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, manifest.archive.filename), 'stale archive from an earlier run');
+  fs.writeFileSync(path.join(dist, `${manifest.archive.filename}.old.partial`), 'stale partial from an earlier run');
+  const rejected = run(cmake, ['--build', build, '--target', 'package'], { timeout: 180000 });
+  assertRejectedWithDiagnostics(rejected, [dist]);
+});
+
+test('packaging rejects an incomplete stage without writing an archive', () => {
   const dir = cleanDirectory(path.join(scratch, 'invalid-dll'));
   const result = run(cmake, [
     'packaging/make_package.py', '--manifest', 'packaging/manifest.json',
     '--stage', dir, '--output', path.join(dir, manifest.archive.filename),
     '--source-root', '.', '--asi-source', path.join(dir, manifest.executable),
   ]);
-  assert.notEqual(result.status, 0);
+  assertRejectedWithDiagnostics(result, [dir]);
   assert.equal(fs.existsSync(path.join(dir, manifest.archive.filename)), false);
 });
 
 test('two clean real production builds package byte-identically, extract into empty dirs, and read relative to their root',
   { skip: process.env.LEONIDARADIO_PACKAGE_ACCEPTANCE !== '1' && 'requires integrated production root CMake containing #2' }, () => {
+    resolveAcceptanceInputs();
     assert.ok(fs.existsSync(path.join(root, 'CMakeLists.txt')), 'cannot run formal ASI packaging acceptance before #2 is merged into this worktree');
     cleanDirectory(acceptanceRoot);
     const built = [];

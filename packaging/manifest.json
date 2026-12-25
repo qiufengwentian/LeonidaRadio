@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "LeonidaRadio",
   "version": "0.1.0",
   "archive": {
@@ -38,14 +38,12 @@
     {
       "component": "Maple Mono CN Regular",
       "identifier": "OFL-1.1",
-      "source": "demos/hud/LICENSE.txt",
-      "installed": "fonts/LICENSE.txt"
+      "asset": "fonts/LICENSE.txt"
     },
     {
       "component": "LeonidaRadio",
       "identifier": "GPL-3.0-only",
-      "source": "LICENSE",
-      "installed": "licenses/LeonidaRadio-GPL-3.0.txt"
+      "asset": "licenses/LeonidaRadio-GPL-3.0.txt"
     }
   ]
 }
