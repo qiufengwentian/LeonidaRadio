@@ -1,5 +1,6 @@
 #include "leonidaradio/hud/font.hpp"
 #include "leonidaradio/hud/layout.hpp"
+#include "leonidaradio/hud/overlay.hpp"
 #include "leonidaradio/hud/render.hpp"
 
 #include <d2d1.h>
@@ -470,6 +471,120 @@ void test_font_size_and_spacing_change_the_native_pixels() {
     CHECK(tight_plain_box.max_y - tight_plain_box.min_y == normal_plain_box.max_y - normal_plain_box.min_y);
 }
 
+leonidaradio::hud::HudScene radio_sample(
+    const std::filesystem::path& font_path,
+    std::vector<leonidaradio::hud::HudLineSpec> lines) {
+    leonidaradio::hud::HudScene scene;
+    scene.font_path = font_path.wstring();
+    scene.style = leonidaradio::hud::HudSceneStyle::radio_caption;
+    scene.lines = std::move(lines);
+    return scene;
+}
+
+void test_radio_caption_scene_paints_the_demo_caption_box_through_the_normal_entry() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    const char* root = std::getenv("LEONIDARADIO_SOURCE_DIR");
+    const auto font_file = std::filesystem::path(root != nullptr ? root : ".") /
+                           "demos" / "hud" / "Maple.ttf";
+    const auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    const auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto scene = radio_sample(font_file, {
+        {.text = L"把车窗摇下来吧，让海风陪你走完这一段。",
+         .design_font_size = 25.0,
+         // Demo 1080p: caption top 867.25 + padding 15 + speaker 16 +
+         // margin 11 + half-leading 2.875 + Maple ascent 25.5.
+         .design_baseline_y = 937.625,
+         .color = 0xFFFFFEF5u,
+         .opacity = 1.0},
+    });
+    const auto frame = renderer->render_scene_offscreen(
+        *cache, scene, 1920, 1080, output_dir() / "radio-scene.pbgra.png");
+    CHECK(!frame.premultiplied_bgra.empty());
+    CHECK(analyze(frame).premultiplied_violations == 0);
+    // Demo measurement at 1920x1080: .radio-caption spans x 658.844..1261.141
+    // and y 867.250..969.000 (602.297 by 101.750).
+    std::uint32_t min_x = 1920, max_x = 0, min_y = 1080, max_y = 0;
+    for (std::uint32_t y = 0; y < 1080; ++y) {
+        for (std::uint32_t x = 0; x < 1920; ++x) {
+            if (alpha_at(frame, x, y) == 0) {
+                continue;
+            }
+            min_x = std::min(min_x, x);
+            max_x = std::max(max_x, x);
+            min_y = std::min(min_y, y);
+            max_y = std::max(max_y, y);
+        }
+    }
+    std::fprintf(stderr, "radio scene alpha bounds: x=%u..%u y=%u..%u\n",
+        min_x, max_x, min_y, max_y);
+    CHECK(min_y >= 866u && min_y <= 868u);
+    CHECK(max_y >= 968u && max_y <= 970u);
+    // Native outlines are ~1.5% narrower than Chrome's measured Han spans;
+    // the Demo box is 602.297px wide, so allow that font-engine difference.
+    CHECK(min_x >= 662u && min_x <= 666u);
+    CHECK(max_x >= 1253u && max_x <= 1258u);
+}
+
+void test_radio_caption_second_line_shadows_keep_their_own_opacity() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    const auto font_file = std::filesystem::path(
+        std::getenv("LEONIDARADIO_SOURCE_DIR") != nullptr
+            ? std::getenv("LEONIDARADIO_SOURCE_DIR") : ".") /
+        "demos" / "hud" / "Maple.ttf";
+    const auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    const auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    auto scene = radio_sample(font_file, {
+        {.text = L"海", .design_font_size = 25.0, .design_baseline_y = 904.734,
+         .color = 0xFFFFFEF5u, .opacity = 1.0},
+        {.text = L"Roll your window down. Let the sea breeze take you home.",
+         .design_font_size = 18.0, .design_baseline_y = 940.539,
+         .color = 0xFFE8E7DFu, .opacity = 0.78},
+    });
+    const auto visible = renderer->render_scene_offscreen(*cache, scene, 1920, 1080);
+    CHECK(!visible.premultiplied_bgra.empty());
+    scene.lines[1].color = 0x00000000u;
+    const auto translucent_mask = renderer->render_scene_offscreen(*cache, scene, 1920, 1080);
+    scene.lines[1].opacity = 1.0;
+    const auto opaque_mask = renderer->render_scene_offscreen(*cache, scene, 1920, 1080);
+    CHECK(visible.premultiplied_bgra.size() == opaque_mask.premultiplied_bgra.size());
+    CHECK(translucent_mask.premultiplied_bgra.size() == opaque_mask.premultiplied_bgra.size());
+    int max_delta = 0;
+    std::uint64_t differing_pixels = 0;
+    std::uint64_t shadow_only_pixels = 0;
+    for (std::size_t index = 0; index < opaque_mask.premultiplied_bgra.size(); index += 4) {
+        const bool differs = std::abs(
+            static_cast<int>(translucent_mask.premultiplied_bgra[index + 3]) -
+            static_cast<int>(opaque_mask.premultiplied_bgra[index + 3])) > 0;
+        if (differs) {
+            ++differing_pixels;
+        }
+        for (std::size_t channel = 0; channel < 4; ++channel) {
+            max_delta = std::max(max_delta, std::abs(
+                static_cast<int>(translucent_mask.premultiplied_bgra[index + channel]) -
+                static_cast<int>(opaque_mask.premultiplied_bgra[index + channel])));
+        }
+        const std::uint32_t y = static_cast<std::uint32_t>(index / 4) / 1920u;
+        if (y > 945u && opaque_mask.premultiplied_bgra[index + 3] != 0) {
+            ++shadow_only_pixels;
+        }
+    }
+    std::fprintf(stderr,
+        "second-line opacity: shadow pixels below baseline=%llu translucent-vs-opaque differing=%llu max_delta=%d\n",
+        static_cast<unsigned long long>(shadow_only_pixels),
+        static_cast<unsigned long long>(differing_pixels), max_delta);
+    CHECK(shadow_only_pixels > 100u);
+    CHECK(visible.premultiplied_bgra != translucent_mask.premultiplied_bgra);
+    CHECK(max_delta <= 1);
+}
+
 }  // namespace
 
 int main() {
@@ -488,6 +603,8 @@ int main() {
     test_rejected_shadow_properties_fall_back_to_readable_plain_text();
     test_end_draw_device_loss_preserves_target_lost_outcome();
     test_font_size_and_spacing_change_the_native_pixels();
+    test_radio_caption_scene_paints_the_demo_caption_box_through_the_normal_entry();
+    test_radio_caption_second_line_shadows_keep_their_own_opacity();
     CoUninitialize();
     if (failures != 0) {
         std::fprintf(stderr, "%d render test checks failed\n", failures);

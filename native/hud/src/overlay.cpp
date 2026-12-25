@@ -498,22 +498,6 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
         return DrawOutcome::failed;
     }
     const std::uint64_t started = now_microseconds();
-    const DesignStage stage = fit_design_stage(width, height);
-    const double scale = stage.scale;
-    std::vector<std::shared_ptr<const LineLayout>> line_layouts;
-    line_layouts.reserve(scene.lines.size());
-    for (const HudLineSpec& line : scene.lines) {
-        if (line.opacity <= 0.0 || line.text.empty()) {
-            continue;
-        }
-        line_layouts.push_back(layouts.layout_line(
-            line.text,
-            TextStyle{
-                .font_size = line.design_font_size * scale,
-                .spacing_percent = scene.spacing_percent,
-                .minimum_gap_em = 0.02,
-                .text_color = line.color}));
-    }
 
     ComPtr<IDXGISurface> dxgi_surface;
     POINT update_offset{};
@@ -539,114 +523,16 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
     }
     graphics.d2d_context->SetTarget(bitmap.Get());
     graphics.d2d_context->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    const RenderOutcome clear_outcome = renderer.clear_target(graphics.d2d_context.Get());
-    if (clear_outcome != RenderOutcome::ok) {
-        graphics.d2d_context->SetTarget(nullptr);
-        bitmap.Reset();
-        dxgi_surface.Reset();
-        graphics.surface->EndDraw();
-        return clear_outcome == RenderOutcome::target_lost
-            ? DrawOutcome::target_lost : DrawOutcome::failed;
-    }
-    bool drew_any = false;
-    TextShadowStyle shadow;
-    shadow.design_scale = scale;
-    RadioCaptionBackdrop backdrop;
-    if (scene.style == HudSceneStyle::radio_caption) {
-        shadow.offset_x = 0.0;
-        shadow.offset_y = 2.0;
-        shadow.blur_sigma = 2.0;
-        shadow.color = 0xFF000000u;
-        shadow.second_enabled = true;
-        shadow.second_offset_x = 0.0;
-        shadow.second_offset_y = 0.0;
-        shadow.second_blur_sigma = 7.5;
-        shadow.second_color = 0x99000000u;
-        // The Demo centers the radial background on the real text block and
-        // extends it by `.radio-caption` padding: 15px 37px 21px. LineLayout
-        // reports the measured vertical ink bounds; text starts at the
-        // centered origin and extends by its laid-out width.
-        double text_left = std::numeric_limits<double>::infinity();
-        double text_top = std::numeric_limits<double>::infinity();
-        double text_right = -std::numeric_limits<double>::infinity();
-        double text_bottom = -std::numeric_limits<double>::infinity();
-        std::size_t candidate = 0;
-        for (const HudLineSpec& line : scene.lines) {
-            if (line.opacity <= 0.0 || line.text.empty()) {
-                continue;
-            }
-            const std::shared_ptr<const LineLayout>& line_layout = line_layouts[candidate++];
-            if (line_layout == nullptr) {
-                continue;
-            }
-            const double origin_x =
-                stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
-            const double origin_y = stage.offset_y + line.design_baseline_y * scale;
-            text_left = std::min(text_left, origin_x);
-            text_top = std::min(text_top, origin_y + line_layout->top);
-            text_right = std::max(text_right, origin_x + line_layout->width);
-            text_bottom = std::max(text_bottom, origin_y + line_layout->bottom);
-        }
-        if (std::isfinite(text_left) && std::isfinite(text_top) &&
-            std::isfinite(text_right) && std::isfinite(text_bottom)) {
-            backdrop.left = text_left - 37.0 * scale;
-            backdrop.top = text_top - 15.0 * scale;
-            backdrop.right = text_right + 37.0 * scale;
-            backdrop.bottom = text_bottom + 21.0 * scale;
-            const RenderOutcome backdrop_outcome = renderer.draw_radio_caption_backdrop(
-                graphics.d2d_context.Get(), backdrop);
-            if (backdrop_outcome != RenderOutcome::ok) {
-                graphics.d2d_context->SetTarget(nullptr);
-                bitmap.Reset();
-                dxgi_surface.Reset();
-                (void)graphics.surface->EndDraw();
-                return backdrop_outcome == RenderOutcome::target_lost
-                    ? DrawOutcome::target_lost : DrawOutcome::failed;
-            }
-        }
-    }
-    std::size_t layout_index = 0;
-    for (std::size_t index = 0; index < scene.lines.size(); ++index) {
-        const HudLineSpec& line = scene.lines[index];
-        if (line.opacity <= 0.0 || line.text.empty()) {
-            continue;
-        }
-        const std::shared_ptr<const LineLayout>& line_layout = line_layouts[layout_index++];
-        if (line_layout == nullptr) {
-            continue;
-        }
-        const double origin_x =
-            stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
-        const double origin_y = stage.offset_y + line.design_baseline_y * scale;
-        const RenderOutcome draw_outcome = renderer.draw_glyph_runs(
-            graphics.d2d_context.Get(),
-            *line_layout,
-            origin_x,
-            origin_y,
-            line.color,
-            line.opacity,
-            shadow);
-        if (draw_outcome != RenderOutcome::ok) {
-            graphics.d2d_context->SetTarget(nullptr);
-            bitmap.Reset();
-            dxgi_surface.Reset();
-            (void)graphics.surface->EndDraw();
-            return draw_outcome == RenderOutcome::target_lost
-                ? DrawOutcome::target_lost : DrawOutcome::failed;
-        }
-        drew_any = true;
-    }
-    if (!drew_any) {
-        graphics.d2d_context->SetTarget(nullptr);
-        bitmap.Reset();
-        dxgi_surface.Reset();
-        graphics.surface->EndDraw();
-        return DrawOutcome::failed;
-    }
+    const RenderOutcome draw_outcome = renderer.draw_scene(
+        graphics.d2d_context.Get(), layouts, scene, width, height);
     graphics.d2d_context->SetTarget(nullptr);
     bitmap.Reset();
     dxgi_surface.Reset();
     const HRESULT surface_result = graphics.surface->EndDraw();
+    if (draw_outcome != RenderOutcome::ok) {
+        return draw_outcome == RenderOutcome::target_lost
+            ? DrawOutcome::target_lost : DrawOutcome::failed;
+    }
     if (surface_result == D2DERR_RECREATE_TARGET) {
         return DrawOutcome::target_lost;
     }
