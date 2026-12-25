@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@ using leonidaradio::resources::SubtitlePack;
 using leonidaradio::timeline::PlaybackSnapshot;
 using leonidaradio::timeline::TimelineHiddenReason;
 using leonidaradio::timeline::TimelineQueryPort;
+using leonidaradio::timeline::TimelinePresentationObservation;
 using leonidaradio::timeline::TimelineRuntime;
 using leonidaradio::timeline::TimelineScenePort;
 using leonidaradio::timeline::TimelineStartError;
@@ -103,29 +105,89 @@ std::filesystem::path create_original_dialogue_pack() {
         "'host','original_bus_c003',1);"
         "INSERT INTO subtitle_cue VALUES("
         "'original_night_bus_01',5.0,6.0,"
-        "'One moment please.','','host','original_bus_c004',1);");
+        "'One moment please.','','host','original_bus_c004',1);"
+        "INSERT INTO subtitle_cue VALUES("
+        "'original_night_bus_01',7.0,8.0,"
+        "'Unsupported glyph probe.','가','host','original_bus_c005',1);");
     sqlite3_close(database);
     return path;
 }
 
 struct SceneRecorder {
-    mutable std::mutex mutex;
-    std::vector<HudScene> scenes;
-    bool accept = true;
+    struct SharedState {
+        mutable std::mutex mutex;
+        std::vector<HudScene> scenes;
+        bool accept = true;
+        std::function<bool(const HudScene&)> intercept;
+        TimelinePresentationObservation configured{true, false, false, false};
+        TimelinePresentationObservation observation{true, false, false, false};
+    };
+    std::shared_ptr<SharedState> shared = std::make_shared<SharedState>();
+    std::mutex& mutex = shared->mutex;
+    std::vector<HudScene>& scenes = shared->scenes;
+    bool& accept = shared->accept;
+    std::function<bool(const HudScene&)>& intercept = shared->intercept;
+    TimelinePresentationObservation& observation = shared->configured;
 
     TimelineScenePort port() {
+        std::shared_ptr<SharedState> state = shared;
         TimelineScenePort scene_port;
-        scene_port.publish = [this](const HudScene& scene) {
-            std::lock_guard lock(mutex);
-            scenes.push_back(scene);
-            return accept;
+        scene_port.publish = [state](const HudScene& scene) {
+            std::lock_guard lock(state->mutex);
+            state->scenes.push_back(scene);
+            if (state->intercept) {
+                const bool accepted = state->intercept(scene);
+                if (accepted) {
+                    state->observation = !scene.visible
+                        ? TimelinePresentationObservation{true, false, false, false}
+                        : state->configured.observed
+                            ? state->configured
+                            : TimelinePresentationObservation{false, false, false, false};
+                }
+                return accepted;
+            }
+            if (!state->accept) return false;
+            state->observation = !scene.visible
+                ? TimelinePresentationObservation{true, false, false, false}
+                : state->configured.observed
+                    ? state->configured
+                    : TimelinePresentationObservation{false, false, false, false};
+            return true;
+        };
+        scene_port.observe = [state]() {
+            std::lock_guard lock(state->mutex);
+            return state->observation;
         };
         return scene_port;
     }
 
+    void present_visible(bool visible = true) {
+        std::lock_guard lock(shared->mutex);
+        shared->configured = TimelinePresentationObservation{true, visible, false, false};
+        shared->observation = shared->configured;
+    }
+
+    void present_missing_glyph() {
+        std::lock_guard lock(shared->mutex);
+        shared->configured = TimelinePresentationObservation{true, false, true, true};
+        shared->observation = shared->configured;
+    }
+
+    void present_unavailable() {
+        std::lock_guard lock(shared->mutex);
+        shared->configured = TimelinePresentationObservation{true, false, false, true};
+        shared->observation = shared->configured;
+    }
+
+    void present_pending() {
+        std::lock_guard lock(shared->mutex);
+        shared->configured = TimelinePresentationObservation{false, false, false, false};
+        shared->observation = shared->configured;
+    }
+
     HudScene latest() const {
-        std::lock_guard lock(mutex);
-        return scenes.empty() ? HudScene{} : scenes.back();
+        std::lock_guard lock(shared->mutex);
+        return shared->scenes.empty() ? HudScene{} : shared->scenes.back();
     }
 };
 
@@ -229,16 +291,23 @@ std::unique_ptr<TimelineRuntime> start_runtime(
 
 void apply_and_expect(
     TimelineRuntime& runtime,
+    SceneRecorder& recorder,
     const PlaybackSnapshot& snapshot,
     bool visible,
     const std::wstring& text,
     TimelineHiddenReason reason,
     const std::string& label) {
     runtime.submit_playback(snapshot);
-    expect(runtime.wait_until_applied(2000), label + ": runtime settles");
+    const bool settled = runtime.wait_until_settled(2000);
+    if (settled) {
+        recorder.present_visible(visible);
+    }
+    expect(settled, label + ": runtime settles");
+    expect(runtime.wait_until_presented(500), label + ": presentation is observed");
     const TimelineStatus status = runtime.status();
-    expect(status.applied_generation == status.generation,
-           label + ": latest generation is applied");
+    expect(status.applied_generation == status.generation, label + ": latest accepted generation matches");
+    expect(status.presented_generation == status.generation,
+           label + ": latest generation is observed");
     expect(status.showing() == visible, label + ": visibility matches");
     expect(status.hidden_reason == reason, label + ": hidden reason matches");
     const HudScene scene = runtime.current_scene();
@@ -276,37 +345,37 @@ void test_controlled_clock_enters_switches_at_adjacent_boundary_and_clears_gap()
     const std::string revision = "original-dialogue-v1";
 
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 0, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "cue start at 0 ms");
 
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 1249, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "just before adjacent boundary");
 
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 1250, true},
         true, L"请保持过道畅通。", TimelineHiddenReason::none,
         "adjacent cue start at 1250 ms");
 
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 2500, true},
         false, {}, TimelineHiddenReason::no_cue,
         "exclusive cue end at 2500 ms");
 
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 2750, true},
         false, {}, TimelineHiddenReason::no_cue,
         "middle of gap clears");
 
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 3000, true},
         true, L"下一站是旧码头。", TimelineHiddenReason::none,
         "next cue after gap at 3000 ms");
@@ -332,51 +401,51 @@ void test_jump_invalid_playback_and_wrong_identity_clear_stale_caption() {
     const std::string revision = "original-dialogue-v1";
 
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 3400, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 3400, true},
         true, L"下一站是旧码头。", TimelineHiddenReason::none,
         "jump into third cue");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 1000, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 1000, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "jump back into first cue");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 1300, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 1300, true},
         true, L"请保持过道畅通。", TimelineHiddenReason::none,
         "jump into adjacent second cue");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 1300, false},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 1300, false},
         false, {}, TimelineHiddenReason::not_playing,
         "paused playback clears previous line");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 1300, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 1300, true},
         true, L"请保持过道畅通。", TimelineHiddenReason::none,
         "resume at current position restores line");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, "other-audio-revision", 1300, true},
+        *runtime, recorder, PlaybackSnapshot{track, "other-audio-revision", 1300, true},
         false, {}, TimelineHiddenReason::revision_mismatch,
         "wrong audio revision hides subtitle");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, "", 1300, true},
+        *runtime, recorder, PlaybackSnapshot{track, "", 1300, true},
         false, {}, TimelineHiddenReason::missing_mapping,
         "missing revision mapping hides subtitle");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"", revision, 1300, true},
+        *runtime, recorder, PlaybackSnapshot{"", revision, 1300, true},
         false, {}, TimelineHiddenReason::missing_mapping,
         "missing track mapping hides subtitle");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"unmapped_original_track", revision, 1300, true},
+        *runtime, recorder, PlaybackSnapshot{"unmapped_original_track", revision, 1300, true},
         false, {}, TimelineHiddenReason::no_cue,
         "unknown track has no mapped subtitle");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, -1, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, -1, true},
         false, {}, TimelineHiddenReason::invalid_position,
         "negative playback position hides subtitle");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 5500, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 5500, true},
         false, {}, TimelineHiddenReason::no_display_text,
         "untranslated source is hidden in default translated mode");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{track, revision, 4000, true},
+        *runtime, recorder, PlaybackSnapshot{track, revision, 4000, true},
         true, L"下一站是旧码头。", TimelineHiddenReason::none,
         "valid playback recovers after invalid states");
 }
@@ -429,6 +498,7 @@ void test_late_old_query_cannot_overwrite_new_playback() {
         return result;
     };
     SceneRecorder recorder;
+    recorder.present_visible(true);
     std::unique_ptr<TimelineRuntime> runtime;
     expect(TimelineRuntime::start(
                ExpectedIdentity{"radio", "original-dialogue-v1"},
@@ -458,6 +528,7 @@ void test_late_old_query_cannot_overwrite_new_playback() {
     }
     gate.notify_all();
     expect(runtime->wait_until_applied(2000), "new playback applies after late old query returns");
+    expect(runtime->wait_until_presented(500), "new playback presentation is observed");
     const TimelineStatus status = runtime->status();
     expect(status.showing(), "new playback remains visible");
     expect(status.cue_id == "late_new_c001", "status reports only new cue identity");
@@ -481,6 +552,8 @@ void test_late_old_query_cannot_overwrite_new_playback() {
     expect(query_thread_differs.load(std::memory_order_relaxed) >= 2 ||
                !recorder.scenes.empty(),
            "queries run through injected background port");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "late-query runtime stops cleanly");
 }
 
 void test_query_error_and_scene_rejection_clear_then_recover() {
@@ -512,6 +585,7 @@ void test_query_error_and_scene_rejection_clear_then_recover() {
         return result;
     };
     SceneRecorder recorder;
+    recorder.present_visible(true);
     std::unique_ptr<TimelineRuntime> runtime;
     expect(TimelineRuntime::start(
                ExpectedIdentity{"radio", "original-dialogue-v1"},
@@ -525,23 +599,23 @@ void test_query_error_and_scene_rejection_clear_then_recover() {
     }
     const std::string revision = "original-dialogue-v1";
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"original_night_bus_01", revision, 100, true},
+        *runtime, recorder, PlaybackSnapshot{"original_night_bus_01", revision, 100, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "baseline caption before backend failures");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"forced_error", revision, 100, true},
+        *runtime, recorder, PlaybackSnapshot{"forced_error", revision, 100, true},
         false, {}, TimelineHiddenReason::query_failed,
         "query failure clears prior cue");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"forced_throw", revision, 100, true},
+        *runtime, recorder, PlaybackSnapshot{"forced_throw", revision, 100, true},
         false, {}, TimelineHiddenReason::query_failed,
         "query exception clears prior cue without terminating runtime");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"forced_revision", revision, 100, true},
+        *runtime, recorder, PlaybackSnapshot{"forced_revision", revision, 100, true},
         false, {}, TimelineHiddenReason::revision_mismatch,
         "resource revision rejection clears prior cue");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"original_night_bus_01", revision, 100, true},
+        *runtime, recorder, PlaybackSnapshot{"original_night_bus_01", revision, 100, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "valid query recovers after failures");
 
@@ -551,20 +625,20 @@ void test_query_error_and_scene_rejection_clear_then_recover() {
     }
     runtime->submit_playback(
         PlaybackSnapshot{"original_night_bus_01", revision, 1300, true});
-    expect(runtime->wait_until_applied(2000), "rejected scene update settles");
+    expect(runtime->wait_until_settled(2000), "rejected scene update settles");
     const TimelineStatus rejected = runtime->status();
     expect(!rejected.showing() &&
                rejected.hidden_reason == TimelineHiddenReason::scene_rejected,
            "HUD scene rejection reports hidden state");
-    expect(!runtime->current_scene().visible && runtime->current_scene().lines.empty(),
-           "HUD scene rejection does not claim stale caption remains current");
+    expect(runtime->current_scene().visible,
+           "permanently rejected HUD scene is not falsely reported as cleared");
 
     {
         std::lock_guard lock(recorder.mutex);
         recorder.accept = true;
     }
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"original_night_bus_01", revision, 1300, true},
+        *runtime, recorder, PlaybackSnapshot{"original_night_bus_01", revision, 1300, true},
         true, L"请保持过道畅通。", TimelineHiddenReason::none,
         "valid playback recovers after scene rejection");
 }
@@ -610,7 +684,7 @@ void test_normal_startup_clears_first_screen_and_reports_awaiting_playback() {
                initial.spacing_percent == template_scene.spacing_percent,
            "startup keeps HUD font identity while clearing sample lines");
     apply_and_expect(
-        *runtime, PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 0, true},
+        *runtime, recorder, PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 0, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "controlled input after startup shows only fixture translation");
 }
@@ -633,11 +707,12 @@ void test_real_hud_scene_update_accepts_cleared_startup_and_translated_caption()
     wait_for_hud([&]() { return GetForegroundWindow() == host.hwnd; }, 1200);
     leonidaradio::hud::HudOverlayOptions options;
     options.target_window = host.hwnd;
-    std::unique_ptr<HudOverlay> overlay;
-    const auto started = HudOverlay::start(template_scene, options, overlay, 5000);
-    if (started != leonidaradio::hud::OverlayError::none || !overlay) {
+    std::unique_ptr<HudOverlay> overlay_unique;
+    const auto started = HudOverlay::start(template_scene, options, overlay_unique, 5000);
+    if (started != leonidaradio::hud::OverlayError::none || !overlay_unique) {
         return;
     }
+    std::shared_ptr<HudOverlay> overlay(std::move(overlay_unique));
     const bool startup_hidden = wait_for_hud([&]() {
         const auto diagnostics = overlay->diagnostics();
         return diagnostics.running && !diagnostics.visible && diagnostics.commit_count == 0;
@@ -657,10 +732,12 @@ void test_real_hud_scene_update_accepts_cleared_startup_and_translated_caption()
         return;
     }
     std::unique_ptr<TimelineRuntime> runtime;
+    auto pack_owner = std::make_shared<SubtitlePack>(std::move(*pack));
+    pack.reset();
     const auto runtime_started = TimelineRuntime::start(
         ExpectedIdentity{"radio", "original-dialogue-v1"},
-        *pack,
-        *overlay,
+        pack_owner,
+        overlay,
         template_scene,
         runtime);
     expect(runtime_started == TimelineStartError::none,
@@ -682,6 +759,7 @@ void test_real_hud_scene_update_accepts_cleared_startup_and_translated_caption()
     expect(overlay->diagnostics().last_error.empty(),
            "real HudOverlay reports no font or scene error for translated caption");
     runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "real runtime stop clears the HUD scene");
     runtime.reset();
     overlay->request_stop();
     expect(overlay->wait_until_exited(5000), "real HudOverlay stops cleanly after timeline run");
@@ -805,32 +883,33 @@ void test_optional_real_release_pack_readonly_drives_known_timeline() {
     const std::string track = "audio_1141e8000_00000000_0e490b1d";
     const std::string revision = expected.audio_revision;
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 0, true},
         false, {}, TimelineHiddenReason::no_cue,
         "real pack before first cue start is empty");
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 720, true},
         true, L"从非洲故土一路来到罪恶城，非洲乐行。",
         TimelineHiddenReason::none,
         "real pack cue start at 720 ms displays published translation");
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 5040, true},
         false, {}, TimelineHiddenReason::no_cue,
         "real pack inclusive/exclusive boundary at 5040 ms clears first cue");
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{track, revision, 5840, true},
         true, L"这里是非洲乐行FM。", TimelineHiddenReason::none,
         "real pack adjacent later cue at 5840 ms switches text");
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{"definitely-unmapped-real-track", revision, 8000, true},
         false, {}, TimelineHiddenReason::no_cue,
         "real pack unknown track clears previous caption");
     runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "stop clears the final HUD scene");
     runtime.reset();
     expect(std::filesystem::last_write_time(pack_path) == before_write &&
                std::filesystem::file_size(pack_path) == before_size,
@@ -877,6 +956,8 @@ void test_rapid_controllable_updates_never_expose_stale_cue() {
         runtime->submit_playback(snapshot);
     }
     expect(runtime->wait_until_applied(2500), "stress final update applies");
+    recorder.present_visible(true);
+    expect(runtime->wait_until_presented(500), "stress final scene is observed");
     const TimelineStatus status = runtime->status();
     expect(status.showing() && status.cue_id == "original_bus_c003",
            "stress state reports final cue only");
@@ -918,11 +999,12 @@ void test_stop_hides_rendered_caption_and_reports_stopped() {
         return;
     }
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 0, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "caption shown before stop");
     runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "stop finishes after rendering the caption");
     const TimelineStatus stopped = runtime->status();
     expect(stopped.hidden_reason == TimelineHiddenReason::stopped,
            "stop reports explicit stopped status");
@@ -951,25 +1033,737 @@ void test_explicit_no_playback_clears_previous_caption() {
         return;
     }
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 0, true},
         true, L"港口接驳车正在上客。", TimelineHiddenReason::none,
         "caption shown before player turns radio off");
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{"", "original-dialogue-v1", 0, false},
         false, {}, TimelineHiddenReason::not_playing,
         "explicit no-playback state clears previous caption");
     apply_and_expect(
-        *runtime,
+        *runtime, recorder,
         PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 1300, true},
         true, L"请保持过道畅通。", TimelineHiddenReason::none,
         "next confirmed playback recovers after no-playback");
 }
 
+void test_pending_scene_is_not_reported_visible() {
+    const std::filesystem::path database = create_original_dialogue_pack();
+    std::optional<SubtitlePack> pack;
+    expect(SubtitlePack::open(
+               database,
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               pack) == leonidaradio::resources::ResourceError::none,
+           "pending observation fixture opens");
+    if (!pack.has_value()) return;
+    SceneRecorder recorder;
+    recorder.present_pending();
+    std::unique_ptr<TimelineRuntime> runtime = start_runtime(*pack, recorder);
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 0, true});
+    expect(runtime->wait_until_settled(2000), "queued scene settles");
+    const TimelineStatus queued = runtime->status();
+    expect(!queued.showing() && queued.hidden_reason == TimelineHiddenReason::none &&
+               !queued.presentation_observed,
+           "queued scene without frame confirmation is not reported visible");
+    expect(!runtime->wait_until_presented(80),
+           "queued scene does not fabricate a presentation observation");
+    recorder.present_visible(true);
+    expect(runtime->wait_until_presented(500),
+           "presented scene is confirmed once the observer reports a frame");
+    const TimelineStatus visible = runtime->status();
+    expect(visible.showing() && visible.presentation_observed && visible.presented_visible,
+           "visible scene is reported only after frame confirmation");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "pending fixture stop clears");
+}
+
+void test_missing_glyph_and_unavailable_presentation_are_reported() {
+    const std::filesystem::path database = create_original_dialogue_pack();
+    std::optional<SubtitlePack> pack;
+    expect(SubtitlePack::open(
+               database,
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               pack) == leonidaradio::resources::ResourceError::none,
+           "presentation failure fixture opens");
+    if (!pack.has_value()) return;
+    SceneRecorder recorder;
+    std::unique_ptr<TimelineRuntime> runtime = start_runtime(*pack, recorder);
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 0, true});
+    expect(runtime->wait_until_settled(2000), "visible baseline settles");
+    recorder.present_missing_glyph();
+    expect(runtime->wait_until_presented(500), "glyph failure is observed");
+    expect(!runtime->status().showing() &&
+               runtime->status().hidden_reason == TimelineHiddenReason::missing_glyph,
+           "missing glyph is reported instead of claiming visible caption");
+    recorder.present_unavailable();
+    runtime->submit_playback(
+        PlaybackSnapshot{"original_night_bus_01", "original-dialogue-v1", 1250, true});
+    expect(runtime->wait_until_settled(2000), "unavailable baseline settles");
+    expect(runtime->wait_until_presented(500), "unavailable presentation is observed");
+    expect(!runtime->status().showing() &&
+               runtime->status().hidden_reason == TimelineHiddenReason::presentation_unavailable,
+           "unavailable presentation is reported instead of claiming visible caption");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "presentation failure fixture stops");
+}
+
+void test_six_column_pack_without_identity_is_not_reported_showing() {
+    std::optional<SubtitlePack> pack;
+    const auto fixture = std::filesystem::path(LEONIDARADIO_SOURCE_DIR) / "native" /
+                         "resources" / "tests" / "fixtures" /
+                         "official_demo_six_column.sqlite";
+    expect(SubtitlePack::open(
+               fixture,
+               ExpectedIdentity{"radio", "demo-audio-rev-v1"},
+               pack) == leonidaradio::resources::ResourceError::none,
+           "official six-column pack opens for identity regression");
+    if (!pack.has_value()) return;
+    TimelineQueryPort query;
+    query.query_at_seconds = [&pack](const std::string& audio_id, double seconds) {
+        leonidaradio::resources::QueryResult result;
+        (void)pack->query_at_time(audio_id, seconds, result);
+        return result;
+    };
+    SceneRecorder recorder;
+    recorder.present_visible(true);
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "demo-audio-rev-v1"},
+               std::move(query),
+               recorder.port(),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "six-column runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"fictional_demo_radio_01", "demo-audio-rev-v1", 0, true});
+    expect(runtime->wait_until_settled(2000), "six-column lookup settles");
+    const TimelineStatus status = runtime->status();
+    expect(status.hidden_reason == TimelineHiddenReason::missing_mapping,
+           "six-column missing cue identity reports missing mapping");
+    expect(!status.showing(), "six-column time match without cue_id is hidden");
+    expect(!runtime->current_scene().visible,
+           "six-column time match without identity publishes no visible text");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "six-column runtime stops");
+}
+
+void test_identity_mismatch_has_its_own_hidden_reason() {
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string&, double) {
+        leonidaradio::resources::QueryResult result;
+        result.error = leonidaradio::resources::ResourceError::identity_mismatch;
+        return result;
+    };
+    SceneRecorder recorder;
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               recorder.port(),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "identity mismatch runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 0, true});
+    expect(runtime->wait_until_settled(2000), "identity mismatch settles");
+    expect(runtime->status().hidden_reason == TimelineHiddenReason::identity_mismatch,
+           "identity mismatch is distinct from missing mapping");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "identity mismatch runtime stops");
+}
+
+void test_clear_rejection_is_retried_before_reporting_applied() {
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "retryable clear", "host", "retry_c001", 1};
+        return result;
+    };
+    std::mutex mutex;
+    std::condition_variable recovered;
+    int rejected_clears = 0;
+    bool allow_clear = false;
+    bool caption_was_visible = false;
+    TimelineScenePort scenes;
+    scenes.publish = [&](const HudScene& scene) {
+        std::lock_guard lock(mutex);
+        if (scene.visible) {
+            caption_was_visible = true;
+            return true;
+        }
+        if (!caption_was_visible) return true;
+        if (allow_clear) return true;
+        ++rejected_clears;
+        recovered.notify_all();
+        return false;
+    };
+    scenes.observe = []( ) {
+        return TimelinePresentationObservation{true, true, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(scenes),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "clear-retry runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "caption shown before rejected clear");
+    expect(runtime->wait_until_presented(500), "caption presentation is observed");
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", -1, true});
+    {
+        std::unique_lock lock(mutex);
+        expect(recovered.wait_for(lock, std::chrono::seconds(2), [&]() { return rejected_clears >= 2; }),
+               "rejected clear is retried while the scene is still visible");
+        allow_clear = true;
+    }
+    runtime->submit_playback(
+        PlaybackSnapshot{"", "original-dialogue-v1", 0, false});
+    expect(runtime->wait_until_settled(2000), "runtime settles after accepted recovery");
+    expect(!runtime->status().showing(), "runtime does not report visible after rejected clear");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "clear-retry runtime stops");
+}
+
+void test_stop_is_nonblocking_during_a_blocked_query() {
+    struct BlockedQuery {
+        std::mutex mutex;
+        std::condition_variable gate;
+        bool entered = false;
+        bool release = false;
+        bool finished = false;
+    };
+    auto blocked = std::make_shared<BlockedQuery>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [blocked](const std::string& audio_id, double) {
+        std::unique_lock lock(blocked->mutex);
+        blocked->entered = true;
+        blocked->gate.notify_all();
+        blocked->gate.wait(lock, [blocked]() { return blocked->release; });
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "blocked query", "host", "blocked_c001", 1};
+        blocked->finished = true;
+        blocked->gate.notify_all();
+        return result;
+    };
+    SceneRecorder recorder;
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               recorder.port(),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "blocked-query runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 0, true});
+    {
+        std::unique_lock lock(blocked->mutex);
+        expect(blocked->gate.wait_for(lock, std::chrono::seconds(2), [blocked]() {
+                   return blocked->entered;
+               }),
+               "query blocks in background");
+    }
+    const auto start = std::chrono::steady_clock::now();
+    runtime->request_stop();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    expect(elapsed < std::chrono::milliseconds(150),
+           "request_stop does not wait for a blocked background query");
+    expect(runtime->wait_until_stopped(500),
+           "stop clears the HUD while a background query is still blocked");
+    expect(!runtime->current_scene().visible && runtime->current_scene().lines.empty(),
+           "blocked query cannot prevent the final visible caption from clearing");
+    {
+        std::lock_guard lock(blocked->mutex);
+        blocked->release = true;
+    }
+    blocked->gate.notify_all();
+    {
+        std::unique_lock lock(blocked->mutex);
+        expect(blocked->gate.wait_for(lock, std::chrono::seconds(2), [blocked]() {
+                   return blocked->finished;
+               }),
+               "blocked query returns after its gate opens");
+    }
+    runtime.reset();
+}
+
+void test_deferred_clear_survives_newer_generation_while_query_is_blocked() {
+    struct ClearState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool caption_visible = false;
+        bool retry_waiting = false;
+        bool release_retry = false;
+        bool allow_clear = false;
+        bool new_query_entered = false;
+        bool release_new_query = false;
+        bool new_query_finished = false;
+        int clear_calls = 0;
+    };
+    auto state = std::make_shared<ClearState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [state](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        if (audio_id == "first_track") {
+            result.cue = leonidaradio::resources::SubtitleCue{
+                audio_id, 0.0, 10.0, "source", "first caption", "host", "first_c001", 1};
+            return result;
+        }
+        std::unique_lock lock(state->mutex);
+        state->new_query_entered = true;
+        state->changed.notify_all();
+        state->changed.wait(lock, [state]() { return state->release_new_query; });
+        state->new_query_finished = true;
+        state->changed.notify_all();
+        return result;
+    };
+    TimelineScenePort scenes;
+    scenes.publish = [state](const HudScene& scene) {
+        std::unique_lock lock(state->mutex);
+        if (scene.visible) {
+            state->caption_visible = true;
+            state->changed.notify_all();
+            return true;
+        }
+        if (!state->caption_visible) return true;
+        ++state->clear_calls;
+        state->changed.notify_all();
+        if (state->clear_calls == 2) {
+            state->retry_waiting = true;
+            state->changed.notify_all();
+            state->changed.wait(lock, [state]() { return state->release_retry; });
+        }
+        if (!state->allow_clear) return false;
+        state->caption_visible = false;
+        state->changed.notify_all();
+        return true;
+    };
+    scenes.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        return TimelinePresentationObservation{true, state->caption_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(scenes),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "deferred-clear runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"first_track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "first caption is accepted");
+    expect(runtime->wait_until_presented(500), "first caption is observed");
+
+    runtime->submit_playback(
+        PlaybackSnapshot{"first_track", "original-dialogue-v1", -1, true});
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(lock, std::chrono::seconds(2), [state]() {
+                   return state->retry_waiting;
+               }),
+               "rejected clear enters its retry path");
+    }
+
+    runtime->submit_playback(
+        PlaybackSnapshot{"second_track", "original-dialogue-v1", 500, true});
+    {
+        std::lock_guard lock(state->mutex);
+        state->allow_clear = true;
+        state->release_retry = true;
+    }
+    state->changed.notify_all();
+    {
+        std::unique_lock lock(state->mutex);
+        const bool hidden = state->changed.wait_for(lock, std::chrono::milliseconds(800), [state]() {
+            return !state->caption_visible && state->new_query_entered;
+        });
+        expect(hidden, "pending clear still hides the old caption after a newer generation arrives");
+    }
+    expect(!runtime->current_scene().visible,
+           "deferred clear reports that the old visible scene is no longer current");
+    const TimelineStatus during_query = runtime->status();
+    expect(during_query.generation == 3 && during_query.handled_generation < 3,
+           "deferred clear does not mark the still-blocked generation handled");
+    {
+        std::lock_guard lock(state->mutex);
+        state->release_new_query = true;
+    }
+    state->changed.notify_all();
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(lock, std::chrono::seconds(2), [state]() {
+                   return state->new_query_finished;
+               }),
+               "newer blocked query returns after its gate opens");
+    }
+    expect(runtime->wait_until_settled(2000), "newer generation settles after the blocked query");
+    expect(!runtime->status().showing() &&
+               runtime->status().hidden_reason == TimelineHiddenReason::no_cue,
+           "newer empty result remains hidden after the deferred clear");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "deferred-clear runtime stops cleanly");
+}
+
+void test_switching_track_hides_old_caption_before_blocked_query_returns() {
+    struct SwitchState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool second_query_entered = false;
+        bool release_second_query = false;
+        bool second_query_finished = false;
+    };
+    auto state = std::make_shared<SwitchState>();
+    std::mutex publish_mutex;
+    bool presented = false;
+    TimelineQueryPort query;
+    query.query_at_seconds = [state](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        if (audio_id == "first_track") {
+            result.cue = leonidaradio::resources::SubtitleCue{
+                audio_id, 0.0, 10.0, "source", "first caption", "host", "first_c001", 1};
+            return result;
+        }
+        std::unique_lock lock(state->mutex);
+        state->second_query_entered = true;
+        state->changed.notify_all();
+        state->changed.wait(lock, [state]() { return state->release_second_query; });
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "second caption", "host", "second_c001", 1};
+        state->second_query_finished = true;
+        state->changed.notify_all();
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish = [&](const HudScene& scene) {
+        std::lock_guard lock(publish_mutex);
+        presented = scene.visible;
+        return true;
+    };
+    port.observe = [&]() {
+        std::lock_guard lock(publish_mutex);
+        return TimelinePresentationObservation{true, presented, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(port),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "track-switch runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"first_track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "first track caption applies");
+    expect(runtime->wait_until_presented(500), "first track caption is observed");
+    runtime->submit_playback(
+        PlaybackSnapshot{"second_track", "original-dialogue-v1", 500, true});
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(lock, std::chrono::seconds(2), [state]() {
+                   return state->second_query_entered;
+               }),
+               "second track lookup enters its blocked query");
+    }
+    const bool cleared_early = wait_for_hud([&]() {
+        std::lock_guard lock(publish_mutex);
+        return !runtime->current_scene().visible && !presented;
+    }, 500);
+    expect(cleared_early,
+           "switching tracks hides the old caption before the new query returns");
+    expect(!runtime->status().showing() && runtime->status().generation == 2,
+           "pending track switch does not claim the old caption is showing");
+    {
+        std::lock_guard lock(state->mutex);
+        state->release_second_query = true;
+    }
+    state->changed.notify_all();
+    expect(runtime->wait_until_applied(2000), "second track caption applies after lookup returns");
+    expect(runtime->wait_until_presented(500), "second track caption is observed");
+    expect(runtime->current_scene().visible &&
+               runtime->current_scene().lines.size() == 1 &&
+               runtime->current_scene().lines[0].text == L"second caption" &&
+               runtime->status().cue_id == "second_c001",
+           "second track replaces the cleared scene with its own caption");
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(lock, std::chrono::seconds(2), [state]() {
+                   return state->second_query_finished;
+               }),
+               "second track query finished");
+    }
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "track-switch runtime stops cleanly");
+}
+
+void test_cue_audio_identity_mismatch_is_not_missing_mapping() {
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string&, double) {
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            "different_track", 0.0, 10.0, "source", "wrong identity text", "host", "wrong_c001", 1};
+        return result;
+    };
+    SceneRecorder recorder;
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               recorder.port(),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "cue audio identity runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"requested_track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_settled(2000), "cue audio identity rejection settles");
+    const TimelineStatus status = runtime->status();
+    expect(status.hidden_reason == TimelineHiddenReason::identity_mismatch,
+           "cue audio_id mismatch is reported as identity mismatch");
+    expect(!status.showing() && !runtime->current_scene().visible &&
+               runtime->current_scene().lines.empty(),
+           "cue with mismatched audio_id is never published to the HUD");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "cue audio identity runtime stops");
+}
+
+void test_stop_clear_rejection_is_bounded_and_not_reported_as_stopped() {
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "visible before failed stop", "host", "stop_c001", 1};
+        return result;
+    };
+    auto state = std::make_shared<SceneRecorder>();
+    state->present_visible(true);
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               state->port(),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "stop-rejection runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "caption before stop is accepted");
+    expect(runtime->wait_until_presented(500), "caption before stop is observed");
+    {
+        std::lock_guard lock(state->mutex);
+        state->accept = false;
+    }
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "failed stop clear still finishes its bounded retries");
+    const TimelineStatus stopped = runtime->status();
+    expect(stopped.hidden_reason == TimelineHiddenReason::scene_rejected,
+           "rejected stop clear reports scene rejection instead of stopped");
+    expect(stopped.stop_requested && !stopped.showing() && !stopped.accepted_visible,
+           "rejected stop clear never reports the old caption as showing");
+    expect(runtime->current_scene().visible && !runtime->current_scene().lines.empty(),
+           "rejected stop clear does not pretend the still-visible scene was cleared");
+    int clear_attempts = 0;
+    {
+        std::lock_guard lock(state->mutex);
+        for (const HudScene& scene : state->scenes) {
+            if (!scene.visible) ++clear_attempts;
+        }
+    }
+    expect(clear_attempts >= 2 && clear_attempts <= 6,
+           "rejected stop clear is bounded and actually retried");
+}
+
+void test_request_stop_reenters_from_publish_and_destructor_callbacks() {
+    struct ReentrantState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        TimelineRuntime* runtime = nullptr;
+        bool reenter_on_clear = false;
+        bool clear_entered = false;
+        bool clear_finished = false;
+    };
+    auto state = std::make_shared<ReentrantState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "reentrant caption", "host", "reentrant_c001", 1};
+        return result;
+    };
+    TimelineScenePort scenes;
+    scenes.publish = [state](const HudScene& scene) {
+        if (scene.visible) return true;
+        std::unique_lock lock(state->mutex);
+        if (!state->reenter_on_clear) return true;
+        state->clear_entered = true;
+        state->changed.notify_all();
+        state->changed.wait(lock, [state]() { return state->runtime != nullptr; });
+        if (state->runtime != nullptr) state->runtime->request_stop();
+        state->reenter_on_clear = false;
+        state->clear_finished = true;
+        state->changed.notify_all();
+        return true;
+    };
+    scenes.observe = []( ) {
+        return TimelinePresentationObservation{true, true, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(scenes),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "reentrant runtime starts");
+    if (!runtime) return;
+    state->runtime = runtime.get();
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "reentrant caption applies");
+    expect(runtime->wait_until_presented(500), "reentrant caption is observed");
+    {
+        std::lock_guard lock(state->mutex);
+        state->reenter_on_clear = true;
+    }
+    runtime->request_stop();
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(lock, std::chrono::seconds(2), [state]() {
+                   return state->clear_entered;
+               }),
+               "stop clear enters publish callback");
+    }
+    expect(runtime->wait_until_stopped(2000),
+           "request_stop called from the publish callback completes");
+    {
+        std::lock_guard lock(state->mutex);
+        state->runtime = nullptr;
+    }
+    runtime.reset();
+}
+
+void test_throwing_query_error_and_observation_clear_stale_visibility() {
+    struct ThrowingQuery {
+        std::atomic<int> mode{0};
+    };
+    auto state = std::make_shared<ThrowingQuery>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [state](const std::string& audio_id, double) {
+        if (state->mode.load() == 2) throw std::runtime_error("simulated backend exception");
+        if (state->mode.load() == 1) {
+            leonidaradio::resources::QueryResult result;
+            result.error = leonidaradio::resources::ResourceError::query_failed;
+            return result;
+        }
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "throws on clear", "host", "throw_c001", 1};
+        return result;
+    };
+    auto recorder = std::make_shared<SceneRecorder>();
+    recorder->present_visible(true);
+    auto clear_throws = std::make_shared<std::atomic<bool>>(false);
+    TimelineScenePort port = recorder->port();
+    port.publish = [state, recorder, clear_throws, inner = std::move(port.publish)](const HudScene& scene) {
+        if (clear_throws->load(std::memory_order_acquire) && !scene.visible) {
+            throw std::runtime_error("simulated clear callback exception");
+        }
+        return inner(scene);
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(port),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "throwing-query runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "throwing-query baseline applies");
+    expect(runtime->wait_until_presented(500), "throwing-query baseline is observed");
+    state->mode.store(1);
+    clear_throws->store(true, std::memory_order_release);
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", -1, true});
+    expect(runtime->wait_until_settled(2000), "throwing clear settles with a reason");
+    const TimelineStatus after_throw = runtime->status();
+    expect(!after_throw.showing() && !after_throw.accepted_visible &&
+               after_throw.hidden_reason == TimelineHiddenReason::scene_rejected,
+           "exception while clearing does not report the old cue as applied or visible");
+    expect(after_throw.generation == 2,
+           "exception while clearing keeps the latest generation");
+    clear_throws->store(false, std::memory_order_release);
+    recorder->present_visible(true);
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_settled(2000), "runtime recovers after intercepted clear");
+    expect(runtime->wait_until_presented(500), "recovered caption is observed");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "throwing-callback runtime stops");
+    runtime.reset();
+}
+
+void test_throwing_presentation_observation_does_not_block_stop() {
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        result.cue = leonidaradio::resources::SubtitleCue{
+            audio_id, 0.0, 10.0, "source", "observation throws", "host", "obs_c001", 1};
+        return result;
+    };
+    auto recorder = std::make_shared<SceneRecorder>();
+    recorder->present_visible(true);
+    TimelineScenePort port = recorder->port();
+    port.observe = []() -> TimelinePresentationObservation {
+        throw std::runtime_error("simulated observer exception");
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(port),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "throwing-observation runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "caption applies with an unavailable observer");
+    expect(!runtime->wait_until_presented(80),
+           "an observer exception never fabricates presentation");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "observer exception does not block stop");
+    expect(runtime->status().hidden_reason == TimelineHiddenReason::presentation_unavailable &&
+               runtime->status().stop_requested && !runtime->status().showing(),
+           "observer exception cannot confirm cleared stop and does not report visible");
+    runtime.reset();
+}
+
 }  // namespace
 
 int main() {
+    std::cerr << "STAGE existing\n";
     test_controlled_clock_enters_switches_at_adjacent_boundary_and_clears_gap();
     test_jump_invalid_playback_and_wrong_identity_clear_stale_caption();
     test_late_old_query_cannot_overwrite_new_playback();
@@ -981,6 +1775,24 @@ int main() {
     test_rapid_controllable_updates_never_expose_stale_cue();
     test_stop_hides_rendered_caption_and_reports_stopped();
     test_explicit_no_playback_clears_previous_caption();
+    test_pending_scene_is_not_reported_visible();
+    test_missing_glyph_and_unavailable_presentation_are_reported();
+    test_six_column_pack_without_identity_is_not_reported_showing();
+    test_identity_mismatch_has_its_own_hidden_reason();
+    std::cerr << "STAGE old through identity\n";
+    test_clear_rejection_is_retried_before_reporting_applied();
+    test_stop_is_nonblocking_during_a_blocked_query();
+    test_deferred_clear_survives_newer_generation_while_query_is_blocked();
+    test_switching_track_hides_old_caption_before_blocked_query_returns();
+    test_cue_audio_identity_mismatch_is_not_missing_mapping();
+    test_stop_clear_rejection_is_bounded_and_not_reported_as_stopped();
+    std::cerr << "STAGE prior new regressions\n";
+    test_request_stop_reenters_from_publish_and_destructor_callbacks();
+    std::cerr << "STAGE reentrant done\n";
+    test_throwing_query_error_and_observation_clear_stale_visibility();
+    std::cerr << "STAGE throwing clear done\n";
+    test_throwing_presentation_observation_does_not_block_stop();
+    std::cerr << "STAGE throwing observe done\n";
     if (failures != 0) {
         std::cerr << failures << " timeline assertion(s) failed\n";
         return EXIT_FAILURE;
