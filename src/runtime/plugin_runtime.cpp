@@ -1,6 +1,7 @@
 #include "runtime/plugin_runtime.hpp"
 
 #include "main.h"
+#include "platform/environment_capabilities.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -32,6 +33,7 @@ struct HostApi {
 
     HookVersionFn hook_version = nullptr;
     LogLineFn log_line = nullptr;
+    HMODULE module = nullptr;
 };
 
 HostApi g_host;
@@ -44,6 +46,7 @@ HostApi resolve_host() noexcept {
     if (vicehook == nullptr) {
         return host;
     }
+    host.module = vicehook;
     host.hook_version = reinterpret_cast<HostApi::HookVersionFn>(
         GetProcAddress(vicehook, "getHookVersion"));
     host.log_line = reinterpret_cast<HostApi::LogLineFn>(
@@ -88,6 +91,27 @@ bool write_log_line(std::ofstream& log, const std::string& line) noexcept {
         return log.good();
     } catch (...) {
         return false;
+    }
+}
+
+void write_capability_diagnostics(const HostApi& host) noexcept {
+    try {
+        const platform::CapabilityReport report =
+            platform::probe_environment_capabilities(host.module, LEONIDARADIO_PLUGIN_VERSION);
+        const std::vector<std::string> lines = platform::format_capability_log_lines(report);
+        for (const std::string& line : lines) {
+            if (g_log != nullptr) {
+                write_log_line(*g_log, line);
+            }
+            forward_to_host(host, line);
+        }
+    } catch (...) {
+        const std::string failure =
+            "event=capability kind=diagnostic result=failed reason=unexpected_exception";
+        if (g_log != nullptr) {
+            write_log_line(*g_log, failure);
+        }
+        forward_to_host(host, failure);
     }
 }
 
@@ -179,6 +203,7 @@ void initialize_once(HMODULE module) noexcept {
         g_log = opened.release();
         g_state.store(State::running);
         forward_to_host(g_host, initialized);
+        write_capability_diagnostics(g_host);
     } catch (...) {
         if (g_log != nullptr) {
             g_log->close();

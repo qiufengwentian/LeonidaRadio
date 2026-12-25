@@ -1,0 +1,268 @@
+#include <windows.h>
+
+#include "fake_capability_host_api.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+struct ScriptEntry {
+    HMODULE module = nullptr;
+    void (*main)() = nullptr;
+    void* fiber = nullptr;
+    bool finished = false;
+    bool returned = false;
+};
+
+std::vector<ScriptEntry> g_scripts;
+std::vector<std::string> g_host_logs;
+std::vector<HMODULE> g_loaded_plugins;
+std::unordered_map<std::string, int> g_features;
+void* g_runner_fiber = nullptr;
+ScriptEntry* g_current_script = nullptr;
+uint32_t g_hook_version = 0x002000u;
+uint32_t g_game_version = 1794606036u;
+std::string g_hook_build = "0.32.0 release test";
+std::string g_game_build = "Xbox Series 1.0.2.1";
+std::string g_layer = "larp (larp.exe; game image larp-image-test.dll)";
+
+void initialize_defaults() {
+#ifdef CAPABILITY_HOST_LEGACY
+    g_hook_version = 0x001F00u;
+    g_hook_build = "0.31.0 release test";
+#else
+    g_hook_version = 0x002000u;
+    g_hook_build = "0.32.0 release test";
+#endif
+    g_game_version = 1794606036u;
+    g_game_build = "Xbox Series 1.0.2.1";
+    g_layer = "larp (larp.exe; game image larp-image-test.dll)";
+    g_features.clear();
+    g_features.emplace("radioStationNow", 1);
+    g_features.emplace("gameState", 1);
+    g_features.emplace("worldToScreen", 1);
+    g_features.emplace("raycast", 1);
+    g_features.emplace("worldGetNear", 1);
+    g_features.emplace("phoneCall", 1);
+}
+
+void WINAPI plugin_fiber_entry(void* parameter) {
+    ScriptEntry* script = static_cast<ScriptEntry*>(parameter);
+    script->main();
+    script->returned = true;
+    SwitchToFiber(g_runner_fiber);
+}
+
+void ensure_runner_fiber() {
+    if (g_runner_fiber != nullptr) {
+        return;
+    }
+    g_runner_fiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
+}
+
+void write_text(const std::string& text, char* out, int cap) {
+    if (out == nullptr || cap <= 0) {
+        return;
+    }
+    const size_t max_bytes = static_cast<size_t>(cap - 1);
+    const size_t copied = text.size() < max_bytes ? text.size() : max_bytes;
+    for (size_t index = 0; index < copied; ++index) {
+        out[index] = text[index];
+    }
+    out[copied] = '\0';
+}
+
+}  // namespace
+
+extern "C" {
+
+__declspec(dllexport) void scriptRegister(HMODULE module, void (*main_function)()) {
+    if (main_function != nullptr) {
+        g_scripts.push_back(ScriptEntry{module, main_function});
+    }
+}
+
+__declspec(dllexport) void scriptUnregister(HMODULE module) {
+    for (ScriptEntry& script : g_scripts) {
+        if (script.module == module) {
+            script.finished = true;
+        }
+    }
+}
+
+__declspec(dllexport) void scriptWait(DWORD) {
+    if (g_current_script != nullptr && GetCurrentFiber() == g_current_script->fiber) {
+        SwitchToFiber(g_runner_fiber);
+    }
+}
+
+__declspec(dllexport) void unloadHandlerRegister(HMODULE, void (*)()) {}
+
+__declspec(dllexport) void logLine(const char* utf8) {
+    g_host_logs.emplace_back(utf8 != nullptr ? utf8 : "");
+}
+
+__declspec(dllexport) uint32_t getHookVersion() {
+    return g_hook_version;
+}
+
+__declspec(dllexport) uint32_t getGameVersion() {
+    return g_game_version;
+}
+
+__declspec(dllexport) int getGameBuildName(char* out, int cap) {
+    if (out == nullptr || cap <= 0) {
+        return static_cast<int>(g_game_build.size());
+    }
+    const int length = static_cast<int>(g_game_build.size());
+    write_text(g_game_build, out, cap);
+    return length;
+}
+
+__declspec(dllexport) int getHookBuild(char* out, int cap) {
+    if (out == nullptr || cap <= 0) {
+        return static_cast<int>(g_hook_build.size());
+    }
+    const int length = static_cast<int>(g_hook_build.size());
+    write_text(g_hook_build, out, cap);
+    return length;
+}
+
+__declspec(dllexport) int getLayerName(char* out, int cap) {
+    if (out == nullptr || cap <= 0) {
+        return static_cast<int>(g_layer.size());
+    }
+    const int length = static_cast<int>(g_layer.size());
+    write_text(g_layer, out, cap);
+    return length;
+}
+
+__declspec(dllexport) int getHookFeature(const char* name) {
+    if (name == nullptr) {
+        return -1;
+    }
+    const auto found = g_features.find(name);
+    return found == g_features.end() ? -1 : found->second;
+}
+
+__declspec(dllexport) uint32_t radioStationNow() {
+    return 0x1234u;
+}
+
+#ifndef CAPABILITY_HOST_LEGACY
+__declspec(dllexport) uint32_t gameState(uint32_t* known) {
+    if (known != nullptr) {
+        *known = 0;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int phoneCall(void*) {
+    return 0;
+}
+
+__declspec(dllexport) int worldToScreen(const void*, float*, float*) {
+    return 0;
+}
+
+__declspec(dllexport) int raycast(const void*, const void*, int, const void*, int, void*) {
+    return 0;
+}
+
+__declspec(dllexport) int worldGetNear(int, const void*, float, void*, int) {
+    return 0;
+}
+#endif
+
+__declspec(dllexport) void cap_fake_reset() {
+    g_host_logs.clear();
+    initialize_defaults();
+}
+
+__declspec(dllexport) int cap_fake_load_plugin(const wchar_t* path) {
+    if (path == nullptr) {
+        return 0;
+    }
+    HMODULE module = LoadLibraryW(path);
+    if (module == nullptr) {
+        return 0;
+    }
+    g_loaded_plugins.push_back(module);
+    return 1;
+}
+
+__declspec(dllexport) void cap_fake_run_ticks(unsigned int count) {
+    ensure_runner_fiber();
+    for (unsigned int tick = 0; tick < count; ++tick) {
+        for (size_t index = 0; index < g_scripts.size(); ++index) {
+            ScriptEntry& script = g_scripts[index];
+            if (script.finished || script.returned) {
+                continue;
+            }
+            if (script.fiber == nullptr) {
+                script.fiber = CreateFiber(1u << 20, plugin_fiber_entry, &script);
+            }
+            g_current_script = &script;
+            SwitchToFiber(script.fiber);
+            g_current_script = nullptr;
+        }
+    }
+}
+
+__declspec(dllexport) void cap_fake_reload() {
+    for (ScriptEntry& script : g_scripts) {
+        if (script.fiber != nullptr) {
+            DeleteFiber(script.fiber);
+            script.fiber = nullptr;
+        }
+    }
+    const std::vector<HMODULE> loaded = std::move(g_loaded_plugins);
+    g_loaded_plugins.clear();
+    for (HMODULE module : loaded) {
+        FreeLibrary(module);
+    }
+    g_scripts.clear();
+}
+
+__declspec(dllexport) void cap_fake_set_hook_version(uint32_t version) {
+    g_hook_version = version;
+}
+
+__declspec(dllexport) void cap_fake_set_game_version(uint32_t version) {
+    g_game_version = version;
+}
+
+__declspec(dllexport) void cap_fake_set_game_build_name(const char* name) {
+    g_game_build = name != nullptr ? name : "";
+}
+
+__declspec(dllexport) void cap_fake_set_hook_build(const char* name) {
+    g_hook_build = name != nullptr ? name : "";
+}
+
+__declspec(dllexport) void cap_fake_set_layer_name(const char* name) {
+    g_layer = name != nullptr ? name : "";
+}
+
+__declspec(dllexport) void cap_fake_set_feature(const char* name, int value) {
+    if (name != nullptr) {
+        g_features[std::string(name)] = value;
+    }
+}
+
+__declspec(dllexport) uint32_t cap_fake_host_log_count() {
+    return static_cast<uint32_t>(g_host_logs.size());
+}
+
+__declspec(dllexport) const char* cap_fake_host_log_at(uint32_t index) {
+    if (index >= g_host_logs.size()) {
+        return nullptr;
+    }
+    return g_host_logs[index].c_str();
+}
+
+}
