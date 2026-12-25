@@ -1,9 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
 
-set(CMAKE_POLICY_DEFAULT_CMP0141 NEW)
-set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded CACHE STRING "Use embedded debug information with this MSVC toolchain" FORCE)
-set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1" CACHE STRING "Debug flags for this MSVC toolchain" FORCE)
-
 project(LeonidaRadio VERSION 0.1.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)

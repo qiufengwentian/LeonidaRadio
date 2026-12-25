@@ -5,7 +5,8 @@
 #include <windows.h>
 #include <windowsx.h>
 
-#include <d2d1.h>
+#include <d2d1_1.h>
+#include <d2d1_1helper.h>
 #include <dwrite.h>
 #include <wrl/client.h>
 
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace leonidaradio::settings::detail {
 
@@ -20,7 +22,6 @@ using Microsoft::WRL::ComPtr;
 using namespace leonidaradio::hud;
 
 struct UiResources {
-    NativeTextRenderer renderer;
     std::unique_ptr<TextLayoutCache> ui_layouts;
     ComPtr<ID2D1Factory> factory;
     ComPtr<ID2D1HwndRenderTarget> target;
@@ -126,18 +127,6 @@ CaptionMode next_caption(CaptionMode mode) noexcept {
     if (mode == CaptionMode::original) return CaptionMode::translation;
     return CaptionMode::bilingual;
 }
-
-class ScopedCom {
-public:
-    ScopedCom() noexcept {
-        owned_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-    }
-    ~ScopedCom() {
-        if (owned_) CoUninitialize();
-    }
-private:
-    bool owned_ = false;
-};
 
 void layout_rects(SettingsControl& control) {
     SettingsDiagnostics& d = control.diagnostics;
@@ -254,6 +243,63 @@ std::shared_ptr<const LineLayout> fixed_line(
     return cache.layout_line(text, {.font_size = size, .spacing_percent = 0});
 }
 
+// HUD 的 NativeTextRenderer 只接受 ID2D1DeviceContext（HUD 覆盖层持有一个）。
+// 设置窗自带的是 ID2D1HwndRenderTarget，因此这里直接在该渲染目标上按
+// #5 相同的字形游标语义绘制：灰色抗锯齿、每个字形 run 用自身字号与
+// 字距，不做额外缩放，保证预览与真实 HUD 使用同一份字形数据。
+void draw_glyph_runs_on_target(
+    ID2D1RenderTarget* target,
+    const LineLayout& layout,
+    double origin_x,
+    double origin_y,
+    std::uint32_t bgra,
+    double alpha,
+    ID2D1SolidColorBrush* brush) {
+    if (target == nullptr || brush == nullptr || layout.native_font_face == nullptr ||
+        alpha <= 0.0) {
+        return;
+    }
+    auto* font_face = static_cast<IDWriteFontFace*>(layout.native_font_face);
+    brush->SetColor(to_color(bgra, alpha));
+    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    for (const PositionedGlyphRun& run : layout.runs) {
+        if (run.glyph_indices.empty() ||
+            run.glyph_indices.size() != run.glyph_advances.size()) {
+            continue;
+        }
+        std::vector<FLOAT> advances;
+        advances.reserve(run.glyph_advances.size());
+        for (const double advance : run.glyph_advances) {
+            advances.push_back(static_cast<FLOAT>(advance));
+        }
+        std::vector<DWRITE_GLYPH_OFFSET> offsets(run.glyph_indices.size());
+        for (std::size_t index = 0; index < offsets.size(); ++index) {
+            offsets[index].advanceOffset = index < run.glyph_offsets_x.size()
+                ? static_cast<FLOAT>(run.glyph_offsets_x[index])
+                : 0.0f;
+            offsets[index].ascenderOffset = index < run.glyph_offsets_y.size()
+                ? static_cast<FLOAT>(run.glyph_offsets_y[index])
+                : 0.0f;
+        }
+        DWRITE_GLYPH_RUN glyph_run{};
+        glyph_run.fontFace = font_face;
+        glyph_run.fontEmSize = static_cast<FLOAT>(run.font_size);
+        glyph_run.glyphCount = static_cast<UINT32>(run.glyph_indices.size());
+        glyph_run.glyphIndices = run.glyph_indices.data();
+        glyph_run.glyphAdvances = advances.data();
+        glyph_run.glyphOffsets = offsets.data();
+        glyph_run.isSideways = FALSE;
+        glyph_run.bidiLevel = 0;
+        target->DrawGlyphRun(
+            D2D1_POINT_2F{
+                static_cast<FLOAT>(origin_x + run.x),
+                static_cast<FLOAT>(origin_y + run.y)},
+            &glyph_run,
+            brush,
+            DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
 void draw_ui_text(
     UiResources& ui,
     TextLayoutCache& cache,
@@ -265,7 +311,7 @@ void draw_ui_text(
     double alpha = 1.0) {
     const auto line = fixed_line(cache, text, size);
     if (line != nullptr) {
-        (void)ui.renderer.draw_glyph_runs(ui.target.Get(), *line, x, baseline_y, bgra, alpha);
+        draw_glyph_runs_on_target(ui.target.Get(), *line, x, baseline_y, bgra, alpha, ui.brush.Get());
     }
 }
 
@@ -279,8 +325,8 @@ void draw_ui_centered(
     std::uint32_t bgra) {
     const auto line = fixed_line(cache, text, size);
     if (line != nullptr) {
-        (void)ui.renderer.draw_glyph_runs(
-            ui.target.Get(), *line, center - line->width / 2.0, baseline_y, bgra, 1.0);
+        draw_glyph_runs_on_target(
+            ui.target.Get(), *line, center - line->width / 2.0, baseline_y, bgra, 1.0, ui.brush.Get());
     }
 }
 
@@ -294,8 +340,8 @@ void draw_ui_right(
     std::uint32_t bgra) {
     const auto line = fixed_line(cache, text, size);
     if (line != nullptr) {
-        (void)ui.renderer.draw_glyph_runs(
-            ui.target.Get(), *line, right - line->width, baseline_y, bgra, 1.0);
+        draw_glyph_runs_on_target(
+            ui.target.Get(), *line, right - line->width, baseline_y, bgra, 1.0, ui.brush.Get());
     }
 }
 
@@ -312,21 +358,21 @@ void draw_preview_lines(
     double y = top;
     if (chinese_first) {
         if (chinese != nullptr) {
-            (void)ui.renderer.draw_glyph_runs(target, *chinese, x, y, 0xFFF5F5EEu, 1.0);
+            draw_glyph_runs_on_target(target, *chinese, x, y, 0xFFF5F5EEu, 1.0, ui.brush.Get());
             y += 33.0;
         }
         if (english != nullptr) {
-            (void)ui.renderer.draw_glyph_runs(
-                target, *english, x, y + 10.0, 0xFFA7B9C4u, 1.0);
+            draw_glyph_runs_on_target(
+                target, *english, x, y + 10.0, 0xFFA7B9C4u, 1.0, ui.brush.Get());
         }
     } else {
         if (english != nullptr) {
-            (void)ui.renderer.draw_glyph_runs(target, *english, x, y, 0xFFA7B9C4u, 1.0);
+            draw_glyph_runs_on_target(target, *english, x, y, 0xFFA7B9C4u, 1.0, ui.brush.Get());
             y += 24.0;
         }
         if (chinese != nullptr) {
-            (void)ui.renderer.draw_glyph_runs(
-                target, *chinese, x, y + 10.0, 0xFFF5F5EEu, 1.0);
+            draw_glyph_runs_on_target(
+                target, *chinese, x, y + 10.0, 0xFFF5F5EEu, 1.0, ui.brush.Get());
         }
     }
 }
@@ -602,7 +648,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             state.lyrics_mode = next_caption(state.lyrics_mode);
             {
                 std::lock_guard lock(control.mutex);
-                control.preview_channel = CaptionMode::bilingual;
+                control.preview_channel = PreviewChannel::lyrics;
             }
             update_state(control, state, true);
             return;
@@ -612,7 +658,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             state.bottom_caption_mode = next_caption(state.bottom_caption_mode);
             {
                 std::lock_guard lock(control.mutex);
-                control.preview_channel = state.bottom_caption_mode;
+                control.preview_channel = PreviewChannel::bottom_caption;
             }
             update_state(control, state, true);
             return;
@@ -676,13 +722,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             case WM_KEYDOWN:
                 if (!control->open) return 0;
                 if (wparam == VK_ESCAPE) {
-                    if (control->dropdown_open) {
-                        control->dropdown_open = false;
-                        publish_locked(*control);
-                        InvalidateRect(window, nullptr, FALSE);
-                    } else {
-                        request_window_close(control, true);
-                    }
+                    request_window_close(control, true);
                 } else if (wparam == VK_TAB) {
                     const SettingsPage next = static_cast<SettingsPage>(
                         (static_cast<std::size_t>(control->page) + 1) % 6);
@@ -725,9 +765,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 request_window_close(control, false);
                 DestroyWindow(window);
                 PostQuitMessage(0);
-                return 0;
-            case kMessageFocusReady:
-                control->suppress_focus_loss = false;
                 return 0;
             case WM_HOTKEY:
                 if (wparam == kHotkeyId) {
@@ -846,9 +883,6 @@ DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
     if (control->ready_event != nullptr) {
         SetEvent(control->ready_event);
     }
-    if (control->exited_event != nullptr) {
-        SetEvent(control->exited_event);
-    }
     return 0;
 }
 
@@ -863,7 +897,7 @@ void request_window_open(SettingsControl* control) noexcept {
         control->focused = true;
         control->page = SettingsPage::appearance;
         control->focused_control = "nav.0";
-        control->preview_channel = CaptionMode::bilingual;
+        control->preview_channel = PreviewChannel::lyrics;
         refresh_preview(*control);
         publish_locked(*control);
     }
@@ -889,7 +923,6 @@ void request_window_close(SettingsControl* control, bool hidden) noexcept {
         std::lock_guard lock(control->mutex);
         control->open = false;
         control->focused = false;
-        control->dropdown_open = false;
         control->drag_track = false;
         control->capture_active = false;
         control->page = SettingsPage::appearance;

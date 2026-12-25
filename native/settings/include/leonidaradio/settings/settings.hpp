@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -88,7 +89,6 @@ struct SettingsDiagnostics {
     bool focused = false;
     bool capture_active = false;
     bool hotkey_registered = false;
-    bool dropdown_open = false;
     bool preview_chinese_visible = true;
     bool preview_english_visible = true;
     double preview_chinese_width = 0.0;
@@ -117,6 +117,16 @@ struct SettingsDiagnostics {
     leonidaradio::hud::HudOverlayDiagnostics hud;
 };
 
+// 可选端口：把设置即时应用到现有唯一 HUD 会话（runtime 实际使用的 HUD 与字幕状态）。
+// apply 接受完整设置状态；接受时把现有会话当前实际发布的场景写入 applied_scene 并返回 true。
+// 调用可能来自设置 UI 线程或任意外部线程，实现须自行保证线程安全，且不得回调
+// SettingsController。端口非空时，SettingsController 不创建、不停止自有 HUD。
+struct HudApplyPort {
+    std::function<bool(
+        const SettingsState& state,
+        leonidaradio::hud::HudScene& applied_scene)> apply;
+};
+
 struct SettingsOptions {
     std::filesystem::path config_path;
     std::filesystem::path font_path;
@@ -127,6 +137,8 @@ struct SettingsOptions {
     bool hold_module_reference = false;
     void (*exit_observer)(void*) noexcept = nullptr;
     void* exit_observer_context = nullptr;
+    // 非空时由现有 HUD 会话负责实际呈现；仅端口为空时控制器才启动独立测试宿主。
+    HudApplyPort hud_port;
 };
 
 namespace detail {

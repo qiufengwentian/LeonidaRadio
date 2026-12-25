@@ -9,9 +9,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -365,7 +368,9 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
     }));
     CHECK(dragged.preview_chinese_width > reopened.preview_chinese_width);
     CHECK(dragged.preview_english_width == reopened.preview_english_width);
-    CHECK(dragged.hud.layout_last_rebuild_reason == "spacing");
+    CHECK(wait_until(1800, [&]() {
+        return controller->diagnostics().hud.layout_last_rebuild_reason == "spacing";
+    }));
     CHECK(dragged.save_count >= 1);
     CHECK(read_utf8(config).find("-25") != std::string::npos);
 
@@ -415,7 +420,7 @@ void test_caption_mode_and_order_drive_hud_and_preview() {
         return;
     }
     CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
-    CHECK(controller->set_open(true));
+    // 预览与 HUD 同步是页面/状态逻辑，不依赖悬浮窗保持打开。
     CHECK(controller->select_page(SettingsPage::captions));
     CHECK(controller->set_lyrics_mode(CaptionMode::bilingual));
     CHECK(controller->set_bottom_caption_mode(CaptionMode::bilingual));
@@ -432,6 +437,49 @@ void test_caption_mode_and_order_drive_hud_and_preview() {
     CHECK(changed.hud_scene.lines[1].text == L"把车窗摇下来吧，让海风陪你走完这一段。");
     CHECK(changed.preview_chinese_width > 0.0 && changed.preview_english_width > 0.0);
     CHECK(changed.save_count >= 3);
+
+    // 最近调整的底部字幕通道决定字幕页预览（译文即中文行），歌词通道不再覆盖它。
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::translation));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.bottom_caption_mode == CaptionMode::translation &&
+               state.hud_scene.lines.size() == 1 &&
+               state.preview_chinese_visible && !state.preview_english_visible &&
+               state.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。";
+    }));
+
+    // 再调整歌词通道后，预览立即跟随歌词模式，但共享双语顺序。
+    CHECK(controller->set_lyrics_mode(CaptionMode::translation));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.lyrics_mode == CaptionMode::translation &&
+               state.preview_chinese_visible && !state.preview_english_visible;
+    }));
+    CHECK(controller->set_lyrics_mode(CaptionMode::bilingual));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_chinese_visible && state.preview_english_visible &&
+               state.preview_first_text == L"The coast road is clear. Meet me by the old diner." &&
+               state.preview_second_text == L"海岸公路畅通，在旧餐馆旁会合。";
+    }));
+    // 外观页始终用双语预览，不随字幕页通道切换。
+    CHECK(controller->set_ui_language(UiLanguage::simplify_chinese));
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::original));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_english_visible && !state.preview_chinese_visible;
+    }));
+    CHECK(controller->select_page(SettingsPage::appearance));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_chinese_visible && state.preview_english_visible;
+    }));
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        return state.preview_english_visible && !state.preview_chinese_visible;
+    }));
 
     CHECK(controller->set_bottom_caption_mode(CaptionMode::original));
     CHECK(wait_until(1000, [&]() {
@@ -463,6 +511,168 @@ void test_caption_mode_and_order_drive_hud_and_preview() {
     }));
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
+}
+
+// 模拟现有唯一 HUD 会话：真实时间轴字幕保留，设置只覆盖呈现参数。
+struct FakeExistingHudSession {
+    mutable std::mutex mutex;
+    std::vector<SettingsState> states;
+    std::vector<leonidaradio::hud::HudScene> scenes;
+    bool accept = true;
+
+    bool apply(const SettingsState& state, leonidaradio::hud::HudScene& out) {
+        std::lock_guard lock(mutex);
+        states.push_back(state);
+        if (!accept) {
+            return false;
+        }
+        leonidaradio::hud::HudScene scene;
+        scene.font_path = font_path().wstring();
+        scene.expected_family = L"Maple Mono CN";
+        scene.spacing_percent = state.han_spacing_percent;
+        // 与 #7 当前真实字幕一致：按播放快照显示一条活动译文；没有可信播放时隐藏。
+        scene.visible = state.han_spacing_percent != -50;
+        if (scene.visible) {
+            const wchar_t* original = L"Roll your window down. Let the sea breeze take you home.";
+            const wchar_t* translation = L"把车窗摇下来吧，让海风陪你走完这一段。";
+            if (state.bottom_caption_mode == CaptionMode::original) {
+                scene.lines.push_back({
+                    .text = original, .design_font_size = 25.0,
+                    .design_center_x = 960.0, .design_baseline_y = 934.0});
+            } else if (state.bottom_caption_mode == CaptionMode::translation) {
+                scene.lines.push_back({
+                    .text = translation, .design_font_size = 25.0,
+                    .design_center_x = 960.0, .design_baseline_y = 934.0});
+            } else {
+                const bool translation_first =
+                    state.bilingual_order == BilingualOrder::translation_first;
+                scene.lines.push_back({
+                    .text = translation_first ? translation : original,
+                    .design_font_size = 25.0,
+                    .design_center_x = 960.0, .design_baseline_y = 909.0});
+                scene.lines.push_back({
+                    .text = translation_first ? original : translation,
+                    .design_font_size = 18.0,
+                    .design_center_x = 960.0, .design_baseline_y = 940.0,
+                    .color = 0xFFE8E7DFu, .opacity = 0.78});
+            }
+        }
+        scenes.push_back(scene);
+        out = scene;
+        return true;
+    }
+};
+
+void test_external_hud_port_applies_settings_without_owning_overlay() {
+    const std::filesystem::path config = test_config(L"external-port");
+    FakeExistingHudSession session;
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = true;
+    options.hold_module_reference = true;
+    options.hud_port.apply =
+        [&session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    CHECK(controller != nullptr);
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(3000, [&]() { return controller->diagnostics().running; }));
+    const auto initial = controller->diagnostics();
+    CHECK(initial.hud_start_error == leonidaradio::hud::OverlayError::none);
+    CHECK(!initial.hud.running && !initial.hud.window_created);
+    {
+        std::lock_guard lock(session.mutex);
+        CHECK(session.scenes.empty());
+    }
+    // 端口是应用入口：无外部窗口也能启动设置宿主，修改时驱动已有 HUD。
+    const HWND settings_window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    CHECK(settings_window != nullptr);
+    CHECK(controller->set_open(true));
+    CHECK(wait_until(1200, [&]() { return controller->diagnostics().open; }));
+    // 本机为无人交互会话，窗口可能因失焦自动收起；先确定关闭再验证页面预览语义。
+    CHECK(controller->set_open(false));
+    CHECK(wait_until(1200, [&]() { return !controller->diagnostics().open; }));
+    CHECK(controller->set_han_spacing(-25));
+    CHECK(wait_until(1600, [&]() {
+        const auto state = controller->diagnostics();
+        return state.state.han_spacing_percent == -25 &&
+               state.hud_scene.spacing_percent == -25 &&
+               state.hud_update_count == 1;
+    }));
+    {
+        std::lock_guard lock(session.mutex);
+        CHECK(session.states.size() == 1);
+        CHECK(session.states.back().han_spacing_percent == -25);
+        CHECK(session.scenes.size() == 1);
+        CHECK(session.scenes.back().spacing_percent == -25);
+        CHECK(session.scenes.back().lines.size() == 1);
+        CHECK(session.scenes.back().lines[0].text == L"把车窗摇下来吧，让海风陪你走完这一段。");
+    }
+    const auto applied = controller->diagnostics();
+    CHECK(applied.preview_chinese_width > initial.preview_chinese_width);
+    CHECK(applied.save_count >= 1);
+    CHECK(read_utf8(config).find("-25") != std::string::npos);
+
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(controller->set_lyrics_mode(CaptionMode::original));
+    CHECK(wait_until(1200, [&]() {
+        const auto state = controller->diagnostics();
+        // 原文模式只显示英文行，预览跟随刚调整的歌词通道。
+        return state.state.lyrics_mode == CaptionMode::original &&
+               !state.preview_chinese_visible && state.preview_english_visible &&
+               state.preview_first_text == L"The coast road is clear. Meet me by the old diner.";
+    }));
+    CHECK(controller->set_bottom_caption_mode(CaptionMode::bilingual));
+    CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
+    CHECK(wait_until(1500, [&]() {
+        const auto state = controller->diagnostics();
+        return state.hud_scene.lines.size() == 2 &&
+               state.hud_scene.lines[0].text.find(L"Roll your window down") != std::wstring::npos &&
+               state.hud_scene.lines[1].text == L"把车窗摇下来吧，让海风陪你走完这一段。" &&
+               state.preview_first_text == L"The coast road is clear. Meet me by the old diner." &&
+               state.preview_second_text == L"海岸公路畅通，在旧餐馆旁会合。";
+    }));
+    {
+        std::lock_guard lock(session.mutex);
+        CHECK(session.states.back().bottom_caption_mode == CaptionMode::bilingual);
+        CHECK(session.states.back().bilingual_order == BilingualOrder::original_first);
+        CHECK(session.states.back().lyrics_mode == CaptionMode::original);
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    // 退出设置宿主不会停止或清理现有 HUD 会话。
+    pump_messages(80);
+    CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+
+    // 外部会话拒绝时，不把失败应用计为成功，也不覆盖控制器上次已接受场景。
+    FakeExistingHudSession rejecting;
+    rejecting.accept = false;
+    SettingsOptions reject_options = options;
+    reject_options.hud_port.apply =
+        [&rejecting](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return rejecting.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> rejected;
+    CHECK(SettingsController::start(reject_options, rejected));
+    if (rejected) {
+        CHECK(wait_until(2500, [&]() { return rejected->diagnostics().running; }));
+        const auto before = rejected->diagnostics();
+        CHECK(before.hud_update_count == 0);
+        CHECK(rejected->set_han_spacing(-30));
+        CHECK(wait_until(1200, [&]() {
+            return rejected->diagnostics().state.han_spacing_percent == -30;
+        }));
+        CHECK(rejected->diagnostics().hud_update_count == 0);
+        CHECK(rejected->diagnostics().hud_scene.spacing_percent == before.hud_scene.spacing_percent);
+        rejected->request_stop();
+        CHECK(rejected->wait_until_exited(3000));
+        pump_messages(80);
+    }
 }
 
 void test_persistence_and_recovery_contract() {
@@ -546,6 +756,7 @@ int main() {
     test_persistence_and_recovery_contract();
     test_hotkey_controls_live_hud_autosave_and_restart();
     test_caption_mode_and_order_drive_hud_and_preview();
+    test_external_hud_port_applies_settings_without_owning_overlay();
     test_focus_loss_and_escape_release_the_window();
     if (failures != 0) {
         std::fprintf(stderr, "%d settings runtime test checks failed\n", failures);
