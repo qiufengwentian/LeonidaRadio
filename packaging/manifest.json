@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "name": "LeonidaRadio",
+  "version": "0.1.0",
+  "archive": {
+    "filename": "LeonidaRadio-0.1.0-windows-x64-test.zip",
+    "format": "zip",
+    "compression": "deflate",
+    "compression_level": 9,
+    "timestamp": [1980, 1, 1, 0, 0, 0],
+    "creator": {
+      "python": "3.14.6",
+      "zlib_runtime": "1.3.2"
+    }
+  },
+  "executable": "LeonidaRadio.asi",
+  "companion": "LeonidaRadio",
+  "files": {
+    "README.md": "docs/installation.md",
+    "locales/zh-CN.json": "packaging/locales/zh-CN.json",
+    "locales/zh-TW.json": "packaging/locales/zh-TW.json",
+    "locales/en.json": "packaging/locales/en.json",
+    "fonts/Maple.ttf": "demos/hud/Maple.ttf",
+    "fonts/LICENSE.txt": "demos/hud/LICENSE.txt",
+    "licenses/LeonidaRadio-GPL-3.0.txt": "LICENSE"
+  },
+  "directories": [
+    "config",
+    "profiles",
+    "fonts",
+    "locales",
+    "resources",
+    "overrides",
+    "cache",
+    "logs"
+  ],
+  "licenses": [
+    {
+      "component": "Maple Mono CN Regular",
+      "identifier": "OFL-1.1",
+      "asset": "fonts/LICENSE.txt"
+    },
+    {
+      "component": "LeonidaRadio",
+      "identifier": "GPL-3.0-only",
+      "asset": "licenses/LeonidaRadio-GPL-3.0.txt"
+    }
+  ]
+}
