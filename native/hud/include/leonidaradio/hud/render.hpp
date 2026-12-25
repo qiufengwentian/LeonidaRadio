@@ -2,6 +2,8 @@
 
 #include "leonidaradio/hud/layout.hpp"
 
+#include <windows.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -25,7 +27,21 @@ struct TextShadowStyle {
     double offset_y = 2.0;
     double blur_sigma = 2.5;
     std::uint32_t color = 0x99000000u;
+    // Offset and sigma are authored in 1920x1080 design pixels. The overlay
+    // applies the same stage scale as the glyph layout and positions.
+    double design_scale = 1.0;
 };
+
+// Differs from the plain success boolean so a Direct2D context can report
+// D2DERR_RECREATE_TARGET and a removed DXGI device without losing the cause.
+enum class RenderOutcome {
+    ok,
+    target_lost,
+    failed,
+};
+
+[[nodiscard]] RenderOutcome render_outcome_from_end_draw(
+    HRESULT end_draw_result, bool drew_any) noexcept;
 
 class NativeTextRenderer {
 public:
@@ -34,9 +50,9 @@ public:
     NativeTextRenderer(const NativeTextRenderer&) = delete;
     NativeTextRenderer& operator=(const NativeTextRenderer&) = delete;
 
-    [[nodiscard]] bool clear_target(void* render_target) const;
+    [[nodiscard]] RenderOutcome clear_target(void* render_target) const;
 
-    [[nodiscard]] bool draw_glyph_runs(
+    [[nodiscard]] RenderOutcome draw_glyph_runs(
         void* render_target,
         const LineLayout& layout,
         double origin_x,

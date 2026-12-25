@@ -537,14 +537,18 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
     }
     graphics.d2d_context->SetTarget(bitmap.Get());
     graphics.d2d_context->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    if (!renderer.clear_target(graphics.d2d_context.Get())) {
+    const RenderOutcome clear_outcome = renderer.clear_target(graphics.d2d_context.Get());
+    if (clear_outcome != RenderOutcome::ok) {
         graphics.d2d_context->SetTarget(nullptr);
         bitmap.Reset();
         dxgi_surface.Reset();
         graphics.surface->EndDraw();
-        return DrawOutcome::failed;
+        return clear_outcome == RenderOutcome::target_lost
+            ? DrawOutcome::target_lost : DrawOutcome::failed;
     }
     bool drew_any = false;
+    TextShadowStyle shadow;
+    shadow.design_scale = scale;
     std::size_t layout_index = 0;
     for (std::size_t index = 0; index < scene.lines.size(); ++index) {
         const HudLineSpec& line = scene.lines[index];
@@ -558,13 +562,23 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
         const double origin_x =
             stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
         const double origin_y = stage.offset_y + line.design_baseline_y * scale;
-        drew_any = renderer.draw_glyph_runs(
+        const RenderOutcome draw_outcome = renderer.draw_glyph_runs(
             graphics.d2d_context.Get(),
             *line_layout,
             origin_x,
             origin_y,
             line.color,
-            line.opacity) || drew_any;
+            line.opacity,
+            shadow);
+        if (draw_outcome != RenderOutcome::ok) {
+            graphics.d2d_context->SetTarget(nullptr);
+            bitmap.Reset();
+            dxgi_surface.Reset();
+            (void)graphics.surface->EndDraw();
+            return draw_outcome == RenderOutcome::target_lost
+                ? DrawOutcome::target_lost : DrawOutcome::failed;
+        }
+        drew_any = true;
     }
     if (!drew_any) {
         graphics.d2d_context->SetTarget(nullptr);

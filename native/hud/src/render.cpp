@@ -187,20 +187,32 @@ bool record_glyph_runs(
 
 }  // namespace
 
+RenderOutcome render_outcome_from_end_draw(
+    HRESULT end_draw_result, bool drew_any) noexcept {
+    if (end_draw_result == D2DERR_RECREATE_TARGET ||
+        end_draw_result == DXGI_ERROR_DEVICE_REMOVED ||
+        end_draw_result == DXGI_ERROR_DEVICE_RESET ||
+        end_draw_result == DXGI_ERROR_DEVICE_HUNG) {
+        return RenderOutcome::target_lost;
+    }
+    return SUCCEEDED(end_draw_result) && drew_any
+        ? RenderOutcome::ok : RenderOutcome::failed;
+}
+
 NativeTextRenderer::NativeTextRenderer() = default;
 NativeTextRenderer::~NativeTextRenderer() = default;
 
-bool NativeTextRenderer::clear_target(void* render_target) const {
+RenderOutcome NativeTextRenderer::clear_target(void* render_target) const {
     auto* target = static_cast<ID2D1DeviceContext*>(render_target);
     if (target == nullptr) {
-        return false;
+        return RenderOutcome::failed;
     }
     target->BeginDraw();
     target->Clear(D2D1::ColorF(0, 0.0f));
-    return SUCCEEDED(target->EndDraw());
+    return render_outcome_from_end_draw(target->EndDraw(), true);
 }
 
-bool NativeTextRenderer::draw_glyph_runs(
+RenderOutcome NativeTextRenderer::draw_glyph_runs(
     void* render_target,
     const LineLayout& layout,
     double origin_x,
@@ -210,13 +222,13 @@ bool NativeTextRenderer::draw_glyph_runs(
     const TextShadowStyle& shadow) const {
     auto* target = static_cast<ID2D1DeviceContext*>(render_target);
     if (target == nullptr || layout.native_font_face == nullptr || opacity <= 0.0) {
-        return false;
+        return RenderOutcome::failed;
     }
     if (!shadow.enabled || shadow.color == 0) {
         target->BeginDraw();
         const bool drew = record_glyph_runs(
             target, layout, origin_x, origin_y, text_color, opacity);
-        return SUCCEEDED(target->EndDraw()) && drew;
+        return render_outcome_from_end_draw(target->EndDraw(), drew);
     }
     // DrawGlyphRun cannot draw into a command list's own target while the
     // shadow effect consumes that list (D1159). Record closed text geometry
@@ -226,7 +238,7 @@ bool NativeTextRenderer::draw_glyph_runs(
     target->GetTarget(previous_target.GetAddressOf());
     ComPtr<ID2D1CommandList> glyphs;
     if (FAILED(target->CreateCommandList(glyphs.GetAddressOf()))) {
-        return false;
+        return RenderOutcome::failed;
     }
     target->SetTarget(glyphs.Get());
     target->BeginDraw();
@@ -238,16 +250,30 @@ bool NativeTextRenderer::draw_glyph_runs(
     const HRESULT recorded_result = target->EndDraw();
     const HRESULT close_result = glyphs->Close();
     target->SetTarget(previous_target.Get());
+    if (recorded_result == D2DERR_RECREATE_TARGET ||
+        recorded_result == DXGI_ERROR_DEVICE_REMOVED ||
+        recorded_result == DXGI_ERROR_DEVICE_RESET ||
+        recorded_result == DXGI_ERROR_DEVICE_HUNG) {
+        return RenderOutcome::target_lost;
+    }
     if (!recorded || FAILED(recorded_result) || FAILED(close_result)) {
-        return false;
+        return RenderOutcome::failed;
     }
     ComPtr<ID2D1Effect> effect;
+    const auto draw_plain = [&]() -> RenderOutcome {
+        target->BeginDraw();
+        const bool drew = record_glyph_runs(
+            target, layout, origin_x, origin_y, text_color, opacity);
+        return render_outcome_from_end_draw(target->EndDraw(), drew);
+    };
     if (FAILED(target->CreateEffect(kShadowEffectId, effect.GetAddressOf()))) {
         // Keep a readable baseline if a driver rejects the optional effect.
-        return record_glyph_runs(
-            target, layout, origin_x, origin_y, text_color, opacity);
+        return draw_plain();
     }
-    const FLOAT sigma = static_cast<FLOAT>(std::max(0.0, shadow.blur_sigma));
+    const double scale = shadow.design_scale > 0.0 &&
+                         std::isfinite(shadow.design_scale) ? shadow.design_scale : 1.0;
+    const FLOAT sigma = static_cast<FLOAT>(
+        std::max(0.0, shadow.blur_sigma * scale));
     const D2D1_VECTOR_4F color{
         static_cast<FLOAT>((shadow.color >> 16) & 0xFFu) / 255.0f,
         static_cast<FLOAT>((shadow.color >> 8) & 0xFFu) / 255.0f,
@@ -255,19 +281,19 @@ bool NativeTextRenderer::draw_glyph_runs(
         static_cast<FLOAT>((shadow.color >> 24) & 0xFFu) / 255.0f};
     if (FAILED(effect->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, sigma)) ||
         FAILED(effect->SetValue(D2D1_SHADOW_PROP_COLOR, color))) {
-        return record_glyph_runs(
-            target, layout, origin_x, origin_y, text_color, opacity);
+        return draw_plain();
     }
     effect->SetInput(0, glyphs.Get());
     const D2D1_POINT_2F shadow_offset{
-        static_cast<FLOAT>(shadow.offset_x), static_cast<FLOAT>(shadow.offset_y)};
+        static_cast<FLOAT>(shadow.offset_x * scale),
+        static_cast<FLOAT>(shadow.offset_y * scale)};
     target->BeginDraw();
     target->DrawImage(
         effect.Get(), &shadow_offset, nullptr,
         D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     const bool drew = record_glyph_runs(
         target, layout, origin_x, origin_y, text_color, opacity);
-    return SUCCEEDED(target->EndDraw()) && drew;
+    return render_outcome_from_end_draw(target->EndDraw(), drew);
 }
 
 OffscreenFrame NativeTextRenderer::render_offscreen(
@@ -366,13 +392,13 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
     target->SetTarget(render_bitmap.Get());
     target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    if (!clear_target(target.Get())) {
+    if (clear_target(target.Get()) != RenderOutcome::ok) {
         return frame;
     }
-    const bool drew = draw_glyph_runs(
+    const RenderOutcome outcome = draw_glyph_runs(
         target.Get(), layout, origin_x, origin_y, text_color, opacity, shadow);
     target->SetTarget(nullptr);
-    if (!drew) {
+    if (outcome != RenderOutcome::ok) {
         return frame;
     }
     // D2D1.1 flushes device-context commands with Flush (not a D3D11 immediate

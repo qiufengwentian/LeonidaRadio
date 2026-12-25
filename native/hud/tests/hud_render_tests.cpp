@@ -2,11 +2,14 @@
 #include "leonidaradio/hud/layout.hpp"
 #include "leonidaradio/hud/render.hpp"
 
+#include <d2d1.h>
+#include <dxgi.h>
 #include <objbase.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -164,6 +167,106 @@ void test_glyph_runs_have_a_light_shadow_and_can_disable_it() {
     CHECK(shadow_stats.max_alpha >= 240 && shadow_stats.max_alpha <= 255);
 }
 
+void test_shadow_follows_the_hud_design_stage_scale() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto layout = cache->layout_line(
+        L"海岸 Shaping", {.font_size = 96.0, .spacing_percent = -40});
+    CHECK(layout != nullptr);
+    if (!layout) {
+        return;
+    }
+    // Check first that the public style rejects the old unscaled kernel when
+    // the glyph itself stays at its 4K size.
+    auto layout_at_4k = cache->layout_line(
+        L"海岸 Shaping", {.font_size = 192.0, .spacing_percent = -40});
+    CHECK(layout_at_4k != nullptr);
+    if (!layout_at_4k) {
+        return;
+    }
+    leonidaradio::hud::TextShadowStyle unscaled;
+    auto scaled = unscaled;
+    scaled.design_scale = 2.0;
+    const auto at_1080 = renderer->render_offscreen(
+        *font, *layout, 1200, 520, 40.0, 160.0, 0xFFFFFEF5u, 1.0, {}, unscaled);
+    const auto at_4k_unscaled_shadow = renderer->render_offscreen(
+        *font, *layout_at_4k, 1200, 520, 40.0, 160.0, 0xFFFFFEF5u, 1.0, {}, unscaled);
+    const auto at_4k = renderer->render_offscreen(
+        *font, *layout_at_4k, 1200, 520, 40.0, 160.0, 0xFFFFFEF5u, 1.0, {}, scaled);
+    CHECK(at_1080.premultiplied_bgra.size() == at_4k.premultiplied_bgra.size());
+    CHECK(at_4k.premultiplied_bgra != at_4k_unscaled_shadow.premultiplied_bgra);
+    const auto small_shadow = analyze(at_1080);
+    const auto unscaled_shadow = analyze(at_4k_unscaled_shadow);
+    const auto large_shadow = analyze(at_4k);
+    CHECK(large_shadow.transparent < small_shadow.transparent);
+    CHECK(large_shadow.max_y > small_shadow.max_y);
+    // An unscaled shadow grows much less around doubled glyphs than around
+    // the 1080 design glyphs. A design-scaled shadow grows proportionally.
+    const std::int64_t small_extent = static_cast<std::int64_t>(small_shadow.max_y) - small_shadow.min_y;
+    const std::int64_t unscaled_extent = static_cast<std::int64_t>(unscaled_shadow.max_y) - unscaled_shadow.min_y;
+    const std::int64_t large_extent = static_cast<std::int64_t>(large_shadow.max_y) - large_shadow.min_y;
+    std::fprintf(stderr, "shadow extents: 1080=%lld 4k-unscaled=%lld 4k-scaled=%lld\n",
+        static_cast<long long>(small_extent), static_cast<long long>(unscaled_extent),
+        static_cast<long long>(large_extent));
+    CHECK(large_extent > unscaled_extent + 4);
+}
+
+void test_rejected_shadow_properties_fall_back_to_readable_plain_text() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto layout = cache->layout_line(
+        L"海岸 Shaping", {.font_size = 48.0, .spacing_percent = -40});
+    CHECK(layout != nullptr);
+    if (!layout) {
+        return;
+    }
+    leonidaradio::hud::TextShadowStyle rejected;
+    rejected.blur_sigma = std::numeric_limits<double>::infinity();
+    const auto fallback = renderer->render_offscreen(
+        *font, *layout, 760, 180, 40.0, 90.0, 0xFFFFFEF5u, 1.0, {}, rejected);
+    const auto plain = renderer->render_offscreen(
+        *font, *layout, 760, 180, 40.0, 90.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    CHECK(fallback.premultiplied_bgra.size() == plain.premultiplied_bgra.size());
+    CHECK(plain.premultiplied_bgra.size() == static_cast<std::size_t>(plain.stride) * plain.height);
+    int max_delta = 0;
+    for (std::size_t i = 0; i < plain.premultiplied_bgra.size(); ++i) {
+        const int delta = static_cast<int>(fallback.premultiplied_bgra[i]) -
+                          static_cast<int>(plain.premultiplied_bgra[i]);
+        max_delta = std::max(max_delta, std::abs(delta));
+    }
+    // Separate real WARP rasterizations can differ by one 8-bit coverage
+    // step. The readable fallback still has full glyph coverage and no shadow.
+    CHECK(max_delta <= 1);
+    CHECK(analyze(fallback).opaque == analyze(plain).opaque);
+    CHECK(analyze(fallback).opaque > 1000);
+}
+
+void test_end_draw_device_loss_preserves_target_lost_outcome() {
+    using leonidaradio::hud::RenderOutcome;
+    using leonidaradio::hud::render_outcome_from_end_draw;
+    CHECK(render_outcome_from_end_draw(S_OK, true) == RenderOutcome::ok);
+    CHECK(render_outcome_from_end_draw(S_OK, false) == RenderOutcome::failed);
+    CHECK(render_outcome_from_end_draw(E_FAIL, true) == RenderOutcome::failed);
+    for (const HRESULT lost : {D2DERR_RECREATE_TARGET,
+                               DXGI_ERROR_DEVICE_REMOVED,
+                               DXGI_ERROR_DEVICE_RESET,
+                               DXGI_ERROR_DEVICE_HUNG}) {
+        CHECK(render_outcome_from_end_draw(lost, true) == RenderOutcome::target_lost);
+        CHECK(render_outcome_from_end_draw(lost, false) == RenderOutcome::target_lost);
+    }
+}
+
 void test_font_size_and_spacing_change_the_native_pixels() {
     auto font = load_font();
     CHECK(font != nullptr);
@@ -227,6 +330,9 @@ int main() {
     std::filesystem::create_directories(output_dir(), ignored);
     test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable();
     test_glyph_runs_have_a_light_shadow_and_can_disable_it();
+    test_shadow_follows_the_hud_design_stage_scale();
+    test_rejected_shadow_properties_fall_back_to_readable_plain_text();
+    test_end_draw_device_loss_preserves_target_lost_outcome();
     test_font_size_and_spacing_change_the_native_pixels();
     CoUninitialize();
     if (failures != 0) {
