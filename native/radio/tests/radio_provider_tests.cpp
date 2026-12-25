@@ -1,6 +1,7 @@
 #include "leonidaradio/radio/radio_playback.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 
@@ -253,7 +254,7 @@ void test_station_switch_with_same_recording_rotates_generation() {
            "the new station generation admits only its own mapped sample");
 }
 
-void test_backward_progress_and_late_samples_rotate_generation() {
+void test_backward_progress_invalidates_but_late_samples_are_rejected() {
     RadioProvider provider("Xbox Series 1.0.2.1", 1);
     provider.install_verified_mapping(
         MappingBatch{"Xbox Series 1.0.2.1", "radio", "rev-1", 1},
@@ -288,29 +289,54 @@ void test_backward_progress_and_late_samples_rotate_generation() {
     late.sample_sequence = 11;
     late.host_monotonic_ms = 1750;
     const ProviderReport late_report = provider.observe(late);
-    expect(!late_report.audible_playing() && late_report.generation > recovered.generation,
-           "an out-of-order sample invalidates the active generation");
-    expect(!provider.mapped_identity_admitted(recovered.generation, "audio_test_100", "rev-1", 10500),
-           "query from the playback generation replaced by a late sample is rejected");
+    expect(late_report.audible_playing() && late_report.generation == recovered.generation &&
+               late_report.sample_sequence == recovered.sample_sequence &&
+               late_report.subtitle.position_ms == recovered.subtitle.position_ms,
+           "an out-of-order sample is rejected without replacing the active report");
+    expect(provider.mapped_identity_admitted(recovered.generation, "audio_test_100", "rev-1", 10500),
+           "the active playback generation remains admissible after a late sample");
 
     RawPlaybackObservation host_backwards = healthy(100, 180000, 11.0);
     host_backwards.sample_sequence = 20;
     host_backwards.host_monotonic_ms = 1000;
     const ProviderReport host_late = provider.observe(host_backwards);
-    expect(!host_late.audible_playing(),
-           "a sample with an earlier host sampling time is rejected");
+    expect(host_late.audible_playing() && host_late.generation == recovered.generation &&
+               host_late.sample_sequence == recovered.sample_sequence &&
+               host_late.sample_host_monotonic_ms == recovered.sample_host_monotonic_ms &&
+               host_late.subtitle.position_ms == recovered.subtitle.position_ms,
+           "a sample with an earlier host sampling time is rejected without changing playback");
 
     RawPlaybackObservation newer = healthy(100, 180000, 11.25);
     newer.sample_sequence = 21;
     newer.host_monotonic_ms = 2000;
     const ProviderReport recovered_again = provider.observe(newer);
-    expect(recovered_again.audible_playing(), "a strictly newer sample recovers the provider");
+    expect(recovered_again.audible_playing() &&
+               recovered_again.generation == recovered.generation &&
+               recovered_again.subtitle.position_ms == 11250 &&
+               recovered_again.sample_sequence == 21,
+           "a strictly newer sample advances progress in the same generation");
 
     RawPlaybackObservation duplicate = healthy(100, 180000, 11.5);
     duplicate.sample_sequence = 21;
     duplicate.host_monotonic_ms = 2250;
-    expect(!provider.observe(duplicate).audible_playing(),
-           "a duplicate sample sequence cannot become playable after a valid sample");
+    const ProviderReport duplicate_report = provider.observe(duplicate);
+    expect(duplicate_report.audible_playing() &&
+               duplicate_report.generation == recovered_again.generation &&
+               duplicate_report.sample_sequence == recovered_again.sample_sequence &&
+               duplicate_report.subtitle.position_ms == recovered_again.subtitle.position_ms,
+           "a duplicate sample sequence is rejected without changing the active report");
+    expect(provider.report().generation == recovered_again.generation &&
+               provider.report().sample_sequence == 21 &&
+               provider.report().subtitle.position_ms == 11250,
+           "rejected duplicate samples do not replace the stored watermarks or progress");
+
+    RawPlaybackObservation continuous = healthy(100, 180000, 11.75);
+    continuous.sample_sequence = 22;
+    continuous.host_monotonic_ms = 2500;
+    const ProviderReport continued = provider.observe(continuous);
+    expect(continued.audible_playing() && continued.generation == recovered_again.generation &&
+               continued.sample_sequence == 22 && continued.subtitle.position_ms == 11750,
+           "the next fresh sample continues from the preserved generation and watermark");
 }
 
 void test_switch_back_requires_new_station_and_fresh_progress() {
@@ -401,7 +427,7 @@ void test_diagnostics_expose_raw_candidates_without_claiming_clock() {
                line.find("sample_host_time_role=ordering_only") != std::string::npos,
            "diagnostic keeps sample sequence and host sampling time as ordering data");
     expect(line.find("recording_kind=edit") != std::string::npos &&
-               line.find("recording_scheme=radio-scheme") != std::string::npos &&
+               line.find("recording_scheme=\"radio-scheme\"") != std::string::npos &&
                line.find("recording_primary=4660") != std::string::npos &&
                line.find("recording_secondary=77") != std::string::npos &&
                line.find("recording_duration_ms=180000") != std::string::npos,
@@ -429,6 +455,48 @@ void test_diagnostics_expose_raw_candidates_without_claiming_clock() {
            "rejected raw progress remains visible as a candidate with its unit");
 }
 
+void test_diagnostics_escape_scheme_and_preserve_raw_double_precision() {
+    RadioProvider provider("Xbox Series 1.0.2.1", 1);
+    RawPlaybackObservation raw = healthy(100, 180000, 1.0);
+    raw.sample_sequence = 51;
+    raw.host_monotonic_ms = 171717;
+    raw.recording->scheme = "radio\"quoted\\slash\nline\rreturn\ttab";
+    raw.recording->scheme.push_back('\x01');
+    raw.recording->scheme += "end";
+    raw.recording->scheme.push_back('\x7F');
+    const double precise_position = 1.2345678901234567;
+    raw.position->value = precise_position;
+    raw.position->unit = RawUnit::milliseconds;
+    const ProviderReport observed = provider.observe(raw);
+    expect(observed.recording.has_value() && observed.raw_position.has_value(),
+           "diagnostic fixture keeps the escaped scheme and precise raw position");
+
+    const std::string line = provider.diagnostics();
+    expect(line.find("recording_scheme=\"radio\\\"quoted\\\\slash\\nline\\rreturn\\ttab\\x01end\\x7F\"") !=
+               std::string::npos,
+           "free-text recording scheme uses the established log escaping");
+    expect(line.find('\n') == std::string::npos && line.find('\r') == std::string::npos &&
+               line.find('\t') == std::string::npos,
+           "escaped scheme text cannot inject control characters or log lines");
+
+    const std::string prefix = " raw_position=";
+    const size_t field = line.find(prefix);
+    expect(field != std::string::npos, "raw position field remains present in diagnostics");
+    const size_t value_start = field + prefix.size();
+    const size_t value_end = line.find(' ', value_start);
+    const std::string token = line.substr(value_start, value_end - value_start);
+    char* parsed_end = nullptr;
+    const double parsed = std::strtod(token.c_str(), &parsed_end);
+    expect(parsed_end == token.c_str() + token.size() && parsed == precise_position,
+           "raw double diagnostics round-trip at max_digits10 precision");
+    expect(line.find("position=candidate") != std::string::npos &&
+               line.find("state=invalid_state") != std::string::npos &&
+               line.find("mapping=unverified missing=verified_recording_to_audio_id_mapping") !=
+                   std::string::npos &&
+               line.find("reasons=mapping_unavailable") != std::string::npos,
+           "high-precision raw position remains a diagnostic candidate without inventing progress");
+}
+
 }  // namespace
 
 int main() {
@@ -441,10 +509,11 @@ int main() {
     test_ambiguous_and_revisioned_mappings_fail_closed();
     test_sample_level_sequence_reports_stable_identity_and_progress();
     test_station_switch_with_same_recording_rotates_generation();
-    test_backward_progress_and_late_samples_rotate_generation();
+    test_backward_progress_invalidates_but_late_samples_are_rejected();
     test_switch_back_requires_new_station_and_fresh_progress();
     test_invalidate_clears_report_identity_and_progress();
     test_diagnostics_expose_raw_candidates_without_claiming_clock();
+    test_diagnostics_escape_scheme_and_preserve_raw_double_precision();
     if (failures != 0) {
         std::cerr << failures << " radio provider assertion(s) failed\n";
         return 1;

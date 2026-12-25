@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -97,8 +98,47 @@ const char* clock_source_text(ClockSource source) noexcept {
 
 std::string decimal_number(double value) {
     std::ostringstream stream;
-    stream << std::setprecision(15) << value;
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
     return stream.str();
+}
+
+std::string quoted_text(const std::string& value) {
+    std::string quoted;
+    quoted.reserve(value.size() + 2);
+    quoted.push_back('"');
+    for (const unsigned char character : value) {
+        switch (character) {
+            case '"':
+                quoted += "\\\"";
+                break;
+            case '\\':
+                quoted += "\\\\";
+                break;
+            case '\n':
+                quoted += "\\n";
+                break;
+            case '\r':
+                quoted += "\\r";
+                break;
+            case '\t':
+                quoted += "\\t";
+                break;
+            default:
+                if (character < 0x20u || character == 0x7Fu) {
+                    char escaped[8];
+                    const int length = std::snprintf(
+                        escaped, sizeof(escaped), "\\x%02X", static_cast<unsigned int>(character));
+                    if (length > 0) {
+                        quoted.append(escaped, static_cast<size_t>(length));
+                    }
+                } else {
+                    quoted.push_back(static_cast<char>(character));
+                }
+                break;
+        }
+    }
+    quoted.push_back('"');
+    return quoted;
 }
 
 }  // namespace
@@ -192,7 +232,17 @@ ProviderReport RadioProvider::observe(const RawPlaybackObservation& raw,
               raw.host_monotonic_ms >= last_seen_host_monotonic_ms_));
         const bool late_sample = !sample_ordered;
         if (late_sample) {
-            reasons |= reject_bit(RejectReason::invalid_sample_order);
+            // A stale observation cannot alter the currently admitted sample.
+            // Keep the active report, generation, progress and watermarks;
+            // only a missing/invalid sample is surfaced as its own rejection.
+            if (!active_recording_.has_value()) {
+                next.state = ReportState::invalid_state;
+                next.reasons = reasons | reject_bit(RejectReason::invalid_sample_order);
+                next.subtitle.generation = generation_;
+                next.subtitle.playing = false;
+                report_ = std::move(next);
+            }
+            return report_;
         }
         const bool active = reasons == 0;
         if (active && raw.recording.has_value() && position.has_value()) {
@@ -214,11 +264,9 @@ ProviderReport RadioProvider::observe(const RawPlaybackObservation& raw,
             if (report_.state == ReportState::playing) {
                 ++generation_;
             }
-            if (!late_sample) {
-                has_seen_sample_ = true;
-                last_seen_sequence_ = raw.sample_sequence;
-                last_seen_host_monotonic_ms_ = raw.host_monotonic_ms;
-            }
+            has_seen_sample_ = true;
+            last_seen_sequence_ = raw.sample_sequence;
+            last_seen_host_monotonic_ms_ = raw.host_monotonic_ms;
         }
 
         next.generation = generation_;
@@ -348,7 +396,7 @@ std::string RadioProvider::diagnostics() const {
     if (report_.recording.has_value()) {
         const RecordingKey& key = *report_.recording;
         line += " recording_kind=" + std::string(recording_kind_text(key.kind));
-        line += " recording_scheme=" + key.scheme;
+        line += " recording_scheme=" + quoted_text(key.scheme);
         line += " recording_primary=" + std::to_string(key.primary);
         if (key.secondary.has_value()) {
             line += " recording_secondary=" + std::to_string(*key.secondary);
