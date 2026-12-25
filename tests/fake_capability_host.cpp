@@ -28,16 +28,22 @@ struct LoadedPlugin {
     std::wstring path;
 };
 
+struct RetiredModule {
+    std::wstring path;
+};
+
 std::vector<ScriptEntry> g_scripts;
 std::vector<UnloadEntry> g_unload_handlers;
 std::vector<std::string> g_host_logs;
 std::vector<LoadedPlugin> g_loaded_plugins;
+std::vector<RetiredModule> g_retired_modules;
 std::unordered_map<std::string, int> g_features;
 uint32_t g_feature_queries = 0;
 bool g_feature_search_ready = true;
 void* g_runner_fiber = nullptr;
 ScriptEntry* g_current_script = nullptr;
 uint32_t g_hook_version = 0x002000u;
+uint32_t g_radio_station = 0x1234u;
 uint32_t g_game_version = 1794606036u;
 std::string g_hook_build = "0.32.0 release test";
 std::string g_game_build = "Xbox Series 1.0.2.1";
@@ -52,6 +58,7 @@ void initialize_defaults() {
     g_hook_build = "0.32.0 release test";
 #endif
     g_game_version = 1794606036u;
+    g_radio_station = 0x1234u;
     g_game_build = "Xbox Series 1.0.2.1";
     g_layer = "larp (larp.exe; game image larp-image-test.dll)";
     g_features.clear();
@@ -183,7 +190,7 @@ __declspec(dllexport) int getHookFeature(const char* name) {
 }
 
 __declspec(dllexport) uint32_t radioStationNow() {
-    return 0x1234u;
+    return g_radio_station;
 }
 
 #ifndef CAPABILITY_HOST_LEGACY
@@ -213,6 +220,7 @@ __declspec(dllexport) int worldGetNear(int, const void*, float, void*, int) {
 
 __declspec(dllexport) void cap_fake_reset() {
     g_host_logs.clear();
+    g_retired_modules.clear();
     initialize_defaults();
 }
 
@@ -253,7 +261,10 @@ __declspec(dllexport) void cap_fake_run_ticks(unsigned int count) {
     }
 }
 
-__declspec(dllexport) void cap_fake_reload() {
+__declspec(dllexport) int cap_fake_reload() {
+    // The caller checks the result. A nonzero value means the simulated host
+    // released every retired image reference within the bounded wait.
+    g_retired_modules.clear();
     // ViceHook gives plugins their unload callback before it removes script
     // fibers and drops the loader's own module reference.
     const std::vector<UnloadEntry> handlers = std::move(g_unload_handlers);
@@ -271,20 +282,34 @@ __declspec(dllexport) void cap_fake_reload() {
     g_loaded_plugins.clear();
     for (const LoadedPlugin& plugin : loaded) {
         FreeLibrary(plugin.module);
-    }
-    // A reloaded copy can initialize only after the old worker has released
-    // its module hold. Keep the same image path, as these scenarios install
-    // one ASI, and wait for that bounded unload before returning to the test.
-    const ULONGLONG started = GetTickCount64();
-    for (const LoadedPlugin& plugin : loaded) {
-        while (GetModuleHandleW(plugin.path.c_str()) != nullptr) {
-            if (GetTickCount64() - started >= 3000) {
-                break;
-            }
-            Sleep(1);
-        }
+        g_retired_modules.push_back(RetiredModule{plugin.path});
     }
     g_scripts.clear();
+    return cap_fake_wait_for_unloads(3000);
+}
+
+__declspec(dllexport) int cap_fake_wait_for_unloads(unsigned int timeout_ms) {
+    // A reloaded copy can initialize only after the old worker has released
+    // its module hold. The existing path stays mapped until then, so callers
+    // can distinguish a completed unload from a bounded wait timeout.
+    const ULONGLONG started = GetTickCount64();
+    for (;;) {
+        bool any_mapped = false;
+        for (const RetiredModule& retired : g_retired_modules) {
+            if (GetModuleHandleW(retired.path.c_str()) != nullptr) {
+                any_mapped = true;
+                break;
+            }
+        }
+        if (!any_mapped) {
+            g_retired_modules.clear();
+            return 1;
+        }
+        if (GetTickCount64() - started >= timeout_ms) {
+            return 0;
+        }
+        Sleep(1);
+    }
 }
 
 __declspec(dllexport) void cap_fake_set_hook_version(uint32_t version) {
@@ -312,6 +337,10 @@ __declspec(dllexport) void cap_fake_set_feature(const char* name, int value) {
         const std::string key(name);
         g_features[key] = value;
     }
+}
+
+__declspec(dllexport) void cap_fake_set_radio_station(uint32_t station) {
+    g_radio_station = station;
 }
 
 __declspec(dllexport) void cap_fake_set_feature_ready(bool ready) {
