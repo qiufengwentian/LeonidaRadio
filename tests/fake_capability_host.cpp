@@ -18,9 +18,20 @@ struct ScriptEntry {
     bool returned = false;
 };
 
+struct UnloadEntry {
+    HMODULE module = nullptr;
+    void (*handler)() = nullptr;
+};
+
+struct LoadedPlugin {
+    HMODULE module = nullptr;
+    std::wstring path;
+};
+
 std::vector<ScriptEntry> g_scripts;
+std::vector<UnloadEntry> g_unload_handlers;
 std::vector<std::string> g_host_logs;
-std::vector<HMODULE> g_loaded_plugins;
+std::vector<LoadedPlugin> g_loaded_plugins;
 std::unordered_map<std::string, int> g_features;
 uint32_t g_feature_queries = 0;
 bool g_feature_search_ready = true;
@@ -106,7 +117,11 @@ __declspec(dllexport) void scriptWait(DWORD) {
     }
 }
 
-__declspec(dllexport) void unloadHandlerRegister(HMODULE, void (*)()) {}
+__declspec(dllexport) void unloadHandlerRegister(HMODULE module, void (*handler)()) {
+    if (handler != nullptr) {
+        g_unload_handlers.push_back(UnloadEntry{module, handler});
+    }
+}
 
 __declspec(dllexport) void logLine(const char* utf8) {
     g_host_logs.emplace_back(utf8 != nullptr ? utf8 : "");
@@ -209,7 +224,7 @@ __declspec(dllexport) int cap_fake_load_plugin(const wchar_t* path) {
     if (module == nullptr) {
         return 0;
     }
-    g_loaded_plugins.push_back(module);
+    g_loaded_plugins.push_back(LoadedPlugin{module, path});
     return 1;
 }
 
@@ -239,16 +254,35 @@ __declspec(dllexport) void cap_fake_run_ticks(unsigned int count) {
 }
 
 __declspec(dllexport) void cap_fake_reload() {
+    // ViceHook gives plugins their unload callback before it removes script
+    // fibers and drops the loader's own module reference.
+    const std::vector<UnloadEntry> handlers = std::move(g_unload_handlers);
+    g_unload_handlers.clear();
+    for (const UnloadEntry& entry : handlers) {
+        entry.handler();
+    }
     for (ScriptEntry& script : g_scripts) {
         if (script.fiber != nullptr) {
             DeleteFiber(script.fiber);
             script.fiber = nullptr;
         }
     }
-    const std::vector<HMODULE> loaded = std::move(g_loaded_plugins);
+    const std::vector<LoadedPlugin> loaded = std::move(g_loaded_plugins);
     g_loaded_plugins.clear();
-    for (HMODULE module : loaded) {
-        FreeLibrary(module);
+    for (const LoadedPlugin& plugin : loaded) {
+        FreeLibrary(plugin.module);
+    }
+    // A reloaded copy can initialize only after the old worker has released
+    // its module hold. Keep the same image path, as these scenarios install
+    // one ASI, and wait for that bounded unload before returning to the test.
+    const ULONGLONG started = GetTickCount64();
+    for (const LoadedPlugin& plugin : loaded) {
+        while (GetModuleHandleW(plugin.path.c_str()) != nullptr) {
+            if (GetTickCount64() - started >= 3000) {
+                break;
+            }
+            Sleep(1);
+        }
     }
     g_scripts.clear();
 }
