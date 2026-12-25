@@ -38,11 +38,16 @@ endif()
 
 add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
+  src/runtime/hud_owner.cpp
   src/runtime/lifecycle_log.cpp
   src/platform/environment_capabilities.cpp
   src/platform/hook_version.cpp
   src/platform/monotonic_clock.cpp
   src/runtime/plugin_runtime.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/CMakeLists.txt")
+  add_subdirectory(native/hud)
+  target_link_libraries(LeonidaRadio PRIVATE leonidaradio_hud)
+endif()
 set_target_properties(LeonidaRadio PROPERTIES SUFFIX ".asi")
 target_include_directories(LeonidaRadio PRIVATE
   "${LEONIDARADIO_VICEHOOK_SDK}/inc"
