@@ -289,7 +289,7 @@ function configureAndPackage(target) {
     '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_TESTING=OFF',
     `-DLEONIDARADIO_VICEHOOK_SDK=${sdkRoot.replaceAll('\\', '/')}`,
     '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Brepro',
-    '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/Brepro',
+    '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro',
   );
   const configure = runDeveloperCommand(configureArgs);
   assert.equal(configure.status, 0, configure.stderr || configure.stdout);
@@ -301,6 +301,11 @@ function configureAndPackage(target) {
   ];
   const asi = candidates.find(candidate => fs.existsSync(candidate));
   assert.ok(asi, `production target did not produce ${candidates.join(' or ')}`);
+  assert.equal(fs.existsSync(path.join(path.dirname(asi), 'LeonidaRadio.ilk')), false,
+    'Release production ASI must not retain incremental-link state beside the artifact');
+  const buildState = fs.readdirSync(target, { recursive: true }).map(name => path.basename(String(name)));
+  assert.equal(buildState.some(name => /^LeonidaRadio\.ilk$/i.test(name) || /^vc\d+\.pdb$/i.test(name)), false,
+    'Release production build must not use incremental linking or compiler debug state');
   // Build the package from the production root. Its package target must use
   // the ASI from this same clean build, not a copied or separately supplied one.
   const packaged = runDeveloperCommand(
@@ -411,7 +416,7 @@ test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and
   }
   assert.ok(read('packaging/README.md').toString('utf8').includes('M8 · 待实测'));
   const packagingGuide = read('packaging/README.md').toString('utf8');
-  for (const phrase of ['LEONIDARADIO_PACKAGE_CMAKE', 'LEONIDARADIO_PACKAGE_SDK', 'schema_version: 2', 'Python 3.14.6', 'zlib 1.3.2', '/Brepro']) {
+  for (const phrase of ['LEONIDARADIO_PACKAGE_CMAKE', 'LEONIDARADIO_PACKAGE_SDK', 'schema_version: 2', 'Python 3.14.6', 'zlib 1.3.2', '/INCREMENTAL:NO /Brepro']) {
     assert.ok(packagingGuide.includes(phrase), phrase);
   }
 });
@@ -471,6 +476,63 @@ test('root archive target builds the standalone packaging entry from this clean 
     'package receives the ASI target from the same build');
   assert.ok(/DEPENDS LeonidaRadio\b/.test(rootSource), 'package builds only after its production target');
   assert.ok(rootSource.includes('${CMAKE_CURRENT_SOURCE_DIR}/packaging'), 'package configures the manifest-driven entry');
+  assert.ok(rootSource.includes('require_release_package.cmake'),
+    'root package rejects non-Release configurations before invoking the archive entry');
+  assert.ok(rootSource.includes('"-DROOT_CONFIG=$<CONFIG>"'), 'guard checks the selected build configuration');
+});
+
+test('multi-config root package rejects default and Debug calls and still packages Release output',
+  { skip: !process.env.LEONIDARADIO_PACKAGE_SDK
+      ? 'requires LEONIDARADIO_PACKAGE_SDK for an actual multi-config production build'
+      : !/Visual Studio/i.test(process.env.LEONIDARADIO_PACKAGE_GENERATOR || '')
+        ? 'requires LEONIDARADIO_PACKAGE_GENERATOR set to a Visual Studio multi-config generator' : false }, () => {
+  const target = cleanDirectory(path.join(scratch, 'root-multiconfig-package'));
+  const buildRoot = path.relative(root, target).replaceAll('\\', '/');
+  const { sdkRoot, generator, generatorPlatform } = resolveAcceptanceInputs();
+  const testEnvironment = { ...process.env, LEONIDARADIO_PACKAGE_PYTHON: python };
+  const configureArgs = ['-S', '.', '-B', buildRoot, '-G', generator];
+  if (generatorPlatform) configureArgs.push('-A', generatorPlatform);
+  configureArgs.push('-DBUILD_TESTING=OFF', `-DLEONIDARADIO_VICEHOOK_SDK=${sdkRoot.replaceAll('\\', '/')}`);
+  const configure = runDeveloperCommand(configureArgs, { timeout: 180000, env: testEnvironment });
+  assert.equal(configure.status, 0, configure.stderr || configure.stdout);
+  const cache = fs.readFileSync(path.join(target, 'CMakeCache.txt'), 'utf8');
+  assert.match(cache, /^CMAKE_CONFIGURATION_TYPES:STRING=.*Debug.*Release/m,
+    'this regression requires a multi-config build tree');
+
+  for (const args of [
+    ['--build', buildRoot, '--target', 'package'],
+    ['--build', buildRoot, '--config', 'Debug', '--target', 'package'],
+  ]) {
+    const attempted = runDeveloperCommand(args, { timeout: 180000, env: testEnvironment });
+    assert.notEqual(attempted.status, 0, 'non-Release root package call must fail');
+    const output = `${attempted.stdout || ''}\n${attempted.stderr || ''}`;
+    assert.match(output, /root package target only packages Release production output/i);
+    assert.ok(output.includes('--config Release --target package'),
+      'failure names the supported multi-config Release invocation');
+    assert.equal(fs.existsSync(path.join(target, 'packaging', 'dist')), false,
+      'failed non-Release call must not produce or leave an archive');
+  }
+  assert.ok(fs.existsSync(path.join(target, 'Debug', 'LeonidaRadio.asi')),
+    'normal Debug ASI development builds remain available');
+
+  const releaseBuild = runDeveloperCommand(
+    ['--build', buildRoot, '--config', 'Release', '--target', 'LeonidaRadio'],
+    { timeout: 180000, env: testEnvironment });
+  assert.equal(releaseBuild.status, 0, releaseBuild.stderr || releaseBuild.stdout);
+  const releaseAsi = path.join(target, 'Release', 'LeonidaRadio.asi');
+  assert.ok(fs.existsSync(releaseAsi));
+  assert.equal(fs.existsSync(path.join(target, 'Debug', 'LeonidaRadio.asi')), true,
+    'building Release does not remove the normal Debug ASI');
+  assert.notEqual(shaAbsolute(releaseAsi), shaAbsolute(path.join(target, 'Debug', 'LeonidaRadio.asi')));
+  const packaged = runDeveloperCommand(
+    ['--build', buildRoot, '--config', 'Release', '--target', 'package'],
+    { timeout: 180000, env: testEnvironment });
+  assert.equal(packaged.status, 0, packaged.stderr || packaged.stdout);
+  const archive = path.join(target, 'packaging', 'dist', manifest.archive.filename);
+  assert.ok(fs.existsSync(archive), archive);
+  const extracted = extract(archive, path.join(target, 'extracted'));
+  assert.equal(shaAbsolute(path.join(extracted.target, manifest.executable)), shaAbsolute(releaseAsi),
+    'root package consumes the Release ASI, not the Debug build output');
 });
 
 test('the package target installs only whitelisted content, writes the ZIP under dist, and rejects wrong ASI',

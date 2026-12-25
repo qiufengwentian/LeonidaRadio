@@ -94,6 +94,13 @@ void load_and_start(const fs::path& plugin, unsigned int ticks = 2) {
     cap_fake_run_ticks(ticks);
 }
 
+void require_reload_unloaded(const char* phase) {
+    if (cap_fake_reload() != 1) {
+        throw TestFailure(std::string(phase) +
+            ": timed out waiting for the capability host to unload the previous plugin instance");
+    }
+}
+
 constexpr uint32_t kRefreshDelayMs = 300;
 constexpr unsigned int kRapidTicks = 100;
 
@@ -718,10 +725,35 @@ void scenario_reload_diagnostic_once(const fs::path& source_plugin) {
     load_and_start(paths.plugin);
     CHECK(occurrences(host_logs(), "event=capability kind=environment") == 1);
 
-    cap_fake_reload();
+    require_reload_unloaded("reload-diagnostic-once");
     load_and_start(paths.plugin);
     CHECK(occurrences(host_logs(), "event=capability kind=environment") == 2);
     CHECK(occurrences(read_text(paths.log_file), "event=capability kind=environment") == 2);
+}
+
+void scenario_reload_wait_reports_timeout(const fs::path& source_plugin) {
+    cap_fake_reset();
+    const InstallPaths paths = prepare_install(L"reload-wait-reports-timeout", source_plugin);
+    load_and_start(paths.plugin);
+    CHECK(contains(host_logs(), "event=init result=ok"));
+
+    // Hold one extra loader reference so the retired module stays mapped
+    // even after the host and worker release theirs.
+    const HMODULE held = LoadLibraryW(paths.plugin.c_str());
+    CHECK(held != nullptr);
+    bool timed_out = false;
+    const ULONGLONG started = GetTickCount64();
+    try {
+        require_reload_unloaded("reload-wait-reports-timeout");
+    } catch (const TestFailure& error) {
+        timed_out = contains(error.what(),
+            "reload-wait-reports-timeout: timed out waiting for the capability host");
+    }
+    CHECK(GetTickCount64() - started >= 3000);
+    CHECK(timed_out);
+    CHECK(GetModuleHandleW(paths.plugin.c_str()) != nullptr);
+    CHECK(FreeLibrary(held) != FALSE);
+    CHECK(cap_fake_wait_for_unloads(3000) == 1);
 }
 
 void scenario_host_io_failure_isolated(const fs::path& source_plugin) {
@@ -854,6 +886,8 @@ int wmain(int argc, wchar_t** argv) {
             scenario_old_hook(plugin);
         } else if (scenario == L"reload-diagnostic-once") {
             scenario_reload_diagnostic_once(plugin);
+        } else if (scenario == L"reload-wait-reports-timeout") {
+            scenario_reload_wait_reports_timeout(plugin);
         } else if (scenario == L"host-io-failure-isolated") {
             scenario_host_io_failure_isolated(plugin);
         } else if (scenario == L"stability-isolated") {
@@ -864,7 +898,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cerr << "unknown scenario\n";
             return 2;
         }
-        cap_fake_reload();
+        require_reload_unloaded("cleanup");
         std::cout << "PASS: scenario\n";
         return 0;
     } catch (const std::exception& error) {

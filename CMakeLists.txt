@@ -175,6 +175,7 @@ if(BUILD_TESTING)
       unknown-layer
       old-hook
       reload-diagnostic-once
+      reload-wait-reports-timeout
       host-io-failure-isolated
       stability-isolated
       radio-provider-selection-and-switch)
@@ -212,7 +213,17 @@ endif()
 if(CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_MAKE_PROGRAM)
   list(APPEND LEONIDARADIO_ROOT_PACKAGE_ARGS "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
 endif()
+if(CMAKE_CONFIGURATION_TYPES)
+  set(LEONIDARADIO_ROOT_MULTI_CONFIG 1)
+else()
+  set(LEONIDARADIO_ROOT_MULTI_CONFIG 0)
+endif()
 add_custom_target(package
+  COMMAND "${CMAKE_COMMAND}"
+    "-DROOT_CONFIG=$<CONFIG>"
+    "-DROOT_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    "-DROOT_MULTI_CONFIG=${LEONIDARADIO_ROOT_MULTI_CONFIG}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/require_release_package.cmake"
   COMMAND "${CMAKE_COMMAND}" ${LEONIDARADIO_ROOT_PACKAGE_ARGS}
     "-DLEONIDARADIO_PRODUCTION_ASI=$<TARGET_FILE:LeonidaRadio>"
   COMMAND "${CMAKE_COMMAND}" --build "${LEONIDARADIO_PACKAGE_BUILD_DIR}" --config Release --target package
