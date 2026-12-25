@@ -1,0 +1,238 @@
+#include "leonidaradio/hud/font.hpp"
+#include "leonidaradio/hud/layout.hpp"
+#include "leonidaradio/hud/render.hpp"
+
+#include <objbase.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* expression, int line) {
+    if (!condition) {
+        std::fprintf(stderr, "CHECK failed at line %d: %s\n", line, expression);
+        ++failures;
+    }
+}
+
+#define CHECK(expression) check((expression), #expression, __LINE__)
+
+std::unique_ptr<leonidaradio::hud::MapleFont> load_font() {
+    const char* root = std::getenv("LEONIDARADIO_SOURCE_DIR");
+    const auto path = (std::filesystem::path(root != nullptr ? root : ".") / "demos" / "hud" / "Maple.ttf").wstring();
+    std::unique_ptr<leonidaradio::hud::MapleFont> font;
+    const auto error = leonidaradio::hud::MapleFont::open(
+        path, L"Maple Mono CN", "Coastal Road 123 海岸公路", font);
+    CHECK(error == leonidaradio::hud::FontLoadError::none);
+    return font;
+}
+
+std::filesystem::path output_dir() {
+    const char* root = std::getenv("LEONIDARADIO_SOURCE_DIR");
+    return std::filesystem::path(root != nullptr ? root : ".") / ".tmp" / "hud-native";
+}
+
+struct AlphaStats {
+    std::uint64_t transparent = 0;
+    std::uint64_t opaque = 0;
+    std::uint64_t middle = 0;
+    std::uint64_t premultiplied_violations = 0;
+    std::uint32_t max_alpha = 0;
+    std::uint32_t min_x = 0xFFFFFFFFu;
+    std::uint32_t min_y = 0xFFFFFFFFu;
+    std::uint32_t max_x = 0;
+    std::uint32_t max_y = 0;
+};
+
+AlphaStats analyze(const leonidaradio::hud::OffscreenFrame& frame) {
+    AlphaStats stats;
+    for (std::uint32_t y = 0; y < frame.height; ++y) {
+        for (std::uint32_t x = 0; x < frame.width; ++x) {
+            const std::uint8_t* pixel = &frame.premultiplied_bgra[y * frame.stride + x * 4];
+            const std::uint32_t alpha = pixel[3];
+            if (alpha == 0) {
+                ++stats.transparent;
+                CHECK(pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0);
+                continue;
+            }
+            stats.min_x = std::min(stats.min_x, x);
+            stats.min_y = std::min(stats.min_y, y);
+            stats.max_x = std::max(stats.max_x, x);
+            stats.max_y = std::max(stats.max_y, y);
+            stats.max_alpha = std::max(stats.max_alpha, alpha);
+            if (alpha == 255) {
+                ++stats.opaque;
+            } else {
+                ++stats.middle;
+            }
+            if (pixel[0] > alpha || pixel[1] > alpha || pixel[2] > alpha) {
+                ++stats.premultiplied_violations;
+            }
+        }
+    }
+    return stats;
+}
+
+void test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 256);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto layout = cache->layout_line(
+        L"海岸公路 · Sunset FM 123",
+        {.font_size = 96.0, .spacing_percent = -40});
+    CHECK(layout != nullptr);
+    if (!layout) {
+        return;
+    }
+    const auto first = renderer->render_offscreen(
+        *font, *layout, 1800, 220, 48.0, 150.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "fixed-line.pbgra.png");
+    const auto second = renderer->render_offscreen(
+        *font, *layout, 1800, 220, 48.0, 150.0, 0xFFFFFEF5u, 1.0);
+    CHECK(first.premultiplied_bgra.size() == static_cast<std::size_t>(first.stride) * first.height);
+    CHECK(first.premultiplied_bgra == second.premultiplied_bgra);
+    CHECK(cache->statistics().line_layout_builds == 1);
+    CHECK(cache->statistics().cache_hits == 0);
+    const AlphaStats stats = analyze(first);
+    std::fprintf(stderr,
+        "layout width=%.3f height=%.3f top=%.3f bottom=%.3f runs=%zu\n",
+        layout->width, layout->height, layout->top, layout->bottom, layout->runs.size());
+    for (const auto& run : layout->runs) {
+        double advances = 0.0;
+        for (double advance : run.glyph_advances) {
+            advances += advance;
+        }
+        std::fprintf(stderr,
+            "run x=%.3f y=%.3f advance=%.3f em=%.3f glyphs=%zu sum_adv=%.3f\n",
+            run.x, run.y, run.advance, run.font_size, run.glyph_indices.size(), advances);
+    }
+    CHECK(stats.transparent > 300000);
+    CHECK(stats.middle > 1000);
+    CHECK(stats.opaque > 1000);
+    CHECK(stats.premultiplied_violations == 0);
+    CHECK(stats.max_alpha >= 240 && stats.max_alpha <= 255);
+    CHECK(stats.min_x >= 30 && stats.min_x < 100);
+    CHECK(stats.max_x > 1200 && stats.max_x < 1780);
+    CHECK(stats.min_y > 30 && stats.max_y < 210);
+    CHECK(std::filesystem::exists(output_dir() / "fixed-line.pbgra.png"));
+    CHECK(std::filesystem::file_size(output_dir() / "fixed-line.pbgra.png") > 2000);
+
+    const auto color_only = renderer->render_offscreen(
+        *font, *layout, 1800, 220, 48.0, 150.0, 0xFF2FE8C8u, 1.0);
+    CHECK(cache->statistics().line_layout_builds == 1);
+    CHECK(color_only.premultiplied_bgra != first.premultiplied_bgra);
+    CHECK(analyze(color_only).middle > 1000);
+}
+
+void test_glyph_runs_have_a_light_shadow_and_can_disable_it() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto layout = cache->layout_line(
+        L"海风 Shaping", {.font_size = 48.0, .spacing_percent = -40});
+    CHECK(layout != nullptr);
+    if (!layout) {
+        return;
+    }
+    const auto shadowed = renderer->render_offscreen(
+        *font, *layout, 760, 180, 40.0, 90.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "shadow.pbgra.png");
+    const auto plain = renderer->render_offscreen(
+        *font, *layout, 760, 180, 40.0, 90.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    CHECK(shadowed.premultiplied_bgra != plain.premultiplied_bgra);
+    CHECK(shadowed.premultiplied_bgra.size() == plain.premultiplied_bgra.size());
+    const auto shadow_stats = analyze(shadowed);
+    const auto plain_stats = analyze(plain);
+    CHECK(shadow_stats.transparent < plain_stats.transparent);
+    CHECK(shadow_stats.premultiplied_violations == 0);
+    CHECK(plain_stats.premultiplied_violations == 0);
+    CHECK(shadow_stats.max_alpha >= 240 && shadow_stats.max_alpha <= 255);
+}
+
+void test_font_size_and_spacing_change_the_native_pixels() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 256);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto small_layout = cache->layout_line(L"海岸公路", {.font_size = 32.0, .spacing_percent = -40});
+    const auto large_layout = cache->layout_line(L"海岸公路", {.font_size = 64.0, .spacing_percent = -40});
+    const auto normal = cache->layout_line(L"海岸公路", {.font_size = 64.0, .spacing_percent = 0});
+    const auto tight = cache->layout_line(L"海岸公路", {.font_size = 64.0, .spacing_percent = -50});
+    CHECK(small_layout && large_layout && normal && tight);
+    if (!small_layout || !large_layout || !normal || !tight) {
+        return;
+    }
+    const auto small_pixels = renderer->render_offscreen(
+        *font, *small_layout, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "size-48.pbgra.png");
+    const auto large_pixels = renderer->render_offscreen(
+        *font, *large_layout, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "size-96.pbgra.png");
+    CHECK(small_pixels.premultiplied_bgra != large_pixels.premultiplied_bgra);
+    const auto small_box = analyze(small_pixels);
+    const auto large_box = analyze(large_pixels);
+    CHECK(large_box.max_x - large_box.min_x > (small_box.max_x - small_box.min_x) * 1.7);
+    CHECK(large_box.max_y - large_box.min_y > (small_box.max_y - small_box.min_y) * 1.7);
+    CHECK(cache->statistics().line_layout_builds == 4);
+    const auto normal_pixels = renderer->render_offscreen(
+        *font, *normal, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "spacing-0.pbgra.png");
+    const auto tight_pixels = renderer->render_offscreen(
+        *font, *tight, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "spacing-50.pbgra.png");
+    CHECK(normal_pixels.premultiplied_bgra != tight_pixels.premultiplied_bgra);
+    const auto normal_box = analyze(normal_pixels);
+    const auto tight_box = analyze(tight_pixels);
+    CHECK(tight_box.max_x - tight_box.min_x < normal_box.max_x - normal_box.min_x);
+    // The shadow blur expands the ink box beyond the glyph outline. Compare
+    // the actual top rows using no shadow to isolate glyph geometry.
+    const auto normal_plain = renderer->render_offscreen(
+        *font, *normal, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    const auto tight_plain = renderer->render_offscreen(
+        *font, *tight, 800, 220, 40.0, 150.0, 0xFFFFFEF5u, 1.0, {},
+        leonidaradio::hud::TextShadowStyle{.enabled = false});
+    const auto normal_plain_box = analyze(normal_plain);
+    const auto tight_plain_box = analyze(tight_plain);
+    CHECK(tight_plain_box.max_y - tight_plain_box.min_y == normal_plain_box.max_y - normal_plain_box.min_y);
+}
+
+}  // namespace
+
+int main() {
+    const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com_result)) {
+        std::fprintf(stderr, "COM initialization failed: 0x%08lX\n", com_result);
+        return 1;
+    }
+    std::error_code ignored;
+    std::filesystem::create_directories(output_dir(), ignored);
+    test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable();
+    test_glyph_runs_have_a_light_shadow_and_can_disable_it();
+    test_font_size_and_spacing_change_the_native_pixels();
+    CoUninitialize();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d render test checks failed\n", failures);
+        return 1;
+    }
+    std::puts("HUD render tests passed.");
+    return 0;
+}

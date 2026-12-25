@@ -57,6 +57,12 @@ target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 include(CTest)
 add_subdirectory(native/resources)
 add_subdirectory(native/radio)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/CMakeLists.txt")
+  add_subdirectory(native/hud)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/CMakeLists.txt")
+  add_subdirectory(native/settings)
+endif()
 
 if(BUILD_TESTING)
   add_library(fake_vicehook SHARED
