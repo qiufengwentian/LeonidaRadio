@@ -124,6 +124,27 @@ if(BUILD_TESTING)
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:fake_vicehook>")
   endforeach()
 
+  add_executable(leonidaradio_hud_owner_tests
+    tests/hud_owner_tests.cpp
+    src/runtime/hud_owner.cpp)
+  set_target_properties(leonidaradio_hud_owner_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_hud_owner_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  target_compile_definitions(leonidaradio_hud_owner_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(leonidaradio_hud_owner_tests PRIVATE /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_hud_owner_tests PRIVATE
+    leonidaradio_hud dwmapi)
+  add_test(
+    NAME "LeonidaRadio.HudOwner.slow-worker-exit"
+    COMMAND "$<TARGET_FILE:leonidaradio_hud_owner_tests>")
+  set_tests_properties("LeonidaRadio.HudOwner.slow-worker-exit" PROPERTIES
+    TIMEOUT 30
+    SKIP_RETURN_CODE 77
+    ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
     COMMAND "${CMAKE_COMMAND}"
       "-DTEST_EXECUTABLE=$<TARGET_FILE:leonidaradio_lifecycle_tests>"
