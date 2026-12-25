@@ -1,6 +1,7 @@
 #include "runtime/plugin_runtime.hpp"
 
 #include "runtime/hud_owner.hpp"
+#include "leonidaradio/radio/radio_playback.hpp"
 #include "runtime/lifecycle_log.hpp"
 
 #include "main.h"
@@ -21,6 +22,7 @@ namespace leonidaradio::runtime {
 namespace {
 
 constexpr uint64_t kCapabilityRefreshIntervalMs = 250;
+constexpr uint64_t kRadioRefreshIntervalMs = 250;
 constexpr size_t kMaximumCapabilityFailures = 3;
 constexpr DWORD kWorkerAppendRetryMs = 500;
 constexpr size_t kPathCapacity = 1024;
@@ -36,9 +38,11 @@ enum class State {
 struct HostApi {
     using HookVersionFn = uint32_t (*)();
     using LogLineFn = void (*)(const char*);
+    using RadioStationFn = uint32_t (*)();
 
     HookVersionFn hook_version = nullptr;
     LogLineFn log_line = nullptr;
+    RadioStationFn radio_station_now = nullptr;
     HMODULE module = nullptr;
 };
 
@@ -62,6 +66,12 @@ HostApi g_host;
 std::atomic<State> g_state{State::fresh};
 std::unique_ptr<platform::EnvironmentCapabilityMonitor> g_capabilities;
 std::unique_ptr<HudOwner> g_hud;
+std::unique_ptr<radio::RadioProvider> g_radio_provider;
+uint64_t g_next_radio_retry = 0;
+uint64_t g_radio_sample_sequence = 0;
+uint32_t g_radio_last_station = 0;
+bool g_radio_had_sample = false;
+bool g_radio_was_available = false;
 uint64_t g_next_capability_retry = 0;
 bool g_capability_failure_reported = false;
 size_t g_capability_failures = 0;
@@ -77,6 +87,8 @@ HostApi resolve_host() noexcept {
         GetProcAddress(vicehook, "getHookVersion"));
     host.log_line = reinterpret_cast<HostApi::LogLineFn>(
         GetProcAddress(vicehook, "logLine"));
+    host.radio_station_now = reinterpret_cast<HostApi::RadioStationFn>(
+        GetProcAddress(vicehook, "radioStationNow"));
     return host;
 }
 
@@ -106,6 +118,96 @@ void report_capability_failure(const HostApi& host) noexcept {
             "event=capability kind=diagnostic result=failed reason=unexpected_exception";
         emit_capability_lines(host, {failure});
     } catch (...) {
+    }
+}
+
+bool radio_station_available(const platform::EnvironmentCapabilityMonitor& monitor) noexcept {
+    for (const platform::HostFeatureReport& feature : monitor.report().host_features) {
+        if (feature.feature == "radioStationNow") {
+            return feature.status == platform::FeatureStatus::available;
+        }
+    }
+    return false;
+}
+
+bool radio_station_effectively_available(const HostApi& host,
+                                         const platform::EnvironmentCapabilityMonitor& monitor) noexcept {
+    return host.radio_station_now != nullptr && radio_station_available(monitor);
+}
+
+void invalidate_radio_on_capability_loss(const HostApi& host, bool available) noexcept {
+    if (available) {
+        g_radio_was_available = true;
+        return;
+    }
+    if (!g_radio_was_available) {
+        return;
+    }
+    g_radio_was_available = false;
+    try {
+        if (g_radio_provider) {
+            g_radio_provider->invalidate();
+            const std::string line = g_radio_provider->diagnostics();
+            if (g_log != nullptr) {
+                g_log->append(line);
+            }
+            forward_to_host(host, line);
+        }
+    } catch (...) {
+    }
+    g_radio_had_sample = false;
+    g_radio_last_station = 0;
+    g_next_radio_retry = 0;
+}
+
+void refresh_radio_on_tick(const HostApi& host) noexcept {
+    if (g_state.load(std::memory_order_acquire) != State::running || !g_capabilities) {
+        return;
+    }
+    const bool available = radio_station_effectively_available(host, *g_capabilities);
+    invalidate_radio_on_capability_loss(host, available);
+    if (!available) {
+        return;
+    }
+    try {
+        const uint64_t now = platform::monotonic_milliseconds();
+        if (g_radio_provider && now < g_next_radio_retry) {
+            return;
+        }
+        g_next_radio_retry = now + kRadioRefreshIntervalMs;
+        if (!g_radio_provider) {
+            g_radio_provider = std::make_unique<radio::RadioProvider>(
+                g_capabilities->report().environment.game_build.value_or(""), 1);
+        }
+        radio::RawPlaybackObservation raw;
+        raw.sample_sequence = ++g_radio_sample_sequence;
+        raw.host_monotonic_ms = now;
+        raw.selection.station_hash = host.radio_station_now();
+        raw.selection.radio_powered = false;
+        raw.selection.retuning = false;
+        // The public SDK export only identifies the selected station. It is
+        // not evidence of audible playback, recording identity, or progress.
+        const radio::ProviderReport report = g_radio_provider->observe(raw);
+        if (g_radio_had_sample && report.selection.station_hash == g_radio_last_station &&
+            report.generation == g_radio_provider->report().generation &&
+            report.state == radio::ReportState::invalid_state) {
+            return;
+        }
+        g_radio_last_station = report.selection.station_hash;
+        g_radio_had_sample = true;
+        const std::string line = g_radio_provider->diagnostics();
+        if (g_log != nullptr) {
+            g_log->append(line);
+        }
+        forward_to_host(host, line);
+    } catch (...) {
+        if (g_radio_provider) {
+            g_radio_provider->invalidate();
+        }
+        g_radio_provider.reset();
+        g_radio_was_available = false;
+        g_radio_had_sample = false;
+        g_radio_last_station = 0;
     }
 }
 
@@ -142,6 +244,7 @@ void refresh_capabilities_on_tick(const HostApi& host) noexcept {
         }
         g_capabilities.reset();
         g_capability_failures = 0;
+        invalidate_radio_on_capability_loss(host, false);
         if (!g_capability_failure_reported) {
             g_capability_failure_reported = true;
             report_capability_failure(host);
@@ -406,6 +509,7 @@ void run_script(HMODULE module) noexcept {
         scriptWait(0);
         refresh_capabilities_on_tick(g_host);
         start_production_hud_once(module);
+        refresh_radio_on_tick(g_host);
     }
 }
 
@@ -414,6 +518,15 @@ void shutdown() noexcept {
         g_hud->request_stop();
         g_hud.reset();
     }
+    if (g_radio_provider) {
+        g_radio_provider->invalidate();
+    }
+    g_radio_provider.reset();
+    g_radio_had_sample = false;
+    g_radio_last_station = 0;
+    g_next_radio_retry = 0;
+    g_radio_sample_sequence = 0;
+    g_radio_was_available = false;
     g_capabilities.reset();
     g_capability_failure_reported = false;
     g_capability_failures = 0;
