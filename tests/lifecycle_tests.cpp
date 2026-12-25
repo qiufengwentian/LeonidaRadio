@@ -219,6 +219,29 @@ bool wait_for_file(const fs::path& path, const std::string& needle, unsigned int
     }
 }
 
+void scenario_hud_lifecycle(const fs::path& source_plugin) {
+    const InstallPaths paths = prepare_install(L"hud-lifecycle", source_plugin);
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(contains(host_logs(), "event=init result=ok"));
+    CHECK(wait_for_file(paths.log_file, "event=hud", 8000));
+    CHECK(occurrences(host_logs(), "event=hud") == 1);
+    CHECK(fake_unload_handler_registrations() == 1);
+
+    fake_reload_all();
+    CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
+    CHECK(fake_wait_for_unloads(8000) == 1);
+    CHECK(fake_unload_handler_calls() == 1);
+    const std::string own = read_text_retry(paths.log_file, 1200);
+    CHECK(contains(own, "event=hud"));
+    CHECK(contains(own, "event=shutdown result=ok reason=reload"));
+
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(wait_for_file(paths.log_file, "event=hud", 8000));
+    CHECK(occurrences(read_text(paths.log_file), "event=init result=ok") == 2);
+}
+
 void seed_log(const fs::path& path, uint64_t size) {
     std::error_code error;
     fs::create_directories(path.parent_path(), error);
@@ -980,6 +1003,8 @@ int wmain(int argc, wchar_t** argv) {
             const fs::path plugin = argv[2];
             if (scenario == L"initialize") {
                 scenario_initialize(plugin);
+            } else if (scenario == L"hud-lifecycle") {
+                scenario_hud_lifecycle(plugin);
             } else if (scenario == L"duplicate-start") {
                 scenario_duplicate_start(plugin);
             } else if (scenario == L"duplicate-load") {

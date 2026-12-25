@@ -84,6 +84,7 @@ if(BUILD_TESTING)
 
   foreach(scenario
       initialize
+      hud-lifecycle
       duplicate-start
       duplicate-load
       unload-before-first-tick
