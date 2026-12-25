@@ -51,6 +51,7 @@ struct AlphaStats {
     std::uint32_t min_y = 0xFFFFFFFFu;
     std::uint32_t max_x = 0;
     std::uint32_t max_y = 0;
+    std::uint64_t dark_pixels = 0;
 };
 
 AlphaStats analyze(const leonidaradio::hud::OffscreenFrame& frame) {
@@ -74,12 +75,39 @@ AlphaStats analyze(const leonidaradio::hud::OffscreenFrame& frame) {
             } else {
                 ++stats.middle;
             }
+            if (pixel[2] < alpha / 4) {
+                ++stats.dark_pixels;
+            }
             if (pixel[0] > alpha || pixel[1] > alpha || pixel[2] > alpha) {
                 ++stats.premultiplied_violations;
             }
         }
     }
     return stats;
+}
+
+std::uint8_t alpha_at(const leonidaradio::hud::OffscreenFrame& frame, std::uint32_t x, std::uint32_t y) {
+    if (x >= frame.width || y >= frame.height) {
+        return 0;
+    }
+    return frame.premultiplied_bgra[static_cast<std::size_t>(y) * frame.stride + x * 4 + 3];
+}
+
+std::uint64_t max_alpha_in_ring(
+    const leonidaradio::hud::OffscreenFrame& frame,
+    std::uint32_t cx, std::uint32_t cy, double inner_radius, double outer_radius) {
+    std::uint64_t found = 0;
+    for (std::uint32_t y = 0; y < frame.height; ++y) {
+        for (std::uint32_t x = 0; x < frame.width; ++x) {
+            const double dx = static_cast<double>(x) - cx;
+            const double dy = static_cast<double>(y) - cy;
+            const double distance = std::sqrt(dx * dx + dy * dy);
+            if (distance >= inner_radius && distance <= outer_radius) {
+                found = std::max<std::uint64_t>(found, alpha_at(frame, x, y));
+            }
+        }
+    }
+    return found;
 }
 
 void test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable() {
@@ -216,6 +244,130 @@ void test_shadow_follows_the_hud_design_stage_scale() {
     CHECK(large_extent > unscaled_extent + 4);
 }
 
+void test_bottom_radio_has_two_shadow_layers_and_a_local_radial_backdrop() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto layout = cache->layout_line(
+        L"把车窗摇下来吧", {.font_size = 48.0, .spacing_percent = -40});
+    CHECK(layout != nullptr);
+    if (!layout) {
+        return;
+    }
+    leonidaradio::hud::TextShadowStyle single;
+    leonidaradio::hud::TextShadowStyle radio = single;
+    radio.second_enabled = true;
+    radio.second_color = 0x99000000u;
+    const auto narrow = renderer->render_offscreen(
+        *font, *layout, 760, 240, 80.0, 160.0, 0xFFFFFEF5u, 1.0, {}, single);
+    const auto dual = renderer->render_offscreen(
+        *font, *layout, 760, 240, 80.0, 160.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "radio-shadow.pbgra.png", radio);
+    CHECK(single.enabled && !single.second_enabled);
+    CHECK(dual.premultiplied_bgra != narrow.premultiplied_bgra);
+    const auto single_stats = analyze(narrow);
+    const auto dual_stats = analyze(dual);
+    CHECK(dual_stats.transparent < single_stats.transparent);
+    CHECK(single_stats.premultiplied_violations == 0);
+    CHECK(dual_stats.premultiplied_violations == 0);
+    CHECK(dual_stats.max_alpha >= 240 && dual_stats.max_alpha <= 255);
+    // A 15px CSS blur (sigma 7.5) places visible soft black around the glyphs
+    // well outside the offset shadow about the first glyph run.
+    const std::uint32_t cx = static_cast<std::uint32_t>(80.0 + layout->runs.front().x + 22.0);
+    const std::uint32_t cy = 160u - 20u;
+    const std::uint64_t single_far = max_alpha_in_ring(narrow, cx, cy, 30.0, 64.0);
+    const std::uint64_t dual_far = max_alpha_in_ring(dual, cx, cy, 30.0, 64.0);
+    const std::uint64_t single_near = max_alpha_in_ring(narrow, cx, cy, 0.0, 20.0);
+    const std::uint64_t dual_near = max_alpha_in_ring(dual, cx, cy, 0.0, 20.0);
+    std::fprintf(stderr, "radio shadow alpha: near=%llu/%llu far=%llu/%llu dark=%llu/%llu\n",
+        static_cast<unsigned long long>(single_near), static_cast<unsigned long long>(dual_near),
+        static_cast<unsigned long long>(single_far), static_cast<unsigned long long>(dual_far),
+        static_cast<unsigned long long>(single_stats.dark_pixels),
+        static_cast<unsigned long long>(dual_stats.dark_pixels));
+    CHECK(dual_stats.dark_pixels > single_stats.dark_pixels + 2000u);
+    CHECK(dual_stats.dark_pixels > single_stats.dark_pixels * 17u / 10u);
+    CHECK(dual_stats.min_y + 4u < single_stats.min_y);
+    CHECK(dual_stats.max_y > single_stats.max_y + 4u);
+    CHECK(dual_near >= single_near);
+
+    // The Demo radio caption paints a dark radial ellipse inside its padding
+    // box; surrounding pixels stay transparent for the actual host beneath.
+    const leonidaradio::hud::RadioCaptionBackdrop backdrop{180.0, 60.0, 580.0, 180.0};
+    const auto blank = cache->layout_line(L" ", {.font_size = 48.0, .spacing_percent = -40});
+    CHECK(blank != nullptr);
+    if (!blank) {
+        return;
+    }
+    const auto shadow_only = renderer->render_offscreen(
+        *font, *blank, 580, 180, 130.0, 112.0, 0xFFFFFEF5u, 1.0, {}, radio);
+    const auto with_backdrop = renderer->render_offscreen(
+        *font, *blank, 580, 180, 130.0, 112.0, 0xFFFFFEF5u, 1.0,
+        output_dir() / "radio-caption.pbgra.png", radio, backdrop);
+    CHECK(with_backdrop.premultiplied_bgra != shadow_only.premultiplied_bgra);
+    CHECK(analyze(with_backdrop).premultiplied_violations == 0);
+    CHECK(alpha_at(with_backdrop, 380, 120) >= 175u);
+    CHECK(alpha_at(with_backdrop, 380, 120) <= 183u);
+    CHECK(alpha_at(with_backdrop, 180, 120) > alpha_at(shadow_only, 180, 120));
+    CHECK(alpha_at(with_backdrop, 579, 120) > alpha_at(shadow_only, 579, 120));
+    CHECK(alpha_at(with_backdrop, 179, 120) == 0u);
+    CHECK(alpha_at(with_backdrop, 380, 59) == 0u);
+    CHECK(alpha_at(with_backdrop, 380, 180) == 0u);
+    CHECK(alpha_at(with_backdrop, 0, 0) == 0u);
+    // 48% of the farthest-corner x radius (~282.84px) is about 135.8px.
+    // Sampling the middle row avoids glyphs and isolates the gradient itself.
+    const auto middle = [&](std::uint32_t column) { return alpha_at(with_backdrop, column, 120); };
+    CHECK(middle(380) >= 175u);
+    CHECK(middle(380 - 30) > middle(380 - 100));
+    CHECK(middle(380 - 100) > middle(380 - 140));
+    CHECK(middle(380 - 140) > middle(380 - 170));
+    CHECK(middle(380 - 170) > middle(380 - 195));
+    CHECK(alpha_at(with_backdrop, 380, 70) > shadow_only.premultiplied_bgra[0]);
+    CHECK(alpha_at(with_backdrop, 240, 120) >= 5u);
+}
+
+void test_second_shadow_layer_follows_the_hud_design_stage_scale() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    const auto compact = cache->layout_line(
+        L"把车窗摇下来吧", {.font_size = 60.0, .spacing_percent = -40});
+    const auto expanded = cache->layout_line(
+        L"把车窗摇下来吧", {.font_size = 80.0, .spacing_percent = -40});
+    CHECK(compact && expanded);
+    if (!compact || !expanded) {
+        return;
+    }
+    leonidaradio::hud::TextShadowStyle one_and_a_half;
+    one_and_a_half.design_scale = 1.5;
+    one_and_a_half.second_enabled = true;
+    auto doubled = one_and_a_half;
+    doubled.design_scale = 2.0;
+    const auto at_1080 = renderer->render_offscreen(
+        *font, *compact, 960, 360, 320.0, 230.0, 0xFFFFFEF5u, 1.0, {}, one_and_a_half);
+    const auto at_4k_unscaled = renderer->render_offscreen(
+        *font, *expanded, 960, 360, 320.0, 230.0, 0xFFFFFEF5u, 1.0, {}, one_and_a_half);
+    const auto at_4k = renderer->render_offscreen(
+        *font, *expanded, 960, 360, 320.0, 230.0, 0xFFFFFEF5u, 1.0, {}, doubled);
+    CHECK(at_1080.premultiplied_bgra.size() == at_4k.premultiplied_bgra.size());
+    CHECK(at_4k.premultiplied_bgra != at_4k_unscaled.premultiplied_bgra);
+    const auto small_stats = analyze(at_1080);
+    const auto unscaled_stats = analyze(at_4k_unscaled);
+    const auto large_stats = analyze(at_4k);
+    CHECK(large_stats.transparent < small_stats.transparent);
+    CHECK(large_stats.transparent < unscaled_stats.transparent);
+    CHECK(large_stats.min_y < unscaled_stats.min_y);
+    CHECK(large_stats.min_x <= unscaled_stats.min_x);
+    CHECK(small_stats.premultiplied_violations == 0 && large_stats.premultiplied_violations == 0);
+}
+
 void test_rejected_shadow_properties_fall_back_to_readable_plain_text() {
     auto font = load_font();
     CHECK(font != nullptr);
@@ -331,6 +483,8 @@ int main() {
     test_offscreen_real_pixels_are_transparent_premultiplied_and_cache_stable();
     test_glyph_runs_have_a_light_shadow_and_can_disable_it();
     test_shadow_follows_the_hud_design_stage_scale();
+    test_bottom_radio_has_two_shadow_layers_and_a_local_radial_backdrop();
+    test_second_shadow_layer_follows_the_hud_design_stage_scale();
     test_rejected_shadow_properties_fall_back_to_readable_plain_text();
     test_end_draw_device_loss_preserves_target_lost_outcome();
     test_font_size_and_spacing_change_the_native_pixels();

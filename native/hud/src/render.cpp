@@ -212,6 +212,65 @@ RenderOutcome NativeTextRenderer::clear_target(void* render_target) const {
     return render_outcome_from_end_draw(target->EndDraw(), true);
 }
 
+RenderOutcome NativeTextRenderer::draw_radio_caption_backdrop(
+    void* render_target,
+    const RadioCaptionBackdrop& backdrop) const {
+    auto* target = static_cast<ID2D1DeviceContext*>(render_target);
+    if (target == nullptr || !std::isfinite(backdrop.left) ||
+        !std::isfinite(backdrop.top) || !std::isfinite(backdrop.right) ||
+        !std::isfinite(backdrop.bottom) || backdrop.right <= backdrop.left ||
+        backdrop.bottom <= backdrop.top) {
+        return RenderOutcome::failed;
+    }
+    target->BeginDraw();
+    const D2D1_GRADIENT_STOP stops[] = {
+        {0.0f, to_color(0xB5081016u, 1.0)},
+        {0.48f, to_color(0x80081016u, 1.0)},
+        {0.73f, D2D1_COLOR_F{0.0f, 0.0f, 0.0f, 0.0f}},
+    };
+    ComPtr<ID2D1GradientStopCollection1> stop_collection;
+    const HRESULT stops_result = target->CreateGradientStopCollection(
+        stops,
+        static_cast<UINT32>(std::size(stops)),
+        D2D1_COLOR_SPACE_SRGB,
+        D2D1_COLOR_SPACE_SRGB,
+        D2D1_BUFFER_PRECISION_8BPC_UNORM,
+        D2D1_EXTEND_MODE_CLAMP,
+        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        stop_collection.GetAddressOf());
+    ComPtr<ID2D1RadialGradientBrush> brush;
+    bool painted = false;
+    if (SUCCEEDED(stops_result)) {
+        // CSS `radial-gradient(ellipse at center, ...)` defaults to the
+        // farthest-corner sizing. The ellipse passes through the caption box
+        // corner, so both axes are sqrt(2) times the half box dimensions.
+        constexpr double kFarthestCorner = 1.4142135623730951;
+        const FLOAT rx = static_cast<FLOAT>(
+            (backdrop.right - backdrop.left) * kFarthestCorner / 2.0);
+        const FLOAT ry = static_cast<FLOAT>(
+            (backdrop.bottom - backdrop.top) * kFarthestCorner / 2.0);
+        const D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES brush_properties = D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(
+                static_cast<FLOAT>((backdrop.left + backdrop.right) / 2.0),
+                static_cast<FLOAT>((backdrop.top + backdrop.bottom) / 2.0)),
+            D2D1::Point2F(0.0f, 0.0f),
+            rx,
+            ry);
+        if (SUCCEEDED(target->CreateRadialGradientBrush(
+                &brush_properties, nullptr, stop_collection.Get(), brush.GetAddressOf()))) {
+            target->FillRectangle(
+                D2D1::RectF(
+                    static_cast<FLOAT>(backdrop.left),
+                    static_cast<FLOAT>(backdrop.top),
+                    static_cast<FLOAT>(backdrop.right),
+                    static_cast<FLOAT>(backdrop.bottom)),
+                brush.Get());
+            painted = true;
+        }
+    }
+    return render_outcome_from_end_draw(target->EndDraw(), painted);
+}
+
 RenderOutcome NativeTextRenderer::draw_glyph_runs(
     void* render_target,
     const LineLayout& layout,
@@ -224,7 +283,10 @@ RenderOutcome NativeTextRenderer::draw_glyph_runs(
     if (target == nullptr || layout.native_font_face == nullptr || opacity <= 0.0) {
         return RenderOutcome::failed;
     }
-    if (!shadow.enabled || shadow.color == 0) {
+    const bool draw_near = shadow.enabled && shadow.color != 0u;
+    const bool draw_far = shadow.enabled && shadow.second_enabled &&
+                          shadow.second_color != 0u;
+    if (!draw_near && !draw_far) {
         target->BeginDraw();
         const bool drew = record_glyph_runs(
             target, layout, origin_x, origin_y, text_color, opacity);
@@ -259,38 +321,70 @@ RenderOutcome NativeTextRenderer::draw_glyph_runs(
     if (!recorded || FAILED(recorded_result) || FAILED(close_result)) {
         return RenderOutcome::failed;
     }
-    ComPtr<ID2D1Effect> effect;
     const auto draw_plain = [&]() -> RenderOutcome {
         target->BeginDraw();
         const bool drew = record_glyph_runs(
             target, layout, origin_x, origin_y, text_color, opacity);
         return render_outcome_from_end_draw(target->EndDraw(), drew);
     };
-    if (FAILED(target->CreateEffect(kShadowEffectId, effect.GetAddressOf()))) {
-        // Keep a readable baseline if a driver rejects the optional effect.
-        return draw_plain();
-    }
     const double scale = shadow.design_scale > 0.0 &&
                          std::isfinite(shadow.design_scale) ? shadow.design_scale : 1.0;
-    const FLOAT sigma = static_cast<FLOAT>(
-        std::max(0.0, shadow.blur_sigma * scale));
-    const D2D1_VECTOR_4F color{
-        static_cast<FLOAT>((shadow.color >> 16) & 0xFFu) / 255.0f,
-        static_cast<FLOAT>((shadow.color >> 8) & 0xFFu) / 255.0f,
-        static_cast<FLOAT>(shadow.color & 0xFFu) / 255.0f,
-        static_cast<FLOAT>((shadow.color >> 24) & 0xFFu) / 255.0f};
-    if (FAILED(effect->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, sigma)) ||
-        FAILED(effect->SetValue(D2D1_SHADOW_PROP_COLOR, color))) {
+    const auto make_shadow = [&](double offset_x, double offset_y, double blur_sigma,
+                                  std::uint32_t bgra, ComPtr<ID2D1Effect>& effect,
+                                  D2D1_POINT_2F& offset) -> bool {
+        if (!std::isfinite(offset_x) || !std::isfinite(offset_y) ||
+            !std::isfinite(blur_sigma) ||
+            FAILED(target->CreateEffect(kShadowEffectId, effect.GetAddressOf()))) {
+            return false;
+        }
+        const FLOAT sigma = static_cast<FLOAT>(std::max(0.0, blur_sigma * scale));
+        const D2D1_VECTOR_4F color{
+            static_cast<FLOAT>((bgra >> 16) & 0xFFu) / 255.0f,
+            static_cast<FLOAT>((bgra >> 8) & 0xFFu) / 255.0f,
+            static_cast<FLOAT>(bgra & 0xFFu) / 255.0f,
+            static_cast<FLOAT>((bgra >> 24) & 0xFFu) / 255.0f};
+        if (FAILED(effect->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, sigma)) ||
+            FAILED(effect->SetValue(D2D1_SHADOW_PROP_COLOR, color))) {
+            effect.Reset();
+            return false;
+        }
+        effect->SetInput(0, glyphs.Get());
+        offset = D2D1_POINT_2F{
+            static_cast<FLOAT>(offset_x * scale),
+            static_cast<FLOAT>(offset_y * scale)};
+        return true;
+    };
+    ComPtr<ID2D1Effect> near_effect;
+    ComPtr<ID2D1Effect> far_effect;
+    D2D1_POINT_2F near_offset{};
+    D2D1_POINT_2F far_offset{};
+    if (draw_near && !make_shadow(
+            shadow.offset_x, shadow.offset_y, shadow.blur_sigma, shadow.color,
+            near_effect, near_offset)) {
+        // Keep a readable baseline if a driver rejects the primary effect.
         return draw_plain();
     }
-    effect->SetInput(0, glyphs.Get());
-    const D2D1_POINT_2F shadow_offset{
-        static_cast<FLOAT>(shadow.offset_x * scale),
-        static_cast<FLOAT>(shadow.offset_y * scale)};
+    if (draw_far && !make_shadow(
+            shadow.second_offset_x, shadow.second_offset_y, shadow.second_blur_sigma,
+            shadow.second_color, far_effect, far_offset)) {
+        // The wide soft layer can degrade independently; keep the primary
+        // shadow and the text rather than dropping the whole drawing batch.
+        far_effect.Reset();
+    }
+    if (near_effect == nullptr && far_effect == nullptr) {
+        return draw_plain();
+    }
     target->BeginDraw();
-    target->DrawImage(
-        effect.Get(), &shadow_offset, nullptr,
-        D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    if (far_effect != nullptr) {
+        target->DrawImage(
+            far_effect.Get(), &far_offset, nullptr,
+            D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    }
+    if (near_effect != nullptr) {
+        target->DrawImage(
+            near_effect.Get(), &near_offset, nullptr,
+            D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    }
     const bool drew = record_glyph_runs(
         target, layout, origin_x, origin_y, text_color, opacity);
     return render_outcome_from_end_draw(target->EndDraw(), drew);
@@ -306,7 +400,8 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
     std::uint32_t text_color,
     double opacity,
     const std::filesystem::path& png_path,
-    const TextShadowStyle& shadow) const {
+    const TextShadowStyle& shadow,
+    const RadioCaptionBackdrop& backdrop) const {
     OffscreenFrame frame;
     if (width == 0 || height == 0) {
         return frame;
@@ -394,6 +489,12 @@ OffscreenFrame NativeTextRenderer::render_offscreen(
     target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (clear_target(target.Get()) != RenderOutcome::ok) {
         return frame;
+    }
+    if (backdrop.right > backdrop.left && backdrop.bottom > backdrop.top) {
+        if (draw_radio_caption_backdrop(target.Get(), backdrop) != RenderOutcome::ok) {
+            target->SetTarget(nullptr);
+            return frame;
+        }
     }
     const RenderOutcome outcome = draw_glyph_runs(
         target.Get(), layout, origin_x, origin_y, text_color, opacity, shadow);

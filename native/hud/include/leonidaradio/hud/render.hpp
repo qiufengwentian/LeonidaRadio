@@ -27,9 +27,26 @@ struct TextShadowStyle {
     double offset_y = 2.0;
     double blur_sigma = 2.5;
     std::uint32_t color = 0x99000000u;
+    // Optional wider, softer layer drawn behind the offset shadow. The Demo
+    // radio caption uses (0, 0, sigma 7.5, #0009) as this second layer.
+    bool second_enabled = false;
+    double second_offset_x = 0.0;
+    double second_offset_y = 0.0;
+    double second_blur_sigma = 7.5;
+    std::uint32_t second_color = 0x99000000u;
     // Offset and sigma are authored in 1920x1080 design pixels. The overlay
     // applies the same stage scale as the glyph layout and positions.
     double design_scale = 1.0;
+};
+
+// Physical-pixel box of the Demo radio caption in which its radial background
+// is painted. The gradient is the confirmed CSS ellipse at center:
+// #081016b5, #08101680 at 48%, transparent at 73%, clipped to this box.
+struct RadioCaptionBackdrop {
+    double left = 0.0;
+    double top = 0.0;
+    double right = 0.0;
+    double bottom = 0.0;
 };
 
 // Differs from the plain success boolean so a Direct2D context can report
@@ -52,6 +69,10 @@ public:
 
     [[nodiscard]] RenderOutcome clear_target(void* render_target) const;
 
+    [[nodiscard]] RenderOutcome draw_radio_caption_backdrop(
+        void* render_target,
+        const RadioCaptionBackdrop& backdrop) const;
+
     [[nodiscard]] RenderOutcome draw_glyph_runs(
         void* render_target,
         const LineLayout& layout,
@@ -71,7 +92,8 @@ public:
         std::uint32_t text_color,
         double opacity,
         const std::filesystem::path& png_path = {},
-        const TextShadowStyle& shadow = {}) const;
+        const TextShadowStyle& shadow = {},
+        const RadioCaptionBackdrop& backdrop = {}) const;
 };
 
 }  // namespace leonidaradio::hud
