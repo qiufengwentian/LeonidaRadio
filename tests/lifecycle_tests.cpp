@@ -1,4 +1,5 @@
 #include "fake_vicehook_api.h"
+#include "import_hook.hpp"
 
 #include <windows.h>
 
@@ -16,6 +17,9 @@
 namespace {
 
 namespace fs = std::filesystem;
+using RealGetModuleHandleExW = BOOL(WINAPI*)(DWORD, LPCWSTR, HMODULE*);
+std::atomic<RealGetModuleHandleExW> g_real_get_module_handle_ex{nullptr};
+std::atomic<LONG> g_get_module_handle_ex_calls{0};
 constexpr uint64_t kMaxLifecycleLogBytes = 1024u * 1024u;
 constexpr double kMaxUnloadHandlerMs = 50.0;
 constexpr DWORD kMutexLeaseMs = 120;
@@ -206,6 +210,21 @@ bool try_contains_file(const fs::path& path, const std::string& needle) {
     }
 }
 
+BOOL WINAPI fail_get_module_handle_ex_after_lifecycle_worker(
+    DWORD flags,
+    LPCWSTR name,
+    HMODULE* module) noexcept {
+    const LONG call =
+        g_get_module_handle_ex_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (call >= 2) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    const RealGetModuleHandleExW real =
+        g_real_get_module_handle_ex.load(std::memory_order_acquire);
+    return real != nullptr ? real(flags, name, module) : FALSE;
+}
+
 bool wait_for_file(const fs::path& path, const std::string& needle, unsigned int timeout_ms) {
     const ULONGLONG started = GetTickCount64();
     for (;;) {
@@ -240,6 +259,38 @@ void scenario_hud_lifecycle(const fs::path& source_plugin) {
     CHECK(fake_active_scripts() == 1);
     CHECK(wait_for_file(paths.log_file, "event=hud", 8000));
     CHECK(occurrences(read_text(paths.log_file), "event=init result=ok") == 2);
+}
+
+void scenario_hud_owner_sync_failure(const fs::path& source_plugin) {
+    const InstallPaths paths =
+        prepare_install(L"hud-owner-sync-failure", source_plugin);
+    g_get_module_handle_ex_calls.store(0, std::memory_order_release);
+    g_real_get_module_handle_ex.store(
+        reinterpret_cast<RealGetModuleHandleExW>(
+            GetProcAddress(GetModuleHandleW(L"KERNEL32.dll"), "GetModuleHandleExW")),
+        std::memory_order_release);
+    CHECK(g_real_get_module_handle_ex.load(std::memory_order_acquire) != nullptr);
+    CHECK(fake_load_plugin(paths.plugin.c_str()) == 1);
+    HMODULE plugin = GetModuleHandleW(paths.plugin.c_str());
+    CHECK(plugin != nullptr);
+
+    leonidaradio::test::ScopedImportHook hook;
+    CHECK(hook.install(
+        plugin,
+        nullptr,
+        "GetModuleHandleExW",
+        reinterpret_cast<void*>(&fail_get_module_handle_ex_after_lifecycle_worker)));
+    fake_run_ticks(5);
+    CHECK(fake_active_scripts() == 1);
+
+    constexpr char kOwnerUnavailable[] =
+        "event=hud result=failed reason=owner_unavailable";
+    const std::string forwarded = host_logs();
+    const std::string own = read_text(paths.log_file);
+    CHECK(g_get_module_handle_ex_calls.load(std::memory_order_acquire) == 2);
+    CHECK(occurrences(forwarded, kOwnerUnavailable) == 1);
+    CHECK(occurrences(own, kOwnerUnavailable) == 1);
+    hook.restore();
 }
 
 void seed_log(const fs::path& path, uint64_t size) {
@@ -1005,6 +1056,8 @@ int wmain(int argc, wchar_t** argv) {
                 scenario_initialize(plugin);
             } else if (scenario == L"hud-lifecycle") {
                 scenario_hud_lifecycle(plugin);
+            } else if (scenario == L"hud-owner-sync-failure") {
+                scenario_hud_owner_sync_failure(plugin);
             } else if (scenario == L"duplicate-start") {
                 scenario_duplicate_start(plugin);
             } else if (scenario == L"duplicate-load") {

@@ -92,6 +92,7 @@ if(BUILD_TESTING)
   foreach(scenario
       initialize
       hud-lifecycle
+      hud-owner-sync-failure
       duplicate-start
       duplicate-load
       unload-before-first-tick

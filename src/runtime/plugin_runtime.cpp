@@ -66,6 +66,7 @@ HostApi g_host;
 std::atomic<State> g_state{State::fresh};
 std::unique_ptr<platform::EnvironmentCapabilityMonitor> g_capabilities;
 std::unique_ptr<HudOwner> g_hud;
+bool g_hud_started = false;
 std::unique_ptr<radio::RadioProvider> g_radio_provider;
 uint64_t g_next_radio_retry = 0;
 uint64_t g_radio_sample_sequence = 0;
@@ -291,9 +292,10 @@ void start_production_hud(HMODULE module) noexcept {
 
 void start_production_hud_once(HMODULE module) noexcept {
     if (g_state.load(std::memory_order_acquire) != State::running ||
-        g_hud != nullptr) {
+        g_hud_started) {
         return;
     }
+    g_hud_started = true;
     start_production_hud(module);
 }
 
