@@ -14,6 +14,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(LEONIDARADIO_VICEHOOK_SDK "" CACHE PATH "ViceHook SDK directory containing inc/ and lib/")
 if(NOT LEONIDARADIO_VICEHOOK_SDK)
   foreach(candidate
+      "${CMAKE_SOURCE_DIR}/.tmp/vicehook-v0.33.0/SDK"
+      "${CMAKE_SOURCE_DIR}/../../.tmp/vicehook-v0.33.0/SDK"
+      "${CMAKE_SOURCE_DIR}/../.tmp/vicehook-v0.33.0/SDK"
       "${CMAKE_SOURCE_DIR}/.tmp/vicehook-v0.32.0/SDK"
       "${CMAKE_SOURCE_DIR}/../../.tmp/vicehook-v0.32.0/SDK"
       "${CMAKE_SOURCE_DIR}/../.tmp/vicehook-v0.32.0/SDK"
@@ -30,7 +33,7 @@ endif()
 
 if(NOT EXISTS "${LEONIDARADIO_VICEHOOK_SDK}/inc/main.h" OR NOT EXISTS "${LEONIDARADIO_VICEHOOK_SDK}/lib/ViceHook.lib")
   message(FATAL_ERROR
-    "ViceHook SDK 0.32.0 (or 0.31.0) was not found. Pass -DLEONIDARADIO_VICEHOOK_SDK=<path to the SDK folder from the official release>.")
+    "ViceHook SDK 0.33.0, 0.32.0 or 0.31.0 was not found. Pass -DLEONIDARADIO_VICEHOOK_SDK=<path to the SDK folder from the official release>.")
 endif()
 
 add_library(LeonidaRadio SHARED
