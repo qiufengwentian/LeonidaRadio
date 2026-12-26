@@ -26,6 +26,19 @@ if(BUILD_TESTING)
     target_compile_definitions(leonidaradio_settings_runtime_tests PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(leonidaradio_settings_runtime_tests PRIVATE /W4 /WX /utf-8)
+
+    add_executable(leonidaradio_settings_ui_tests
+        tests/settings_ui_tests.cpp)
+    target_link_libraries(leonidaradio_settings_ui_tests PRIVATE
+        leonidaradio_settings leonidaradio_hud)
+    target_compile_definitions(leonidaradio_settings_ui_tests PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(leonidaradio_settings_ui_tests PRIVATE /W4 /WX /utf-8)
+    add_test(NAME "LeonidaRadio.Settings.UiFeedbackAndPreview"
+        COMMAND leonidaradio_settings_ui_tests)
+    set_tests_properties("LeonidaRadio.Settings.UiFeedbackAndPreview" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
     set(LEONIDARADIO_SETTINGS_SCENARIOS
         defaults
         persistence
