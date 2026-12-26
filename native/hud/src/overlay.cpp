@@ -317,7 +317,7 @@ bool create_overlay_window(OverlayWindow& state, HINSTANCE instance) {
     state.instance = owner;
     state.window = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
-            WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST,
         state.class_name.c_str(),
         L"LeonidaRadio HUD",
         WS_POPUP,
@@ -330,6 +330,18 @@ bool create_overlay_window(OverlayWindow& state, HINSTANCE instance) {
         owner,
         nullptr);
     if (state.window == nullptr) {
+        UnregisterClassW(state.class_name.c_str(), state.instance);
+        state.class_registered = false;
+        state.class_name.clear();
+        return false;
+    }
+    // HTTRANSPARENT only forwards within the overlay's thread. A layered
+    // window with WS_EX_TRANSPARENT passes mouse input through cross-thread
+    // windows; alpha 255 preserves the DirectComposition surface's
+    // premultiplied alpha.
+    if (SetLayeredWindowAttributes(state.window, 0, 255, LWA_ALPHA) == FALSE) {
+        DestroyWindow(state.window);
+        state.window = nullptr;
         UnregisterClassW(state.class_name.c_str(), state.instance);
         state.class_registered = false;
         state.class_name.clear();
