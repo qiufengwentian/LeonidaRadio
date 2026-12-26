@@ -1,4 +1,6 @@
 #include "leonidaradio/hud/overlay.hpp"
+#include "leonidaradio/hud/font.hpp"
+#include "leonidaradio/hud/layout.hpp"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -252,6 +254,51 @@ HWND find_overlay_window() {
 
 leonidaradio::hud::HudScene make_scene() {
     return leonidaradio::hud::HudScene::first_screen(font_path());
+}
+
+bool caption_glyph_point(const leonidaradio::hud::HudOverlayDiagnostics& diagnostics,
+                         POINT& client_point) {
+    using namespace leonidaradio::hud;
+    std::unique_ptr<MapleFont> font;
+    if (MapleFont::open(font_path(), L"Maple Mono CN", "HUD", font) != FontLoadError::none) {
+        return false;
+    }
+    const HudScene scene = HudScene::first_screen(font_path());
+    const HudLineSpec& line = scene.lines.front();
+    const double scale = diagnostics.layout_scale;
+    TextLayoutCache cache(*font);
+    const auto layout = cache.layout_line(
+        line.text,
+        TextStyle{
+            .font_size = line.design_font_size * scale,
+            .spacing_percent = scene.spacing_percent,
+            .minimum_gap_em = 0.02,
+            .text_color = line.color});
+    if (!layout || layout->runs.empty()) {
+        return false;
+    }
+    const double origin_x =
+        diagnostics.layout_offset_x + line.design_center_x * scale - layout->width / 2.0;
+    const double origin_y = diagnostics.layout_offset_y + line.design_baseline_y * scale;
+    for (const PositionedGlyphRun& run : layout->runs) {
+        for (std::size_t index = 0; index < run.glyph_indices.size(); ++index) {
+            const GlyphInkBounds ink = font->measure_glyph(run.glyph_indices[index]);
+            if (!ink.has_ink) {
+                continue;
+            }
+            const double offset_x = index < run.glyph_offsets_x.size()
+                ? run.glyph_offsets_x[index] : 0.0;
+            const double offset_y = index < run.glyph_offsets_y.size()
+                ? run.glyph_offsets_y[index] : 0.0;
+            client_point = POINT{
+                static_cast<LONG>(std::lround(
+                    origin_x + run.x + offset_x + (ink.left + ink.right) * 0.5 * run.font_size)),
+                static_cast<LONG>(std::lround(
+                    origin_y + run.y + offset_y + (ink.top + ink.bottom) * 0.5 * run.font_size))};
+            return true;
+        }
+    }
+    return false;
 }
 
 bool wait_visible_and_committed(
@@ -617,6 +664,7 @@ void test_real_overlay_window_lifecycle_cache_and_input() {
         CHECK((ex_style & WS_EX_NOACTIVATE) != 0);
         CHECK((ex_style & WS_EX_TOOLWINDOW) != 0);
         CHECK((ex_style & WS_EX_TRANSPARENT) != 0);
+        CHECK((ex_style & WS_EX_LAYERED) != 0);
         CHECK((ex_style & WS_EX_TOPMOST) != 0);
         RECT window_rect{};
         CHECK(GetWindowRect(overlay_hwnd, &window_rect) != FALSE);
@@ -805,12 +853,8 @@ void test_real_overlay_window_lifecycle_cache_and_input() {
     CHECK(GetClientRect(host.hwnd, &client) != FALSE);
     const int client_width = client.right - client.left;
     const int client_height = client.bottom - client.top;
-    POINT text_client{
-        client_width / 2,
-        std::clamp(
-            static_cast<int>(diagnostics.layout_scale * 928.0),
-            8,
-            std::max(8, client_height - 8))};
+    POINT text_client{-1, -1};
+    CHECK(caption_glyph_point(diagnostics, text_client));
     POINT blank_client{std::max(6, client_width - 80), std::max(6, client_height - 80)};
     POINT text_screen = text_client;
     POINT blank_screen = blank_client;
@@ -818,13 +862,28 @@ void test_real_overlay_window_lifecycle_cache_and_input() {
     CHECK(ClientToScreen(host.hwnd, &blank_screen) != FALSE);
     const int clicks_before = host.clicks.load(std::memory_order_acquire);
     const bool text_injected = inject_click(text_screen);
+    const bool text_reached = text_injected && wait_until(1200, [&]() {
+        return host.clicks.load(std::memory_order_acquire) >= clicks_before + 1;
+    });
+    const POINT click_after_text = host.last_click;
     const bool blank_injected = inject_click(blank_screen);
+    const bool blank_reached = blank_injected && wait_until(1200, [&]() {
+        return host.clicks.load(std::memory_order_acquire) >= clicks_before + 2;
+    });
+    const POINT click_after_blank = host.last_click;
     if (!text_injected || !blank_injected) {
         skip_environment("SendInput is denied or unsupported");
     } else {
-        CHECK(wait_until(1200, [&]() {
-            return host.clicks.load(std::memory_order_acquire) >= clicks_before + 2;
-        }));
+        HWND hit_t = WindowFromPoint(text_screen);
+        HWND hit_b = WindowFromPoint(blank_screen);
+        CHECK(hit_t == host.hwnd);
+        CHECK(hit_b == host.hwnd);
+        CHECK(text_reached);
+        CHECK(std::abs(click_after_text.x - text_client.x) <= 2 &&
+              std::abs(click_after_text.y - text_client.y) <= 2);
+        CHECK(blank_reached);
+        CHECK(std::abs(click_after_blank.x - blank_client.x) <= 2 &&
+              std::abs(click_after_blank.y - blank_client.y) <= 2);
         CHECK(GetForegroundWindow() == host.hwnd);
     }
 

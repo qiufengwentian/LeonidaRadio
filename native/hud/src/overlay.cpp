@@ -273,6 +273,8 @@ struct OverlayWindow {
     ~OverlayWindow();
 };
 
+void destroy_overlay_window(OverlayWindow& state) noexcept;
+
 LRESULT CALLBACK overlay_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
         case WM_NCHITTEST:
@@ -317,7 +319,7 @@ bool create_overlay_window(OverlayWindow& state, HINSTANCE instance) {
     state.instance = owner;
     state.window = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
-            WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST,
         state.class_name.c_str(),
         L"LeonidaRadio HUD",
         WS_POPUP,
@@ -333,6 +335,14 @@ bool create_overlay_window(OverlayWindow& state, HINSTANCE instance) {
         UnregisterClassW(state.class_name.c_str(), state.instance);
         state.class_registered = false;
         state.class_name.clear();
+        return false;
+    }
+    // HTTRANSPARENT only forwards within the overlay's thread. A layered
+    // window with WS_EX_TRANSPARENT passes mouse input through cross-thread
+    // windows; alpha 255 preserves the DirectComposition surface's
+    // premultiplied alpha.
+    if (SetLayeredWindowAttributes(state.window, 0, 255, LWA_ALPHA) == FALSE) {
+        destroy_overlay_window(state);
         return false;
     }
     return true;
@@ -767,7 +777,7 @@ void run_worker(HudOverlayControl* control, bool& module_unload_safe) {
     if (!create_overlay_window(window, instance)) {
         state.running = false;
         state.start_error = OverlayError::window_create_failed;
-        state.last_error = "RegisterClassExW/CreateWindowExW failed";
+        state.last_error = "overlay window creation failed";
         state.worker_exited = true;
         publish_diagnostics(control, state);
         return;
