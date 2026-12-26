@@ -25,6 +25,8 @@ constexpr uint64_t kMaxLifecycleLogBytes = 1024u * 1024u;
 constexpr double kMaxUnloadHandlerMs = 50.0;
 constexpr DWORD kMutexLeaseMs = 120;
 constexpr DWORD kMutexContentionHoldMs = 240;
+constexpr size_t kWorkerPathCapacity = 1024u;
+constexpr size_t kLongInstallSegmentLength = 150u;
 constexpr ULONGLONG kInitAppendBudgetMs = 750;
 constexpr ULONGLONG kWorkerAppendBudgetMs = 500;
 constexpr ULONGLONG kMinBudgetObservedMs = 180;
@@ -98,12 +100,14 @@ InstallPaths prepare_long_install(
     const fs::path absolute_root = fs::absolute(short_root).lexically_normal();
     CHECK(absolute_root.wstring().rfind(L"\\\\?\\", 0) != 0);
     fs::path install_dir(L"\\\\?\\" + absolute_root.wstring());
-    for (int index = 0; index < 6; ++index) {
-        install_dir /= L"segment-" + std::to_wstring(index) + L"-" +
-            std::wstring(140, static_cast<wchar_t>(L'a' + index));
+    for (int index = 0; install_dir.wstring().size() <= kWorkerPathCapacity; ++index) {
+        const std::wstring name = L"segment-" + std::to_wstring(index) + L"-";
+        install_dir /= name + std::wstring(
+            kLongInstallSegmentLength - name.size(),
+            static_cast<wchar_t>(L'a' + index));
     }
     install_dir /= L"install";
-    CHECK(install_dir.wstring().size() > 1024);
+    CHECK(install_dir.wstring().size() > kWorkerPathCapacity);
     fs::remove_all(install_dir, error);
     CHECK(!error);
     fs::create_directories(install_dir, error);
@@ -867,8 +871,8 @@ void scenario_log_contention(const fs::path& source_plugin) {
 void scenario_instance_mutex_init_retry(const fs::path& source_plugin) {
     const InstallPaths paths =
         prepare_install(L"instance-mutex-init-retry", source_plugin);
-    InstanceMutexHold holder(paths.log_file.parent_path(), kMutexContentionHoldMs);
     CHECK(fake_load_plugin_fresh(paths.plugin.c_str()) == 1);
+    InstanceMutexHold holder(paths.log_file.parent_path(), kMutexContentionHoldMs);
     const ULONGLONG started = GetTickCount64();
     fake_run_ticks(2);
     const ULONGLONG elapsed = GetTickCount64() - started;

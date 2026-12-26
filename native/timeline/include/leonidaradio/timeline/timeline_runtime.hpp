@@ -77,7 +77,12 @@ struct TimelinePresentationObservation {
 };
 
 struct TimelineScenePort {
-    std::function<bool(const hud::HudScene& scene)> publish;
+    // The adapter checks commit.current() at its actual scene-commit point
+    // before installing a new visible scene. A superseded scene returns false
+    // and must not become visible. The token is valid only for this call.
+    std::function<bool(const hud::HudScene& scene, hud::HudSceneCommitToken commit)> publish;
+    // Presentation observation is polled on a dedicated worker so a blocked
+    // observer cannot delay publication or stop-time clearing.
     std::function<TimelinePresentationObservation()> observe;
 };
 
@@ -127,7 +132,8 @@ public:
     [[nodiscard]] bool wait_until_stopped(std::uint32_t timeout_ms) const noexcept;
 
     // Signals query, publication and stop work. It never waits for a blocked
-    // query or scene callback. The last reference releases retained resources.
+    // query, scene callback, or presentation observer. The last reference
+    // releases retained resources after asynchronous workers finish.
     void request_stop() noexcept;
 
 private:
