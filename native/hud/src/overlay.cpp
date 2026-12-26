@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -69,6 +70,7 @@ bool same_scene(const HudScene& left, const HudScene& right) noexcept {
         left.expected_family != right.expected_family ||
         left.spacing_percent != right.spacing_percent ||
         left.visible != right.visible ||
+        left.style != right.style ||
         left.lines.size() != right.lines.size()) {
         return false;
     }
@@ -496,22 +498,6 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
         return DrawOutcome::failed;
     }
     const std::uint64_t started = now_microseconds();
-    const DesignStage stage = fit_design_stage(width, height);
-    const double scale = stage.scale;
-    std::vector<std::shared_ptr<const LineLayout>> line_layouts;
-    line_layouts.reserve(scene.lines.size());
-    for (const HudLineSpec& line : scene.lines) {
-        if (line.opacity <= 0.0 || line.text.empty()) {
-            continue;
-        }
-        line_layouts.push_back(layouts.layout_line(
-            line.text,
-            TextStyle{
-                .font_size = line.design_font_size * scale,
-                .spacing_percent = scene.spacing_percent,
-                .minimum_gap_em = 0.02,
-                .text_color = line.color}));
-    }
 
     ComPtr<IDXGISurface> dxgi_surface;
     POINT update_offset{};
@@ -537,46 +523,16 @@ DrawOutcome draw_scene(GraphicsState& graphics, NativeTextRenderer& renderer,
     }
     graphics.d2d_context->SetTarget(bitmap.Get());
     graphics.d2d_context->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    if (!renderer.clear_target(graphics.d2d_context.Get())) {
-        graphics.d2d_context->SetTarget(nullptr);
-        bitmap.Reset();
-        dxgi_surface.Reset();
-        graphics.surface->EndDraw();
-        return DrawOutcome::failed;
-    }
-    bool drew_any = false;
-    std::size_t layout_index = 0;
-    for (std::size_t index = 0; index < scene.lines.size(); ++index) {
-        const HudLineSpec& line = scene.lines[index];
-        if (line.opacity <= 0.0 || line.text.empty()) {
-            continue;
-        }
-        const std::shared_ptr<const LineLayout>& line_layout = line_layouts[layout_index++];
-        if (line_layout == nullptr) {
-            continue;
-        }
-        const double origin_x =
-            stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
-        const double origin_y = stage.offset_y + line.design_baseline_y * scale;
-        drew_any = renderer.draw_glyph_runs(
-            graphics.d2d_context.Get(),
-            *line_layout,
-            origin_x,
-            origin_y,
-            line.color,
-            line.opacity) || drew_any;
-    }
-    if (!drew_any) {
-        graphics.d2d_context->SetTarget(nullptr);
-        bitmap.Reset();
-        dxgi_surface.Reset();
-        graphics.surface->EndDraw();
-        return DrawOutcome::failed;
-    }
+    const RenderOutcome draw_outcome = renderer.draw_scene(
+        graphics.d2d_context.Get(), layouts, scene, width, height);
     graphics.d2d_context->SetTarget(nullptr);
     bitmap.Reset();
     dxgi_surface.Reset();
     const HRESULT surface_result = graphics.surface->EndDraw();
+    if (draw_outcome != RenderOutcome::ok) {
+        return draw_outcome == RenderOutcome::target_lost
+            ? DrawOutcome::target_lost : DrawOutcome::failed;
+    }
     if (surface_result == D2DERR_RECREATE_TARGET) {
         return DrawOutcome::target_lost;
     }
@@ -669,6 +625,7 @@ struct HudOverlayControl {
     HANDLE wake_event = nullptr;
     HANDLE ready_event = nullptr;
     HANDLE exited_event = nullptr;
+    HANDLE worker_thread = nullptr;
     HMODULE held_module = nullptr;
     HudOverlayOptions options;
     mutable std::mutex diagnostics_mutex;
@@ -693,6 +650,9 @@ void release_control_reference(HudOverlayControl* control) noexcept {
     }
     if (control->exited_event != nullptr) {
         CloseHandle(control->exited_event);
+    }
+    if (control->worker_thread != nullptr) {
+        CloseHandle(control->worker_thread);
     }
     delete control;
 }
@@ -1124,6 +1084,9 @@ HudScene HudScene::first_screen(const std::filesystem::path& maple_font_path) {
     HudScene scene;
     scene.font_path = maple_font_path.wstring();
     scene.spacing_percent = -40;
+    // Keep this first-screen sample transparent. The radio caption style is
+    // opted into by the presenter that owns the actual bottom-caption channel.
+    scene.style = HudSceneStyle::standard;
     scene.lines = {
         {.text = L"把车窗摇下来吧，让海风陪你走完这一段。",
          .design_font_size = 25.0,
@@ -1210,10 +1173,13 @@ OverlayError HudOverlay::start(
         release_control_reference(control);
         return OverlayError::thread_failed;
     }
-    CloseHandle(thread);
+    control->worker_thread = thread;
     const DWORD wait = WaitForSingleObject(control->ready_event, startup_timeout_ms);
     if (wait != WAIT_OBJECT_0) {
         signal_control(control, true);
+        if (control->worker_thread != nullptr) {
+            (void)WaitForSingleObject(control->worker_thread, INFINITE);
+        }
         release_control_reference(control);
         return OverlayError::startup_timeout;
     }
@@ -1225,13 +1191,18 @@ OverlayError HudOverlay::start(
     }
     if (error != OverlayError::none) {
         signal_control(control, true);
-        (void)WaitForSingleObject(control->exited_event, 5000);
+        if (control->worker_thread != nullptr) {
+            (void)WaitForSingleObject(control->worker_thread, INFINITE);
+        }
         release_control_reference(control);
         return error;
     }
     out.reset(new (std::nothrow) HudOverlay(control));
     if (!out) {
         signal_control(control, true);
+        if (control->worker_thread != nullptr) {
+            (void)WaitForSingleObject(control->worker_thread, INFINITE);
+        }
         release_control_reference(control);
         return OverlayError::thread_failed;
     }
@@ -1279,10 +1250,20 @@ bool HudOverlay::wait_until_exited(std::uint32_t timeout_ms) noexcept {
     if (control_ == nullptr) {
         return true;
     }
-    if (control_->exited_event == nullptr) {
-        return control_->worker_finished.load(std::memory_order_acquire);
+    add_control_reference(control_);
+    const HANDLE thread = control_->worker_thread;
+    const HANDLE exited = control_->exited_event;
+    bool finished = false;
+    if (thread != nullptr) {
+        const DWORD result = WaitForSingleObject(thread, timeout_ms);
+        finished = result == WAIT_OBJECT_0;
+    } else if (exited != nullptr) {
+        finished = WaitForSingleObject(exited, timeout_ms) == WAIT_OBJECT_0;
+    } else {
+        finished = control_->worker_finished.load(std::memory_order_acquire);
     }
-    return WaitForSingleObject(control_->exited_event, timeout_ms) == WAIT_OBJECT_0;
+    release_control_reference(control_);
+    return finished;
 }
 
 HudOverlayDiagnostics HudOverlay::diagnostics() const noexcept {
