@@ -306,17 +306,26 @@ void draw_ui_right(
 void draw_preview_lines(
     UiResources& ui,
     ID2D1HwndRenderTarget* target,
+    SettingsControl* control,
     const SettingsDiagnostics& diagnostics,
     const std::shared_ptr<const LineLayout>& chinese,
     const std::shared_ptr<const LineLayout>& english) {
     // CSS 基准：.lr-preview 内边距 16px，meta 行高约 14px + 下边距 10px；
-    // 两行 21px/10px 文本基线间距为行高 33.6/17px + gap 4px。
+    // 双语两行使用各自实际字号（21px/10px）的行高与 4px 间距。
     // DrawGlyphRun 的 origin_y 是基线；Maple 字体 ascent≈1.02em，因此行框顶部
-    // baseline = top + ascent。这里按字体度量说明放置，保持与基准截图一致。
+    // baseline = top + ascent。首行按实际首行字号放置，保持原卡片布局与字号。
     const double content_x = diagnostics.preview_rect.left + 16.0;
-    double baseline = diagnostics.preview_rect.top + 16.0 + 13.95 + 10.0 + 21.0 * 1.02;
+    const double meta_baseline = diagnostics.preview_rect.top + 16.0 + 13.95 + 10.0;
     const bool chinese_first =
         diagnostics.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。";
+    const double first_size = chinese_first
+        ? diagnostics.preview_chinese_font_size
+        : diagnostics.preview_english_font_size;
+    const double second_size = chinese_first
+        ? diagnostics.preview_english_font_size
+        : diagnostics.preview_chinese_font_size;
+    double baseline = meta_baseline + first_size * 1.02;
+    const double first_baseline = baseline;
     auto draw_chinese = [&]() {
         if (chinese != nullptr) {
             draw_glyph_runs_on_target(
@@ -331,13 +340,19 @@ void draw_preview_lines(
     };
     if (chinese_first) {
         draw_chinese();
-        baseline += 33.6 + 4.0 + 10.0 * 1.02 - 21.0 * 1.02;
+        baseline += first_size * 1.6 + 4.0 +
+            second_size * 1.02 - first_size * 1.02;
         draw_english();
     } else {
         draw_english();
-        baseline += 17.0 + 4.0 + 21.0 * 1.02 - 10.0 * 1.02;
+        baseline += first_size * 1.7 + 4.0 +
+            second_size * 1.02 - first_size * 1.02;
         draw_chinese();
     }
+    const double second_baseline = baseline;
+    std::lock_guard lock(control->mutex);
+    control->diagnostics.preview_first_baseline = first_baseline;
+    control->diagnostics.preview_second_baseline = second_baseline;
 }
 
 void paint_window(HWND window) noexcept {
@@ -364,6 +379,37 @@ void paint_window(HWND window) noexcept {
         auto* brush = resources.brush.Get();
         auto& ui = resources;
         const auto& d = snapshot;
+        const bool saved = d.last_save_status == "saved" ||
+            (d.last_save_status == "unchanged" && d.autosave_failures == 0) ||
+            (d.last_save_status.empty() && d.autosave_failures == 0);
+        const bool no_hud_target = (d.hud_apply_status == HudApplyStatus::not_configured ||
+            d.hud_apply_status == HudApplyStatus::applied) &&
+            d.hud_start_error != OverlayError::none;
+        const bool applied = d.hud_apply_status == HudApplyStatus::applied ||
+            (d.hud_apply_status == HudApplyStatus::not_configured && !no_hud_target);
+        const std::wstring status_text = language == UiLanguage::english
+            ? (!saved && !applied
+                ? L"Could not save settings. Changes were not applied to the HUD."
+                : !saved
+                    ? L"Could not save settings. Changes apply only to this session."
+                    : !applied
+                        ? (no_hud_target
+                            ? L"No HUD is available to apply the changes."
+                            : L"Settings saved, but the HUD port rejected the changes.")
+                        : L"Changes applied live")
+            : (!saved && !applied
+                ? L"无法保存设置，且更改未应用到画面，请重试。"
+                : !saved
+                    ? L"无法保存设置，更改仅在本次运行中生效。"
+                    : !applied
+                        ? (no_hud_target
+                            ? L"无可用的 HUD，更改未应用到画面。"
+                            : L"设置已保存，但 HUD 端口拒绝或异常，更改未应用到画面。")
+                        : L"更改已实时生效");
+        {
+            std::lock_guard lock(control->mutex);
+            control->diagnostics.status_text = status_text;
+        }
         target->BeginDraw();
         target->Clear(to_color(0x00000000u, 0.0));
 
@@ -466,7 +512,7 @@ void paint_window(HWND window) noexcept {
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
                 9.0, d.preview_meta_rect.left + 10.0, d.preview_meta_rect.top + 11.0, 0xFF88B7BDu);
-            draw_preview_lines(ui, target, d, preview_chinese, preview_english);
+            draw_preview_lines(ui, target, control, d, preview_chinese, preview_english);
 
             fill_round(target, brush, d.language_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, d.language_card_rect, 0x16FFFFFFu, 10.0f);
@@ -540,9 +586,21 @@ void paint_window(HWND window) noexcept {
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
                 9.0, dot.right + 6.0, preview.top + 27.0, 0xFF88B7BDu);
+            {
+                std::lock_guard lock(control->mutex);
+                control->diagnostics.preview_rect = preview;
+                control->diagnostics.preview_meta_rect = RECT{
+                    preview.left + 17, preview.top + 16,
+                    preview.right - 17, preview.top + 30};
+                control->diagnostics.preview_dot_rect = RECT{
+                    preview.left + 17, preview.top + 22,
+                    preview.left + 21, preview.top + 26};
+                control->diagnostics.preview_first_baseline = 0.0;
+                control->diagnostics.preview_second_baseline = 0.0;
+            }
             SettingsDiagnostics preview_diag = d;
             preview_diag.preview_rect = preview;
-            draw_preview_lines(ui, target, preview_diag, preview_chinese, preview_english);
+            draw_preview_lines(ui, target, control, preview_diag, preview_chinese, preview_english);
         } else {
             card(kPanelY + 158.0, 116.0);
             draw_ui_text(ui, *resources.ui_layouts,
@@ -565,13 +623,7 @@ void paint_window(HWND window) noexcept {
             (d.reset_all_rect.left + d.reset_all_rect.right) / 2.0,
             d.reset_all_rect.top + 19.0, 0xFFD9E5EBu);
         draw_ui_text(ui, *resources.ui_layouts,
-            language == UiLanguage::english
-                ? (d.last_save_status == "failed"
-                    ? L"Could not save settings. Changes apply only to this session."
-                    : L"Changes applied live")
-                : (d.last_save_status == "failed"
-                    ? L"无法保存设置，更改仅在本次运行中生效。"
-                    : L"更改已实时生效"),
+            status_text.c_str(),
             12.0, kPanelX + 20.0, d.panel_rect.bottom - 21.0, 0xFF98A8B1u);
         if (FAILED(target->EndDraw())) {
             resources.target.Reset();
