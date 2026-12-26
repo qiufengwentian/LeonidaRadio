@@ -748,10 +748,10 @@ struct TimelineRuntime::Impl {
                     had_visible = current.visible;
                 }
                 if (had_visible) {
-                if (!clear_current_scene_bounded(false)) {
-                    std::lock_guard lock(mutex);
-                    if (!stop) clear_pending = true;
-                }
+                    if (!clear_current_scene_bounded(false)) {
+                        std::lock_guard lock(mutex);
+                        if (!stop) clear_pending = true;
+                    }
                 }
                 std::lock_guard lock(mutex);
                 if (!stop && generation == submitted_generation &&
