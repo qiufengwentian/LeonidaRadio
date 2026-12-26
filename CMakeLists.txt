@@ -62,9 +62,6 @@ target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 include(CTest)
 add_subdirectory(native/resources)
 add_subdirectory(native/radio)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/CMakeLists.txt")
-  add_subdirectory(native/hud)
-endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/CMakeLists.txt")
   add_subdirectory(native/settings)
 endif()
@@ -98,6 +95,7 @@ if(BUILD_TESTING)
   foreach(scenario
       initialize
       hud-lifecycle
+      hud-owner-sync-failure
       hud-lifecycle-installed
       duplicate-start
       duplicate-load
@@ -142,6 +140,40 @@ if(BUILD_TESTING)
           "PATH=path_list_prepend:$<TARGET_FILE_DIR:fake_vicehook>")
     endif()
   endforeach()
+
+  add_executable(leonidaradio_hud_owner_tests
+    tests/hud_owner_tests.cpp
+    src/runtime/hud_owner.cpp)
+  set_target_properties(leonidaradio_hud_owner_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_hud_owner_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  target_compile_definitions(leonidaradio_hud_owner_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(leonidaradio_hud_owner_tests PRIVATE /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_hud_owner_tests PRIVATE
+    leonidaradio_hud dwmapi)
+  foreach(hud_owner_scenario
+      early-stop-before-overlay
+      overlay-event-failure
+      font-initialization-failure
+      diagnostics-do-not-deadlock
+      slow-worker-exit
+      late-external-overlay-reference)
+    add_test(
+      NAME "LeonidaRadio.HudOwner.${hud_owner_scenario}"
+      COMMAND "$<TARGET_FILE:leonidaradio_hud_owner_tests>" "${hud_owner_scenario}")
+    set_tests_properties("LeonidaRadio.HudOwner.${hud_owner_scenario}" PROPERTIES
+      TIMEOUT 30
+      SKIP_RETURN_CODE 77
+      ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+  endforeach()
+  set_tests_properties(
+    "LeonidaRadio.HudOwner.font-initialization-failure"
+    "LeonidaRadio.HudOwner.slow-worker-exit"
+    "LeonidaRadio.HudOwner.late-external-overlay-reference"
+    PROPERTIES RESOURCE_LOCK "hud-owner-installed-font")
 
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
     COMMAND "${CMAKE_COMMAND}"

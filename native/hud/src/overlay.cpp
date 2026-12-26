@@ -625,6 +625,7 @@ struct HudOverlayControl {
     HANDLE wake_event = nullptr;
     HANDLE ready_event = nullptr;
     HANDLE exited_event = nullptr;
+    HANDLE worker_thread = nullptr;
     HMODULE held_module = nullptr;
     HudOverlayOptions options;
     mutable std::mutex diagnostics_mutex;
@@ -649,6 +650,9 @@ void release_control_reference(HudOverlayControl* control) noexcept {
     }
     if (control->exited_event != nullptr) {
         CloseHandle(control->exited_event);
+    }
+    if (control->worker_thread != nullptr) {
+        CloseHandle(control->worker_thread);
     }
     delete control;
 }
@@ -1169,10 +1173,13 @@ OverlayError HudOverlay::start(
         release_control_reference(control);
         return OverlayError::thread_failed;
     }
-    CloseHandle(thread);
+    control->worker_thread = thread;
     const DWORD wait = WaitForSingleObject(control->ready_event, startup_timeout_ms);
     if (wait != WAIT_OBJECT_0) {
         signal_control(control, true);
+        if (control->worker_thread != nullptr) {
+            (void)WaitForSingleObject(control->worker_thread, INFINITE);
+        }
         release_control_reference(control);
         return OverlayError::startup_timeout;
     }
@@ -1184,13 +1191,18 @@ OverlayError HudOverlay::start(
     }
     if (error != OverlayError::none) {
         signal_control(control, true);
-        (void)WaitForSingleObject(control->exited_event, 5000);
+        if (control->worker_thread != nullptr) {
+            (void)WaitForSingleObject(control->worker_thread, INFINITE);
+        }
         release_control_reference(control);
         return error;
     }
     out.reset(new (std::nothrow) HudOverlay(control));
     if (!out) {
         signal_control(control, true);
+        if (control->worker_thread != nullptr) {
+            (void)WaitForSingleObject(control->worker_thread, INFINITE);
+        }
         release_control_reference(control);
         return OverlayError::thread_failed;
     }
@@ -1238,10 +1250,20 @@ bool HudOverlay::wait_until_exited(std::uint32_t timeout_ms) noexcept {
     if (control_ == nullptr) {
         return true;
     }
-    if (control_->exited_event == nullptr) {
-        return control_->worker_finished.load(std::memory_order_acquire);
+    add_control_reference(control_);
+    const HANDLE thread = control_->worker_thread;
+    const HANDLE exited = control_->exited_event;
+    bool finished = false;
+    if (thread != nullptr) {
+        const DWORD result = WaitForSingleObject(thread, timeout_ms);
+        finished = result == WAIT_OBJECT_0;
+    } else if (exited != nullptr) {
+        finished = WaitForSingleObject(exited, timeout_ms) == WAIT_OBJECT_0;
+    } else {
+        finished = control_->worker_finished.load(std::memory_order_acquire);
     }
-    return WaitForSingleObject(control_->exited_event, timeout_ms) == WAIT_OBJECT_0;
+    release_control_reference(control_);
+    return finished;
 }
 
 HudOverlayDiagnostics HudOverlay::diagnostics() const noexcept {

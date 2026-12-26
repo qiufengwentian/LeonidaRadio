@@ -19,7 +19,6 @@ constexpr wchar_t kCompanionDirectory[] = L"LeonidaRadio";
 constexpr wchar_t kFontsDirectory[] = L"fonts";
 constexpr wchar_t kMapleFile[] = L"Maple.ttf";
 constexpr std::uint32_t kStartupTimeoutMs = 5000;
-constexpr std::uint32_t kStopWaitMs = 8000;
 
 std::wstring module_directory(HMODULE module) noexcept {
     if (module == nullptr) {
@@ -164,38 +163,39 @@ struct HudOwner::Impl {
     bool start_attempted = false;
     HudOwnerState state = HudOwnerState::stopped;
     bool overlay_started = false;
-
-
     hud::OverlayError start_error = hud::OverlayError::none;
     std::string error_detail;
     std::wstring font_path;
     HMODULE install_module = nullptr;
     LogSink log_sink = nullptr;
     void* log_context = nullptr;
-    HMODULE owner_module = nullptr;
+    HMODULE thread_module = nullptr;
+    HANDLE owner_thread = nullptr;
     std::shared_ptr<hud::HudOverlay> overlay;
     hud::HudOverlayDiagnostics last_overlay;
     bool has_last_overlay = false;
     std::atomic<bool> stop_requested{false};
     std::atomic<HANDLE> stop_event{nullptr};
     std::atomic<HANDLE> hud_exit_event{nullptr};
-    std::atomic<HANDLE> exited_event{nullptr};
     std::atomic<bool> log_emitted{false};
-    std::atomic<bool> owner_exited{false};
 
     ~Impl() noexcept {
         overlay.reset();
-        const HANDLE exit_handle = exited_event.exchange(nullptr, std::memory_order_acq_rel);
         const HANDLE stop_handle = stop_event.exchange(nullptr, std::memory_order_acq_rel);
         const HANDLE hud_exit_handle = hud_exit_event.exchange(nullptr, std::memory_order_acq_rel);
-        if (exit_handle != nullptr) {
-            CloseHandle(exit_handle);
-        }
         if (stop_handle != nullptr) {
             CloseHandle(stop_handle);
         }
         if (hud_exit_handle != nullptr) {
             CloseHandle(hud_exit_handle);
+        }
+        CloseThreadHandle(&owner_thread);
+    }
+
+    static void CloseThreadHandle(HANDLE* thread) noexcept {
+        if (thread != nullptr && *thread != nullptr) {
+            CloseHandle(*thread);
+            *thread = nullptr;
         }
     }
 
@@ -209,6 +209,9 @@ struct HudOwner::Impl {
         }
     }
 
+    // 观察者运行在 HUD worker 线程上，只负责非阻塞地唤醒 owner 线程。
+    // owner 线程会在 HUD worker 真实线程终止前一直持有 Impl 引用，因此这里
+    // 不等待外部 shared_ptr，也不释放引用。
     static void observe_hud_exit(void* context) noexcept {
         auto* self = static_cast<Impl*>(context);
         if (self == nullptr) {
@@ -289,19 +292,48 @@ struct HudOwner::Impl {
         }
         if (active != nullptr) {
             active->request_stop();
-            (void)active->wait_until_exited(kStopWaitMs);
+        }
+    }
+
+    void wait_for_overlay_worker() noexcept {
+        std::shared_ptr<hud::HudOverlay> active;
+        {
+            std::lock_guard lock(mutex);
+            active = overlay;
+        }
+        if (active == nullptr) {
+            return;
+        }
+        active->request_stop();
+        while (!active->wait_until_exited(1000)) {
+        }
+        const hud::HudOverlayDiagnostics latest = active->diagnostics();
+        {
+            std::lock_guard lock(mutex);
+            last_overlay = latest;
+            has_last_overlay = true;
         }
     }
 
     void finish_overlay(HudOwnerState next, std::string detail = {}) noexcept {
-        std::shared_ptr<hud::HudOverlay> active;
         try {
+            std::shared_ptr<hud::HudOverlay> active;
             {
                 std::lock_guard lock(mutex);
-                if (overlay != nullptr) {
-                    last_overlay = overlay->diagnostics();
+                active = overlay;
+            }
+            hud::HudOverlayDiagnostics latest;
+            bool has_latest = false;
+            if (active != nullptr) {
+                latest = active->diagnostics();
+                has_latest = true;
+            }
+            active.reset();
+            {
+                std::lock_guard lock(mutex);
+                if (has_latest) {
+                    last_overlay = latest;
                     has_last_overlay = true;
-                    active = std::move(overlay);
                 }
                 state = next;
                 if (!detail.empty()) {
@@ -311,13 +343,23 @@ struct HudOwner::Impl {
             state_changed.notify_all();
         } catch (...) {
         }
-        // #7/#10 可能仍持有 overlay() 返回的 shared_ptr。等待它们释放，确保
-        // HudOverlay 析构代码执行时本模块仍处于映射状态；该等待只发生在
-        // owner 后台线程，卸载回调从不等待。
-        while (active != nullptr && active.use_count() > 1) {
+    }
+
+    // owner 线程在模块引用仍被持有时等待外部 shared_ptr 归还；卸载回调只
+    // 调用 request_stop()，不会在这里等待或持有最终引用。
+    void retire_overlay() noexcept {
+        std::shared_ptr<hud::HudOverlay> owned;
+        {
+            std::lock_guard lock(mutex);
+            owned = std::move(overlay);
+        }
+        if (owned == nullptr) {
+            return;
+        }
+        while (owned.use_count() > 1) {
             Sleep(1);
         }
-        active.reset();
+        owned.reset();
     }
 
     void run() noexcept {
@@ -336,87 +378,93 @@ struct HudOwner::Impl {
             if (stop_requested.load(std::memory_order_acquire)) {
                 set_state(HudOwnerState::stopped);
                 emit_log("event=hud result=cancelled state=stopped reason=stop_requested");
-                return;
-            }
-
-            const hud::HudScene scene =
-                hud::HudScene::first_screen(std::filesystem::path(font_path));
-            hud::HudOverlayOptions options;
-            options.hold_module_reference = true;
-            options.exit_observer = &Impl::observe_hud_exit;
-            options.exit_observer_context = this;
-
-            std::unique_ptr<hud::HudOverlay> created;
-            hud::OverlayError error = hud::HudOverlay::start(
-                scene, options, created, kStartupTimeoutMs);
-            if (error == hud::OverlayError::none && created == nullptr) {
-                error = hud::OverlayError::thread_failed;
-            }
-            if (error != hud::OverlayError::none) {
-                std::string failure_detail;
-                {
-                    std::lock_guard lock(mutex);
-                    state = HudOwnerState::failed;
-                    start_error = error;
-                    overlay_started = false;
-                    error_detail = overlay_error_name(error);
-                    failure_detail = overlay_error_name(error);
-                }
-                state_changed.notify_all();
-                emit_failure(error, failure_detail);
                 logged = true;
-                return;
-            }
-
-            const hud::HudOverlayDiagnostics initial = created->diagnostics();
-            {
-                std::lock_guard lock(mutex);
-                overlay = std::shared_ptr<hud::HudOverlay>(std::move(created));
-                overlay_started = true;
-                start_error = hud::OverlayError::none;
-                error_detail.clear();
-            }
-            emit_success(initial);
-            logged = true;
-            {
-                std::lock_guard lock(mutex);
-                state = HudOwnerState::running;
-            }
-            state_changed.notify_all();
-
-            const HANDLE stop_handle = stop_event.load(std::memory_order_acquire);
-            const HANDLE hud_exit_handle = hud_exit_event.load(std::memory_order_acquire);
-            HANDLE handles[2] = {stop_handle, hud_exit_handle};
-            const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-            stop_overlay();
-            if (wait == WAIT_OBJECT_0 + 1) {
-                std::string failure;
-                {
-                    std::lock_guard lock(mutex);
-                    if (overlay != nullptr) {
-                        last_overlay = overlay->diagnostics();
-                        has_last_overlay = true;
-                    }
-                    failure = last_overlay.last_error.empty()
-                        ? "HUD overlay worker exited unexpectedly"
-                        : last_overlay.last_error;
-                }
-                finish_overlay(HudOwnerState::failed, std::move(failure));
-            } else if (wait == WAIT_OBJECT_0) {
-                finish_overlay(HudOwnerState::stopped);
             } else {
-                finish_overlay(HudOwnerState::failed, "HUD owner wait failed");
+                const hud::HudScene scene =
+                    hud::HudScene::first_screen(std::filesystem::path(font_path));
+                hud::HudOverlayOptions options;
+                options.hold_module_reference = true;
+                options.exit_observer = &Impl::observe_hud_exit;
+                options.exit_observer_context = this;
+
+                std::unique_ptr<hud::HudOverlay> created;
+                hud::OverlayError error = hud::HudOverlay::start(
+                    scene, options, created, kStartupTimeoutMs);
+                if (error == hud::OverlayError::none && created == nullptr) {
+                    error = hud::OverlayError::thread_failed;
+                }
+                if (error != hud::OverlayError::none) {
+                    const std::string failure_detail = overlay_error_name(error);
+                    {
+                        std::lock_guard lock(mutex);
+                        state = HudOwnerState::failed;
+                        start_error = error;
+                        overlay_started = false;
+                        error_detail = failure_detail;
+                    }
+                    state_changed.notify_all();
+                    emit_failure(error, failure_detail);
+                    logged = true;
+                } else {
+                    std::shared_ptr<hud::HudOverlay> converted;
+                    try {
+                        converted = std::shared_ptr<hud::HudOverlay>(std::move(created));
+                    } catch (...) {
+                        if (created != nullptr) {
+                            created->request_stop();
+                            while (!created->wait_until_exited(1000)) {
+                            }
+                        }
+                        throw;
+                    }
+                    const hud::HudOverlayDiagnostics initial = converted->diagnostics();
+                    {
+                        std::lock_guard lock(mutex);
+                        overlay = std::move(converted);
+                        overlay_started = true;
+                        start_error = hud::OverlayError::none;
+                        error_detail.clear();
+                    }
+                    emit_success(initial);
+                    logged = true;
+                    {
+                        std::lock_guard lock(mutex);
+                        state = HudOwnerState::running;
+                    }
+                    state_changed.notify_all();
+
+                    const HANDLE stop_handle = stop_event.load(std::memory_order_acquire);
+                    const HANDLE hud_exit_handle =
+                        hud_exit_event.load(std::memory_order_acquire);
+                    HANDLE handles[2] = {stop_handle, hud_exit_handle};
+                    const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                    stop_overlay();
+                    wait_for_overlay_worker();
+                    if (wait == WAIT_OBJECT_0 + 1) {
+                        std::string failure;
+                        {
+                            std::lock_guard lock(mutex);
+                            failure = has_last_overlay && !last_overlay.last_error.empty()
+                                ? last_overlay.last_error
+                                : "HUD overlay worker exited unexpectedly";
+                        }
+                        finish_overlay(HudOwnerState::failed, std::move(failure));
+                    } else if (wait == WAIT_OBJECT_0) {
+                        finish_overlay(HudOwnerState::stopped);
+                    } else {
+                        finish_overlay(HudOwnerState::failed, "HUD owner wait failed");
+                    }
+                }
             }
         } catch (...) {
             stop_overlay();
+            wait_for_overlay_worker();
             finish_overlay(HudOwnerState::failed, "HUD owner worker exception");
             if (!logged) {
                 emit_failure(hud::OverlayError::render_failed, "HUD owner worker exception");
             }
         }
-        // owner_exited 在退出原因已写入状态后发布；wait_until_exited 观察到
-        // 它就表示 diagnostics() 已能读取最终状态，不会再等待线程自释放。
-        owner_exited.store(true, std::memory_order_release);
+        retire_overlay();
     }
 
     static DWORD WINAPI thread_entry(void* raw) noexcept {
@@ -424,17 +472,10 @@ struct HudOwner::Impl {
         if (impl == nullptr) {
             return 0;
         }
-        HMODULE module = impl->owner_module;
+        HMODULE module = impl->thread_module;
         impl->run();
-        // 退出事件先于引用释放发布。HudOwner 已销毁时本线程是最后持有者，
-        // 在 release 内删除 Impl；HudOwner 尚存时由包装对象负责最终释放。
-        const HANDLE exit_event = impl->exited_event.load(std::memory_order_acquire);
-        if (exit_event != nullptr) {
-            SetEvent(exit_event);
-        }
-        // 退出事件在最后一份引用释放前保持有效。若 HudOwner 已销毁，本线程
-        // 是最后持有者，SetEvent 后立即 release 并删除 Impl；若 HudOwner 仍
-        // 存活，等待方可安全读取 diagnostics。
+        // 真实 HUD worker 线程及外部 overlay 引用都已结束，才归还线程引用
+        // 并释放模块 pin；等待方以本线程句柄信号确认已真正退出。
         impl->release();
         if (module != nullptr) {
             FreeLibraryAndExitThread(module, 0);
@@ -462,7 +503,7 @@ bool HudOwner::start(HMODULE module, LogSink log_sink, void* log_context) noexce
     try {
         std::lock_guard lock(impl_->mutex);
         if (impl_->start_attempted) {
-            return impl_->owner_module != nullptr;
+            return impl_->owner_thread != nullptr;
         }
         impl_->start_attempted = true;
         impl_->install_module = module;
@@ -471,17 +512,16 @@ bool HudOwner::start(HMODULE module, LogSink log_sink, void* log_context) noexce
 
         HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         HANDLE hud_exit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        HANDLE exited = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (stop == nullptr || hud_exit == nullptr || exited == nullptr) {
+        if (stop == nullptr || hud_exit == nullptr) {
             if (stop != nullptr) CloseHandle(stop);
             if (hud_exit != nullptr) CloseHandle(hud_exit);
-            if (exited != nullptr) CloseHandle(exited);
-            impl_->start_attempted = false;
+            impl_->state = HudOwnerState::failed;
+            impl_->start_error = hud::OverlayError::thread_failed;
+            impl_->error_detail = overlay_error_name(impl_->start_error);
             return false;
         }
         impl_->stop_event.store(stop, std::memory_order_release);
         impl_->hud_exit_event.store(hud_exit, std::memory_order_release);
-        impl_->exited_event.store(exited, std::memory_order_release);
         if (impl_->stop_requested.load(std::memory_order_acquire)) {
             SetEvent(stop);
         }
@@ -491,21 +531,25 @@ bool HudOwner::start(HMODULE module, LogSink log_sink, void* log_context) noexce
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
                 &self) || self == nullptr) {
-            impl_->start_attempted = false;
+            impl_->state = HudOwnerState::failed;
+            impl_->start_error = hud::OverlayError::thread_failed;
+            impl_->error_detail = overlay_error_name(impl_->start_error);
             return false;
         }
-        impl_->owner_module = self;
+        impl_->thread_module = self;
         impl_->retain();
         const HANDLE thread = CreateThread(
             nullptr, 0, &Impl::thread_entry, impl_.get(), 0, nullptr);
         if (thread == nullptr) {
-            impl_->owner_module = nullptr;
+            impl_->thread_module = nullptr;
             FreeLibrary(self);
-            impl_->start_attempted = false;
             impl_->release();
+            impl_->state = HudOwnerState::failed;
+            impl_->start_error = hud::OverlayError::thread_failed;
+            impl_->error_detail = overlay_error_name(impl_->start_error);
             return false;
         }
-        CloseHandle(thread);
+        impl_->owner_thread = thread;
         return true;
     } catch (...) {
         return false;
@@ -524,6 +568,9 @@ bool HudOwner::wait_until_ready(std::uint32_t timeout_ms) noexcept {
         const auto ready = [this]() {
             return impl_->state != HudOwnerState::starting;
         };
+        if (impl_->state != HudOwnerState::starting) {
+            return impl_->state == HudOwnerState::running && impl_->overlay != nullptr;
+        }
         impl_->state_changed.wait_for(
             lock, std::chrono::milliseconds(timeout_ms), ready);
         return impl_->state == HudOwnerState::running && impl_->overlay != nullptr;
@@ -579,14 +626,19 @@ bool HudOwner::wait_until_exited(std::uint32_t timeout_ms) noexcept {
     if (!impl_) {
         return true;
     }
-    if (impl_->owner_exited.load(std::memory_order_acquire)) {
-        return true;
+    try {
+        HANDLE thread = nullptr;
+        {
+            std::lock_guard lock(impl_->mutex);
+            thread = impl_->owner_thread;
+        }
+        if (thread == nullptr) {
+            return true;
+        }
+        return WaitForSingleObject(thread, timeout_ms) == WAIT_OBJECT_0;
+    } catch (...) {
+        return false;
     }
-    const HANDLE event = impl_->exited_event.load(std::memory_order_acquire);
-    if (event == nullptr) {
-        return !impl_->start_attempted;
-    }
-    return WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0;
 }
 
 HudOwnerDiagnostics HudOwner::diagnostics() const noexcept {
@@ -596,31 +648,30 @@ HudOwnerDiagnostics HudOwner::diagnostics() const noexcept {
     }
     try {
         std::shared_ptr<hud::HudOverlay> active;
+        HANDLE thread = nullptr;
         {
             std::lock_guard lock(impl_->mutex);
             result.state = impl_->state;
             result.start_requested = impl_->start_attempted;
             result.overlay_started = impl_->overlay_started;
             result.stop_requested = impl_->stop_requested.load(std::memory_order_acquire);
-            result.owner_exited = impl_->owner_exited.load(std::memory_order_acquire);
             result.start_error = impl_->start_error;
             result.error_detail = impl_->error_detail;
             result.font_path = wide_to_utf8(impl_->font_path);
             active = impl_->overlay;
+            thread = impl_->owner_thread;
+            if (active == nullptr && impl_->has_last_overlay) {
+                result.overlay = impl_->last_overlay;
+            }
         }
         if (active != nullptr) {
             result.overlay = active->diagnostics();
-            if (result.error_detail.empty()) {
-                result.error_detail = result.overlay.last_error;
-            }
-        } else {
-            std::lock_guard lock(impl_->mutex);
-            if (impl_->has_last_overlay) {
-                result.overlay = impl_->last_overlay;
-                if (result.error_detail.empty()) {
-                    result.error_detail = result.overlay.last_error;
-                }
-            }
+            active.reset();
+        }
+        result.owner_exited = thread == nullptr ||
+            WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
+        if (result.overlay.worker_exited && result.error_detail.empty()) {
+            result.error_detail = result.overlay.last_error;
         }
     } catch (...) {
     }
