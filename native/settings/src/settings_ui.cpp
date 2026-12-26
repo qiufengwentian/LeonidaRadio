@@ -340,11 +340,13 @@ void draw_preview_lines(
     };
     if (chinese_first) {
         draw_chinese();
-        baseline += first_size * 1.6 + 4.0 + second_size * 1.02 - first_size * 1.02;
+        baseline += first_size * 1.6 + 4.0 +
+            second_size * 1.02 - first_size * 1.02;
         draw_english();
     } else {
         draw_english();
-        baseline += first_size * 1.6 + 4.0 + second_size * 1.02 - first_size * 1.02;
+        baseline += first_size * 1.7 + 4.0 +
+            second_size * 1.02 - first_size * 1.02;
         draw_chinese();
     }
     const double second_baseline = baseline;
@@ -377,8 +379,11 @@ void paint_window(HWND window) noexcept {
         auto* brush = resources.brush.Get();
         auto& ui = resources;
         const auto& d = snapshot;
-        const bool saved = d.last_save_status != "failed";
-        const bool no_hud_target = d.hud_apply_status == HudApplyStatus::not_configured &&
+        const bool saved = d.last_save_status == "saved" ||
+            (d.last_save_status == "unchanged" && d.autosave_failures == 0) ||
+            (d.last_save_status.empty() && d.autosave_failures == 0);
+        const bool no_hud_target = (d.hud_apply_status == HudApplyStatus::not_configured ||
+            d.hud_apply_status == HudApplyStatus::applied) &&
             d.hud_start_error != OverlayError::none;
         const bool applied = d.hud_apply_status == HudApplyStatus::applied ||
             (d.hud_apply_status == HudApplyStatus::not_configured && !no_hud_target);
@@ -389,7 +394,7 @@ void paint_window(HWND window) noexcept {
                     ? L"Could not save settings. Changes apply only to this session."
                     : !applied
                         ? (no_hud_target
-                            ? L"Settings saved, but no HUD is available to apply the changes."
+                            ? L"No HUD is available to apply the changes."
                             : L"Settings saved, but the HUD port rejected the changes.")
                         : L"Changes applied live")
             : (!saved && !applied
@@ -398,7 +403,7 @@ void paint_window(HWND window) noexcept {
                     ? L"无法保存设置，更改仅在本次运行中生效。"
                     : !applied
                         ? (no_hud_target
-                            ? L"设置已保存，但无可用的 HUD，更改未应用到画面。"
+                            ? L"无可用的 HUD，更改未应用到画面。"
                             : L"设置已保存，但 HUD 端口拒绝或异常，更改未应用到画面。")
                         : L"更改已实时生效");
         {
@@ -581,6 +586,18 @@ void paint_window(HWND window) noexcept {
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
                 9.0, dot.right + 6.0, preview.top + 27.0, 0xFF88B7BDu);
+            {
+                std::lock_guard lock(control->mutex);
+                control->diagnostics.preview_rect = preview;
+                control->diagnostics.preview_meta_rect = RECT{
+                    preview.left + 17, preview.top + 16,
+                    preview.right - 17, preview.top + 30};
+                control->diagnostics.preview_dot_rect = RECT{
+                    preview.left + 17, preview.top + 22,
+                    preview.left + 21, preview.top + 26};
+                control->diagnostics.preview_first_baseline = 0.0;
+                control->diagnostics.preview_second_baseline = 0.0;
+            }
             SettingsDiagnostics preview_diag = d;
             preview_diag.preview_rect = preview;
             draw_preview_lines(ui, target, control, preview_diag, preview_chinese, preview_english);

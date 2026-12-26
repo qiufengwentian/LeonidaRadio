@@ -37,7 +37,7 @@ if(BUILD_TESTING)
     add_test(NAME "LeonidaRadio.Settings.UiFeedbackAndPreview"
         COMMAND leonidaradio_settings_ui_tests)
     set_tests_properties("LeonidaRadio.Settings.UiFeedbackAndPreview" PROPERTIES
-        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../..;LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/settings-ui-output"
         TIMEOUT 120)
     set(LEONIDARADIO_SETTINGS_SCENARIOS
         defaults

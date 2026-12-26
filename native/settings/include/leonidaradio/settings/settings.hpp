@@ -105,6 +105,7 @@ struct SettingsDiagnostics {
     double preview_meta_font_size = 0.0;
     std::wstring preview_first_text;
     std::wstring preview_second_text;
+    // status_text 与两条预览基线是最近一次生产绘制计算出的快照，不代表已提交像素。
     double preview_first_baseline = 0.0;
     double preview_second_baseline = 0.0;
     std::string focused_control;
