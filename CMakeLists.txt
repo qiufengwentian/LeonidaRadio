@@ -47,35 +47,33 @@ add_library(LeonidaRadio SHARED
   src/runtime/plugin_runtime.cpp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/CMakeLists.txt")
   add_subdirectory(native/hud)
-  target_link_libraries(LeonidaRadio PRIVATE leonidaradio_hud)
 endif()
 set_target_properties(LeonidaRadio PROPERTIES SUFFIX ".asi")
 target_include_directories(LeonidaRadio PRIVATE
   "${LEONIDARADIO_VICEHOOK_SDK}/inc"
   "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(LeonidaRadio PRIVATE "${LEONIDARADIO_VICEHOOK_SDK}/lib/ViceHook.lib")
-target_link_libraries(LeonidaRadio PRIVATE leonidaradio_radio)
 target_include_directories(LeonidaRadio PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/native/timeline/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/native/resources/include")
-target_link_libraries(LeonidaRadio PRIVATE leonidaradio_resources leonidaradio_hud)
-if(TARGET leonidaradio_timeline)
-  target_link_libraries(LeonidaRadio PRIVATE leonidaradio_timeline)
-endif()
-target_compile_definitions(LeonidaRadio PRIVATE
-  NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
-  LEONIDARADIO_PLUGIN_VERSION="${PROJECT_VERSION}")
-target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
-
 include(CTest)
 add_subdirectory(native/resources)
 add_subdirectory(native/timeline)
 add_subdirectory(native/radio)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/CMakeLists.txt")
   add_subdirectory(native/settings)
-  target_link_libraries(LeonidaRadio PRIVATE leonidaradio_settings)
 endif()
+target_link_libraries(LeonidaRadio PRIVATE
+  leonidaradio_radio
+  leonidaradio_resources
+  leonidaradio_hud
+  leonidaradio_timeline
+  leonidaradio_settings)
+target_compile_definitions(LeonidaRadio PRIVATE
+  NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
+  LEONIDARADIO_PLUGIN_VERSION="${PROJECT_VERSION}")
+target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 
 if(BUILD_TESTING)
   add_library(fake_vicehook SHARED
@@ -187,6 +185,59 @@ if(BUILD_TESTING)
     "LeonidaRadio.HudOwner.slow-worker-exit"
     "LeonidaRadio.HudOwner.late-external-overlay-reference"
     PROPERTIES RESOURCE_LOCK "hud-owner-installed-font")
+
+  add_library(leonidaradio_coordinator_fixture_dll SHARED
+    tests/coordinator_fixture_dll.cpp
+    src/runtime/hud_presentation_coordinator.cpp)
+  set_target_properties(leonidaradio_coordinator_fixture_dll PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_coordinator_fixture_dll PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  target_compile_definitions(leonidaradio_coordinator_fixture_dll PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(leonidaradio_coordinator_fixture_dll PRIVATE
+    /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_coordinator_fixture_dll PRIVATE
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
+
+  add_executable(leonidaradio_hud_presentation_coordinator_tests
+    tests/hud_presentation_coordinator_tests.cpp
+    src/runtime/hud_presentation_coordinator.cpp)
+  set_target_properties(leonidaradio_hud_presentation_coordinator_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_hud_presentation_coordinator_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  target_compile_definitions(leonidaradio_hud_presentation_coordinator_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(leonidaradio_hud_presentation_coordinator_tests PRIVATE
+    /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_hud_presentation_coordinator_tests PRIVATE
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
+  add_dependencies(leonidaradio_hud_presentation_coordinator_tests
+    LeonidaRadio leonidaradio_coordinator_fixture_dll)
+  foreach(coordinator_scenario
+      initial-loaded-settings
+      stale-scene-observation
+      settings-transaction-retry
+      controller-retry-after-failure
+      late-port-release
+      late-port-module-pin
+      slow-settings-stop
+      timeline-runtime-port
+      start-failure-cleanup)
+    add_test(
+      NAME "LeonidaRadio.Coordinator.${coordinator_scenario}"
+      COMMAND "$<TARGET_FILE:leonidaradio_hud_presentation_coordinator_tests>"
+        "${coordinator_scenario}"
+        "$<TARGET_FILE:leonidaradio_coordinator_fixture_dll>")
+    set_tests_properties("LeonidaRadio.Coordinator.${coordinator_scenario}" PROPERTIES
+      TIMEOUT 60
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK "hud-owner-installed-font"
+      ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+  endforeach()
 
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
     COMMAND "${CMAKE_COMMAND}"

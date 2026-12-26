@@ -43,6 +43,8 @@ public:
         void* log_context = nullptr) noexcept;
 
     [[nodiscard]] timeline::TimelineScenePort timeline_port() noexcept;
+    // Binds a real SettingsController to this coordinator's shared HUD session.
+    [[nodiscard]] settings::HudApplyPort settings_port() noexcept;
     [[nodiscard]] CoordinatorDiagnostics diagnostics() const noexcept;
     [[nodiscard]] hud::HudScene current_scene() const noexcept;
 

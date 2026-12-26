@@ -1043,46 +1043,55 @@ bool create_settings_window(SettingsControl& control) {
 }
 
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
-    std::unique_ptr<std::shared_ptr<SettingsControl>> retained(
-        static_cast<std::shared_ptr<SettingsControl>*>(parameter));
-    if (retained == nullptr || *retained == nullptr) {
-        return 0;
-    }
-    std::shared_ptr<SettingsControl> owner = *retained;
-    SettingsControl* control = owner.get();
-    bool created = false;
-    try {
-        created = create_settings_window(*control);
-        if (created) {
+    HMODULE module = nullptr;
+    {
+        std::unique_ptr<SettingsUiThreadStart> retained(
+            static_cast<SettingsUiThreadStart*>(parameter));
+        if (retained == nullptr) {
+            return 0;
+        }
+        module = retained->module;
+        std::shared_ptr<SettingsControl> owner = retained->control;
+        if (owner != nullptr) {
+            SettingsControl* control = owner.get();
+            bool created = false;
+            try {
+                created = create_settings_window(*control);
+                if (created) {
+                    {
+                        std::lock_guard lock(control->mutex);
+                        publish_locked(*control);
+                    }
+                    if (control->ready_event != nullptr) {
+                        SetEvent(control->ready_event);
+                    }
+                    MSG message{};
+                    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            } catch (...) {
+                created = false;
+            }
             {
                 std::lock_guard lock(control->mutex);
+                control->window.store(nullptr, std::memory_order_release);
+                control->open = false;
+                control->focused = false;
+                control->capture_active = false;
+                control->drag_track = false;
+                control->diagnostics.running = false;
+                control->diagnostics.hotkey_registered = false;
                 publish_locked(*control);
             }
             if (control->ready_event != nullptr) {
                 SetEvent(control->ready_event);
             }
-            MSG message{};
-            while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
         }
-    } catch (...) {
-        created = false;
     }
-    {
-        std::lock_guard lock(control->mutex);
-        control->window.store(nullptr, std::memory_order_release);
-        control->open = false;
-        control->focused = false;
-        control->capture_active = false;
-        control->drag_track = false;
-        control->diagnostics.running = false;
-        control->diagnostics.hotkey_registered = false;
-        publish_locked(*control);
-    }
-    if (control->ready_event != nullptr) {
-        SetEvent(control->ready_event);
+    if (module != nullptr) {
+        FreeLibraryAndExitThread(module, 0);
     }
     return 0;
 }

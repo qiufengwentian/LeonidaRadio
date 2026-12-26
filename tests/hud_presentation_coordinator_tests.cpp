@@ -1,0 +1,883 @@
+#include "import_hook.hpp"
+#include "runtime/hud_presentation_coordinator.hpp"
+
+#include <windows.h>
+#include <dwmapi.h>
+#include <crtdbg.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using RealDestroyWindow = BOOL(WINAPI*)(HWND);
+
+constexpr ULONGLONG kStopCallbackBudgetMs = 100;
+constexpr DWORD kSlowSettingsBlockMs = 10800;
+
+class TestFailure : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class EnvironmentPending : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+#define CHECK(condition) \
+    do { \
+        if (!(condition)) { \
+            std::ostringstream message; \
+            message << __FILE__ << ":" << __LINE__ << ": check failed: " #condition; \
+            throw TestFailure(message.str()); \
+        } \
+    } while (false)
+
+struct LogCapture {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+};
+
+void capture_log(void* context, const char* line) noexcept {
+    if (context == nullptr || line == nullptr) {
+        return;
+    }
+    try {
+        auto* capture = static_cast<LogCapture*>(context);
+        std::lock_guard lock(capture->mutex);
+        capture->lines.emplace_back(line);
+    } catch (...) {
+    }
+}
+
+bool captured_contains(LogCapture& capture, const std::string& needle) {
+    std::lock_guard lock(capture.mutex);
+    for (const std::string& line : capture.lines) {
+        if (line.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::atomic<RealDestroyWindow> g_real_destroy_window{nullptr};
+std::atomic<bool> g_block_settings_destroy{false};
+HANDLE g_settings_destroy_entered = nullptr;
+HANDLE g_settings_destroy_release = nullptr;
+
+BOOL WINAPI delayed_settings_destroy(HWND window) noexcept {
+    const RealDestroyWindow real =
+        g_real_destroy_window.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        return FALSE;
+    }
+    if (g_block_settings_destroy.load(std::memory_order_acquire)) {
+        wchar_t class_name[64]{};
+        if (GetClassNameW(window, class_name, static_cast<int>(std::size(class_name))) > 0 &&
+            std::wcscmp(class_name, L"LeonidaRadioNativeSettings") == 0) {
+            g_block_settings_destroy.store(false, std::memory_order_release);
+            if (g_settings_destroy_entered != nullptr) {
+                SetEvent(g_settings_destroy_entered);
+            }
+            if (g_settings_destroy_release != nullptr) {
+                WaitForSingleObject(g_settings_destroy_release, INFINITE);
+            }
+        }
+    }
+    return real(window);
+}
+
+fs::path current_executable() {
+    wchar_t buffer[32768]{};
+    const DWORD length =
+        GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
+    CHECK(length > 0 && length < std::size(buffer));
+    return fs::path(std::wstring(buffer, length));
+}
+
+void require_desktop_environment() {
+    BOOL enabled = FALSE;
+    const HRESULT composition = DwmIsCompositionEnabled(&enabled);
+    if (FAILED(composition) || enabled == FALSE) {
+        throw EnvironmentPending("DWM composition unavailable");
+    }
+    const HWINSTA station = GetProcessWindowStation();
+    USEROBJECTFLAGS flags{};
+    DWORD returned = 0;
+    if (station == nullptr ||
+        GetUserObjectInformationW(
+            station, UOI_FLAGS, &flags, sizeof(flags), &returned) == FALSE ||
+        (flags.dwFlags & WSF_VISIBLE) == 0) {
+        throw EnvironmentPending("interactive window station unavailable");
+    }
+}
+
+void activate_window(HWND window) noexcept {
+    const HWND foreground = GetForegroundWindow();
+    const DWORD foreground_thread = foreground != nullptr
+        ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    const DWORD current_thread = GetCurrentThreadId();
+    bool attached = false;
+    if (foreground_thread != 0 && foreground_thread != current_thread) {
+        attached = AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
+    }
+    ShowWindow(window, SW_SHOWNORMAL);
+    SetWindowPos(
+        window,
+        HWND_TOPMOST,
+        100,
+        100,
+        800,
+        600,
+        SWP_SHOWWINDOW);
+    BringWindowToTop(window);
+    INPUT keyboard[4]{};
+    for (int index = 0; index < 4; ++index) {
+        keyboard[index].type = INPUT_KEYBOARD;
+        keyboard[index].ki.wVk = VK_MENU;
+        keyboard[index].ki.dwFlags = index == 0 ? 0 : KEYEVENTF_KEYUP;
+    }
+    keyboard[0].ki.dwFlags = 0;
+    keyboard[1].ki.dwFlags = 0;
+    keyboard[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    keyboard[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    (void)SendInput(4, keyboard, sizeof(INPUT));
+    (void)SetForegroundWindow(window);
+    (void)SetFocus(window);
+    if (attached) {
+        (void)AttachThreadInput(current_thread, foreground_thread, FALSE);
+    }
+}
+
+template <typename Predicate>
+bool wait_until(Predicate&& predicate, std::uint32_t timeout_ms) {
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    for (;;) {
+        if (predicate()) {
+            return true;
+        }
+        if (GetTickCount64() >= deadline) {
+            return predicate();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+class HostWindow final {
+public:
+    HostWindow() {
+        class_name_ = L"LeonidaRadioCoordinatorTestHost." +
+            std::to_wstring(GetCurrentProcessId()) + L"." +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(this));
+        WNDCLASSEXW window_class{};
+        window_class.cbSize = sizeof(window_class);
+        window_class.lpfnWndProc = DefWindowProcW;
+        window_class.hInstance = GetModuleHandleW(nullptr);
+        window_class.lpszClassName = class_name_.c_str();
+        if (RegisterClassExW(&window_class) == 0 &&
+            GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            throw TestFailure("host window class registration failed");
+        }
+        window_ = CreateWindowExW(
+            0,
+            class_name_.c_str(),
+            L"LeonidaRadio Coordinator Test Host",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            100,
+            100,
+            800,
+            600,
+            nullptr,
+            nullptr,
+            window_class.hInstance,
+            nullptr);
+        if (window_ == nullptr) {
+            UnregisterClassW(class_name_.c_str(), window_class.hInstance);
+            throw TestFailure("host window creation failed");
+        }
+        activate_window(window_);
+        Sleep(150);
+        if (GetForegroundWindow() != window_) {
+            DestroyWindow(window_);
+            window_ = nullptr;
+            UnregisterClassW(class_name_.c_str(), window_class.hInstance);
+            throw EnvironmentPending("test host could not obtain foreground desktop");
+        }
+    }
+
+    ~HostWindow() noexcept {
+        if (window_ != nullptr) {
+            DestroyWindow(window_);
+        }
+        UnregisterClassW(class_name_.c_str(), GetModuleHandleW(nullptr));
+    }
+
+    HostWindow(const HostWindow&) = delete;
+    HostWindow& operator=(const HostWindow&) = delete;
+
+    [[nodiscard]] HWND hwnd() const noexcept { return window_; }
+
+private:
+    std::wstring class_name_;
+    HWND window_ = nullptr;
+};
+
+class InstalledFixture final {
+public:
+    explicit InstalledFixture(int spacing_percent) {
+        wchar_t source_root[32768]{};
+        const DWORD length = GetEnvironmentVariableW(
+            L"LEONIDARADIO_SOURCE_DIR",
+            source_root,
+            static_cast<DWORD>(std::size(source_root)));
+        if (length == 0 || length >= std::size(source_root)) {
+            throw TestFailure("LEONIDARADIO_SOURCE_DIR is unavailable");
+        }
+        const fs::path source = fs::path(std::wstring(source_root, length)) /
+            L"demos" / L"hud" / L"Maple.ttf";
+        const fs::path companion = current_executable().parent_path() / L"LeonidaRadio";
+        font_ = companion / L"fonts" / L"Maple.ttf";
+        config_ = companion / L"config" / L"settings.json";
+        std::error_code error;
+        fs::create_directories(font_.parent_path(), error);
+        CHECK(!error);
+        fs::create_directories(config_.parent_path(), error);
+        CHECK(!error);
+        fs::copy_file(source, font_, fs::copy_options::overwrite_existing, error);
+        CHECK(!error);
+        std::ofstream output(config_, std::ios::binary | std::ios::trunc);
+        CHECK(output.is_open());
+        output << "{\n"
+               << "  \"schema_version\": 1,\n"
+               << "  \"ui_language\": \"zh-CN\",\n"
+               << "  \"han_spacing_percent\": " << spacing_percent << ",\n"
+               << "  \"lyrics_mode\": \"bilingual\",\n"
+               << "  \"bottom_caption_mode\": \"translation\",\n"
+               << "  \"bilingual_order\": \"translation_first\"\n"
+               << "}\n";
+        CHECK(output.good());
+    }
+
+    ~InstalledFixture() noexcept {
+        std::error_code error;
+        fs::remove(config_, error);
+        fs::remove(font_, error);
+        fs::remove(config_.parent_path(), error);
+        fs::remove(font_.parent_path(), error);
+    }
+
+    InstalledFixture(const InstalledFixture&) = delete;
+    InstalledFixture& operator=(const InstalledFixture&) = delete;
+
+    [[nodiscard]] const fs::path& font_path() const noexcept { return font_; }
+    [[nodiscard]] const fs::path& config_path() const noexcept { return config_; }
+
+private:
+    fs::path font_;
+    fs::path config_;
+};
+
+struct OverlayFixture final {
+    std::shared_ptr<leonidaradio::hud::HudOverlay> overlay;
+};
+
+OverlayFixture start_overlay(
+    HostWindow& host,
+    const fs::path& font_path) {
+    const leonidaradio::hud::HudScene initial_scene =
+        leonidaradio::hud::HudScene::first_screen(font_path);
+    leonidaradio::hud::HudOverlayOptions options;
+    options.target_window = host.hwnd();
+    options.hold_module_reference = false;
+    std::unique_ptr<leonidaradio::hud::HudOverlay> unique;
+    const auto error = leonidaradio::hud::HudOverlay::start(
+        initial_scene, options, unique, 5000);
+    CHECK(error == leonidaradio::hud::OverlayError::none);
+    CHECK(unique != nullptr);
+    OverlayFixture fixture;
+    fixture.overlay = std::shared_ptr<leonidaradio::hud::HudOverlay>(std::move(unique));
+    CHECK(wait_until([&]() {
+        const auto diagnostics = fixture.overlay->diagnostics();
+        return diagnostics.running && diagnostics.visible;
+    }, 5000));
+    return fixture;
+}
+
+class CoordinatorGuard final {
+public:
+    std::unique_ptr<leonidaradio::runtime::HudPresentationCoordinator> coordinator;
+
+    ~CoordinatorGuard() noexcept {
+        if (coordinator != nullptr) {
+            coordinator->request_stop();
+            (void)coordinator->wait_until_exited(15000);
+            coordinator.reset();
+        }
+    }
+};
+
+bool always_current(const void*) noexcept {
+    return true;
+}
+
+leonidaradio::hud::HudScene timeline_scene(
+    const fs::path& font_path,
+    const wchar_t* text) {
+    leonidaradio::hud::HudScene scene =
+        leonidaradio::hud::HudScene::first_screen(font_path);
+    scene.lines.resize(1);
+    scene.lines[0].text = text;
+    return scene;
+}
+
+void test_initial_loaded_settings() {
+    require_desktop_environment();
+    InstalledFixture fixture(-25);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    const auto before = overlay.overlay->diagnostics();
+
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+
+    const auto diagnostics = guard.coordinator->diagnostics();
+    const auto scene = guard.coordinator->current_scene();
+    CHECK(captured_contains(logs, "event=settings result=ok state=running"));
+    CHECK(captured_contains(logs, "load_status=loaded"));
+    CHECK(diagnostics.spacing_percent == -25);
+    CHECK(diagnostics.publish_count > 0);
+    CHECK(!scene.font_path.empty());
+    CHECK(scene.spacing_percent == -25);
+    CHECK(wait_until([&]() {
+        const auto current = overlay.overlay->diagnostics();
+        return current.scene_revision > before.scene_revision &&
+               current.draw_count > before.draw_count &&
+               current.visible;
+    }, 5000));
+}
+
+void test_stale_scene_observation() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    auto port = guard.coordinator->timeline_port();
+    CHECK(port.publish != nullptr);
+    CHECK(port.observe != nullptr);
+    const leonidaradio::hud::HudSceneCommitToken commit{
+        reinterpret_cast<const void*>(0x1), &always_current};
+
+    bool caught_pending = false;
+    for (unsigned int iteration = 1; iteration <= 200; ++iteration) {
+        Sleep(25);
+        const auto before = overlay.overlay->diagnostics();
+        if (!before.running || !before.visible) {
+            continue;
+        }
+        const auto next = timeline_scene(
+            fixture.font_path(),
+            (L"COORDINATOR STALE PROBE " + std::to_wstring(iteration)).c_str());
+        const bool accepted = port.publish(next, commit);
+        const auto observation = port.observe();
+        const auto after = overlay.overlay->diagnostics();
+        if (accepted && after.draw_count == before.draw_count) {
+            caught_pending = true;
+            CHECK(!(observation.observed && observation.visible));
+            break;
+        }
+    }
+    CHECK(caught_pending);
+    CHECK(wait_until([&]() {
+        const auto observation = port.observe();
+        const auto diagnostics = overlay.overlay->diagnostics();
+        return observation.observed && observation.visible &&
+               diagnostics.visible && diagnostics.running;
+    }, 3000));
+}
+
+void test_settings_transaction_and_real_controller() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+
+    auto settings_port = guard.coordinator->settings_port();
+    CHECK(settings_port.apply != nullptr);
+    auto timeline_port = guard.coordinator->timeline_port();
+    const leonidaradio::hud::HudSceneCommitToken commit{
+        reinterpret_cast<const void*>(0x2), &always_current};
+
+    const auto before_a = overlay.overlay->diagnostics();
+    const auto scene_a = timeline_scene(fixture.font_path(), L"TIMELINE ALPHA");
+    CHECK(timeline_port.publish(scene_a, commit));
+    CHECK(wait_until([&]() {
+        const auto current = overlay.overlay->diagnostics();
+        return current.scene_revision > before_a.scene_revision &&
+               current.draw_count > before_a.draw_count;
+    }, 3000));
+    CHECK(guard.coordinator->current_scene().spacing_percent == -40);
+
+    leonidaradio::settings::SettingsState invalid =
+        leonidaradio::settings::default_settings();
+    invalid.han_spacing_percent = -60;
+    leonidaradio::hud::HudScene rejected_scene;
+    CHECK(!settings_port.apply(invalid, rejected_scene));
+    CHECK(guard.coordinator->diagnostics().spacing_percent == -40);
+    CHECK(guard.coordinator->current_scene().spacing_percent == -40);
+    // A failed value must not be short-circuited as accepted on same-value retry.
+    CHECK(!settings_port.apply(invalid, rejected_scene));
+    CHECK(guard.coordinator->diagnostics().spacing_percent == -40);
+    CHECK(guard.coordinator->current_scene().spacing_percent == -40);
+
+    const auto before_b = overlay.overlay->diagnostics();
+    const auto scene_b = timeline_scene(fixture.font_path(), L"TIMELINE BRAVO");
+    CHECK(timeline_port.publish(scene_b, commit));
+    CHECK(guard.coordinator->current_scene().spacing_percent == -40);
+    CHECK(wait_until([&]() {
+        const auto current = overlay.overlay->diagnostics();
+        return current.scene_revision > before_b.scene_revision &&
+               current.draw_count > before_b.draw_count;
+    }, 3000));
+
+    const fs::path controller_config =
+        current_executable().parent_path() / L"coordinator-controller-settings.json";
+    std::error_code error;
+    fs::remove(controller_config, error);
+    leonidaradio::settings::SettingsOptions options;
+    options.config_path = controller_config;
+    options.font_path = fixture.font_path();
+    options.register_hotkey = false;
+    options.hold_module_reference = false;
+    options.hud_port = guard.coordinator->settings_port();
+    std::unique_ptr<leonidaradio::settings::SettingsController> controller;
+    CHECK(leonidaradio::settings::SettingsController::start(options, controller));
+    CHECK(controller != nullptr);
+    CHECK(controller->set_han_spacing(-30));
+    CHECK(wait_until([&]() {
+        return guard.coordinator->current_scene().spacing_percent == -30 &&
+               controller->diagnostics().hud_apply_status ==
+                   leonidaradio::settings::HudApplyStatus::applied &&
+               controller->diagnostics().hud_scene.spacing_percent == -30;
+    }, 3000));
+
+    overlay.overlay->request_stop();
+    CHECK(overlay.overlay->wait_until_exited(5000));
+    CHECK(controller->set_han_spacing(-20));
+    CHECK(controller->diagnostics().hud_apply_status ==
+          leonidaradio::settings::HudApplyStatus::rejected);
+    CHECK(guard.coordinator->current_scene().spacing_percent == -30);
+    CHECK(controller->set_han_spacing(-20));
+    CHECK(controller->diagnostics().hud_apply_status ==
+          leonidaradio::settings::HudApplyStatus::rejected);
+    CHECK(guard.coordinator->current_scene().spacing_percent == -30);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(5000));
+    controller.reset();
+    fs::remove(controller_config, error);
+}
+
+void test_controller_same_value_retry_after_failure() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    overlay.overlay->request_stop();
+    CHECK(overlay.overlay->wait_until_exited(5000));
+
+    const fs::path controller_config =
+        current_executable().parent_path() / L"coordinator-retry-settings.json";
+    std::error_code error;
+    fs::remove(controller_config, error);
+    leonidaradio::settings::SettingsOptions options;
+    options.config_path = controller_config;
+    options.font_path = fixture.font_path();
+    options.register_hotkey = false;
+    options.hold_module_reference = false;
+    options.hud_port = guard.coordinator->settings_port();
+    std::unique_ptr<leonidaradio::settings::SettingsController> controller;
+    CHECK(leonidaradio::settings::SettingsController::start(options, controller));
+    CHECK(controller != nullptr);
+
+    CHECK(controller->set_han_spacing(-30));
+    CHECK(controller->diagnostics().hud_apply_status ==
+          leonidaradio::settings::HudApplyStatus::rejected);
+    CHECK(controller->set_han_spacing(-30));
+    CHECK(controller->diagnostics().hud_apply_status ==
+          leonidaradio::settings::HudApplyStatus::rejected);
+    CHECK(guard.coordinator->current_scene().spacing_percent == -40);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(5000));
+    controller.reset();
+    fs::remove(controller_config, error);
+}
+
+void test_late_port_release() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+
+    auto timeline = guard.coordinator->timeline_port();
+    auto settings_port = guard.coordinator->settings_port();
+    CHECK(timeline.publish != nullptr);
+    CHECK(settings_port.apply != nullptr);
+
+    guard.coordinator->request_stop();
+    CHECK(!guard.coordinator->wait_until_exited(300));
+    timeline = {};
+    CHECK(!guard.coordinator->wait_until_exited(200));
+    settings_port = {};
+    CHECK(guard.coordinator->wait_until_exited(5000));
+}
+
+void test_late_port_module_pin(const std::string& dll_argument) {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    const fs::path dll_path = dll_argument.empty()
+        ? current_executable().parent_path() / L"leonidaradio_coordinator_fixture.dll"
+        : fs::path(std::wstring(dll_argument.begin(), dll_argument.end()));
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    CHECK(module != nullptr);
+    using CreateSessionFn = void* (*)(HWND, const wchar_t*);
+    using DestroySessionFn = void (*)(void*);
+    using StartLatePortFn = int (*)(void*, void**, int*);
+    using WaitLatePortFn = int (*)(void*, unsigned int, int*);
+    using FinishLatePortFn = int (*)(void*, int*);
+    const auto create_session = reinterpret_cast<CreateSessionFn>(
+        GetProcAddress(module, "coordinator_fixture_create_session"));
+    const auto destroy_session = reinterpret_cast<DestroySessionFn>(
+        GetProcAddress(module, "coordinator_fixture_destroy_session"));
+    const auto start_late_port = reinterpret_cast<StartLatePortFn>(
+        GetProcAddress(module, "coordinator_fixture_start_late_port"));
+    const auto wait_late_port = reinterpret_cast<WaitLatePortFn>(
+        GetProcAddress(module, "coordinator_fixture_late_port_wait"));
+    const auto finish_late_port = reinterpret_cast<FinishLatePortFn>(
+        GetProcAddress(module, "coordinator_fixture_finish_late_port"));
+    CHECK(create_session != nullptr);
+    CHECK(destroy_session != nullptr);
+    CHECK(start_late_port != nullptr);
+    CHECK(wait_late_port != nullptr);
+    CHECK(finish_late_port != nullptr);
+
+    void* session = create_session(host.hwnd(), fixture.font_path().c_str());
+    CHECK(session != nullptr);
+    void* holder = nullptr;
+    int started = 0;
+    CHECK(start_late_port(session, &holder, &started) == 0);
+    CHECK(started == 1);
+    CHECK(holder != nullptr);
+    int exited_while_port_held = 0;
+    CHECK(wait_late_port(holder, 300, &exited_while_port_held) == 0);
+    CHECK(exited_while_port_held == 0);
+
+    destroy_session(session);
+    session = nullptr;
+    CHECK(FreeLibrary(module) != FALSE);
+    CHECK(GetModuleHandleW(dll_path.c_str()) != nullptr);
+
+    HMODULE keep_alive = LoadLibraryW(dll_path.c_str());
+    CHECK(keep_alive != nullptr);
+    int exited_after_release = 0;
+    CHECK(finish_late_port(holder, &exited_after_release) == 0);
+    holder = nullptr;
+    CHECK(exited_after_release == 1);
+    CHECK(FreeLibrary(keep_alive) != FALSE);
+    CHECK(GetModuleHandleW(dll_path.c_str()) == nullptr);
+}
+
+void test_slow_settings_stop() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    CHECK(wait_until([&]() {
+        return captured_contains(logs, "event=settings result=ok state=running");
+    }, 3000));
+
+    g_settings_destroy_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_settings_destroy_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(g_settings_destroy_entered != nullptr && g_settings_destroy_release != nullptr);
+    leonidaradio::test::ScopedImportHook hook;
+    CHECK(hook.install(
+        GetModuleHandleW(nullptr),
+        "USER32.dll",
+        "DestroyWindow",
+        reinterpret_cast<void*>(&delayed_settings_destroy)));
+    g_real_destroy_window.store(
+        reinterpret_cast<RealDestroyWindow>(hook.original()),
+        std::memory_order_release);
+    g_block_settings_destroy.store(true, std::memory_order_release);
+
+    const ULONGLONG stop_started = GetTickCount64();
+    guard.coordinator->request_stop();
+    CHECK(GetTickCount64() - stop_started < kStopCallbackBudgetMs);
+    CHECK(WaitForSingleObject(g_settings_destroy_entered, 3000) == WAIT_OBJECT_0);
+
+    const bool still_running = !guard.coordinator->wait_until_exited(kSlowSettingsBlockMs);
+    SetEvent(g_settings_destroy_release);
+    const bool exited_after_release = guard.coordinator->wait_until_exited(5000);
+    hook.restore();
+    g_real_destroy_window.store(nullptr, std::memory_order_release);
+    CloseHandle(g_settings_destroy_entered);
+    g_settings_destroy_entered = nullptr;
+    CloseHandle(g_settings_destroy_release);
+    g_settings_destroy_release = nullptr;
+
+    CHECK(still_running);
+    CHECK(exited_after_release);
+}
+
+void test_timeline_runtime_port() {
+    require_desktop_environment();
+    InstalledFixture fixture(-25);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    CHECK(guard.coordinator->diagnostics().spacing_percent == -25);
+
+    leonidaradio::timeline::TimelineScenePort scenes =
+        guard.coordinator->timeline_port();
+    CHECK(scenes.publish != nullptr);
+    CHECK(scenes.observe != nullptr);
+    leonidaradio::timeline::TimelineQueryPort query;
+    query.query_at_seconds = [](
+                                 const std::string& audio_id,
+                                 double position_seconds) {
+        leonidaradio::resources::QueryResult result;
+        if (audio_id == "coordinator_audio" &&
+            position_seconds >= 0.0 && position_seconds < 5.0) {
+            result.cue = leonidaradio::resources::SubtitleCue{
+                .audio_id = "coordinator_audio",
+                .start_seconds = 0.0,
+                .end_seconds = 5.0,
+                .source_text = "The coast road is clear.",
+                .translated_text = "TIMELINE RUNTIME CUE",
+                .speaker = "host",
+                .cue_id = "coordinator_cue_1",
+                .source_rev = 1,
+            };
+        } else {
+            result.error = leonidaradio::resources::ResourceError::query_failed;
+        }
+        return result;
+    };
+    const leonidaradio::resources::ExpectedIdentity expected{
+        "coordinator_radio",
+        "coordinator_rev",
+    };
+    const leonidaradio::hud::HudScene template_scene =
+        timeline_scene(fixture.font_path(), L"TEMPLATE");
+    const auto before = overlay.overlay->diagnostics();
+    std::unique_ptr<leonidaradio::timeline::TimelineRuntime> runtime;
+    CHECK(leonidaradio::timeline::TimelineRuntime::start(
+              expected,
+              std::move(query),
+              std::move(scenes),
+              template_scene,
+              runtime) == leonidaradio::timeline::TimelineStartError::none);
+    CHECK(runtime != nullptr);
+
+    runtime->submit_playback(leonidaradio::timeline::PlaybackSnapshot{
+        .audio_id = "coordinator_audio",
+        .audio_revision = "coordinator_rev",
+        .position_ms = 1000,
+        .playing = true,
+    });
+    CHECK(runtime->wait_until_presented(5000));
+    const auto status = runtime->status();
+    CHECK(status.showing());
+    CHECK(status.presentation_observed);
+    CHECK(status.accepted_visible);
+    CHECK(status.presented_visible);
+    const auto scene = guard.coordinator->current_scene();
+    CHECK(scene.spacing_percent == -25);
+    CHECK(scene.lines.size() == 1);
+    CHECK(scene.lines[0].text == L"TIMELINE RUNTIME CUE");
+    CHECK(guard.coordinator->diagnostics().timeline_applied_count > 0);
+    CHECK(wait_until([&]() {
+        const auto current = overlay.overlay->diagnostics();
+        return current.scene_revision > before.scene_revision &&
+               current.draw_count > before.draw_count &&
+               current.visible;
+    }, 3000));
+
+    auto settings_port = guard.coordinator->settings_port();
+    leonidaradio::settings::SettingsState state =
+        leonidaradio::settings::default_settings();
+    state.han_spacing_percent = -30;
+    leonidaradio::hud::HudScene applied_scene;
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(applied_scene.spacing_percent == -30);
+    CHECK(applied_scene.lines.size() == 1);
+    CHECK(applied_scene.lines[0].text == L"TIMELINE RUNTIME CUE");
+    CHECK(guard.coordinator->current_scene().spacing_percent == -30);
+    settings_port = {};
+
+    guard.coordinator->request_stop();
+    CHECK(!guard.coordinator->wait_until_exited(300));
+    runtime->request_stop();
+    runtime.reset();
+    CHECK(guard.coordinator->wait_until_exited(5000));
+}
+
+void test_start_failure_cleanup(const std::string& dll_argument) {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host;
+    const fs::path dll_path = dll_argument.empty()
+        ? current_executable().parent_path() / L"leonidaradio_coordinator_fixture.dll"
+        : fs::path(std::wstring(dll_argument.begin(), dll_argument.end()));
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    CHECK(module != nullptr);
+    using CreateSessionFn = void* (*)(HWND, const wchar_t*);
+    using DestroySessionFn = void (*)(void*);
+    using ProbeStartFn = int (*)(void*, int, int*, int*);
+    const auto create_session = reinterpret_cast<CreateSessionFn>(
+        GetProcAddress(module, "coordinator_fixture_create_session"));
+    const auto destroy_session = reinterpret_cast<DestroySessionFn>(
+        GetProcAddress(module, "coordinator_fixture_destroy_session"));
+    const auto probe_start = reinterpret_cast<ProbeStartFn>(
+        GetProcAddress(module, "coordinator_fixture_probe_start"));
+    CHECK(create_session != nullptr);
+    CHECK(destroy_session != nullptr);
+    CHECK(probe_start != nullptr);
+
+    void* session = create_session(host.hwnd(), fixture.font_path().c_str());
+    CHECK(session != nullptr);
+    int baseline_started = 0;
+    int baseline_exited = 0;
+    CHECK(probe_start(session, 0, &baseline_started, &baseline_exited) == 0);
+    CHECK(baseline_started == 1);
+    CHECK(baseline_exited == 1);
+
+    DWORD handles_before = 0;
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != FALSE);
+    for (int mode = 1; mode <= 4; ++mode) {
+        int started = 0;
+        int exited = 0;
+        CHECK(probe_start(session, mode, &started, &exited) == 0);
+        CHECK(started == 0);
+        CHECK(exited == 1);
+    }
+    CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+    DWORD handles_after = 0;
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != FALSE);
+    destroy_session(session);
+    CHECK(FreeLibrary(module) != FALSE);
+    CHECK(GetModuleHandleW(dll_path.c_str()) == nullptr);
+    CHECK(handles_after <= handles_before + 2);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#ifdef _DEBUG
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+#endif
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    std::set_terminate([]() noexcept {
+        constexpr char message[] = "FAIL: terminate: unhandled exception\n";
+        (void)std::fwrite(message, 1, sizeof(message) - 1, stderr);
+        std::_Exit(3);
+    });
+    const std::string scenario = argc >= 2 ? argv[1] : "initial-loaded-settings";
+    const std::string dll_argument = argc >= 3 ? argv[2] : "";
+    try {
+        if (scenario == "initial-loaded-settings") {
+            test_initial_loaded_settings();
+        } else if (scenario == "stale-scene-observation") {
+            test_stale_scene_observation();
+        } else if (scenario == "settings-transaction-retry") {
+            test_settings_transaction_and_real_controller();
+        } else if (scenario == "controller-retry-after-failure") {
+            test_controller_same_value_retry_after_failure();
+        } else if (scenario == "late-port-release") {
+            test_late_port_release();
+        } else if (scenario == "late-port-module-pin") {
+            test_late_port_module_pin(dll_argument);
+        } else if (scenario == "slow-settings-stop") {
+            test_slow_settings_stop();
+        } else if (scenario == "timeline-runtime-port") {
+            test_timeline_runtime_port();
+        } else if (scenario == "start-failure-cleanup") {
+            test_start_failure_cleanup(dll_argument);
+        } else {
+            std::cerr << "unknown scenario: " << scenario << "\n";
+            return 2;
+        }
+        std::cout << "PASS: coordinator " << scenario << "\n";
+        return 0;
+    } catch (const EnvironmentPending& pending) {
+        std::cerr << "ENVIRONMENT_PENDING: " << pending.what() << "\n";
+        return 77;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: coordinator " << scenario << ": " << error.what() << "\n";
+        return 1;
+    }
+}

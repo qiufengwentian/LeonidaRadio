@@ -154,6 +154,10 @@ public:
     void request_stop() noexcept;
     [[nodiscard]] bool wait_until_exited(std::uint32_t timeout_ms) noexcept;
     [[nodiscard]] HudOverlayDiagnostics diagnostics() const noexcept;
+    // Revision assigned to the latest accepted pending scene. The worker
+    // publishes this value through diagnostics().scene_revision only after it
+    // has read and drawn that scene.
+    [[nodiscard]] std::uint64_t pending_scene_revision() const noexcept;
 
 private:
     explicit HudOverlay(HudOverlayControl* control) noexcept;
