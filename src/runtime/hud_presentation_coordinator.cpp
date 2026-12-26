@@ -224,7 +224,9 @@ struct HudPresentationCoordinator::Impl {
         return true;
     }
 
-    bool publish_locked(bool from_timeline) noexcept {
+    bool publish_locked(
+        bool from_timeline,
+        hud::HudSceneCommitToken commit = {}) noexcept {
         if (stop_signal.load(std::memory_order_acquire) || overlay == nullptr) {
             return false;
         }
@@ -234,7 +236,7 @@ struct HudPresentationCoordinator::Impl {
         }
         bool accepted = false;
         try {
-            accepted = overlay->set_scene(desired);
+            accepted = overlay->set_scene(desired, commit);
         } catch (...) {
             accepted = false;
         }
@@ -295,15 +297,24 @@ struct HudPresentationCoordinator::Impl {
         }
     }
 
-    bool publish_timeline(const hud::HudScene& scene) noexcept {
+    bool publish_timeline(
+        const hud::HudScene& scene,
+        hud::HudSceneCommitToken commit) noexcept {
         try {
             std::lock_guard lock(mutex);
             if (stop_signal.load(std::memory_order_acquire) || overlay == nullptr) {
                 return false;
             }
+            if (!commit.current()) {
+                return false;
+            }
+            const hud::HudScene previous_scene = timeline_scene;
+            const bool had_timeline_scene = has_timeline_scene;
             timeline_scene = scene;
             has_timeline_scene = true;
-            if (!publish_locked(true)) {
+            if (!publish_locked(true, commit)) {
+                timeline_scene = previous_scene;
+                has_timeline_scene = had_timeline_scene;
                 return false;
             }
             return true;
@@ -519,8 +530,10 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
     if (impl_ == nullptr) {
         return port;
     }
-    port.publish = [impl = impl_](const hud::HudScene& scene) {
-        return impl->publish_timeline(scene);
+    port.publish = [impl = impl_](
+                       const hud::HudScene& scene,
+                       hud::HudSceneCommitToken commit) {
+        return impl->publish_timeline(scene, commit);
     };
     port.observe = [impl = impl_]() {
         return impl->observe_timeline();
