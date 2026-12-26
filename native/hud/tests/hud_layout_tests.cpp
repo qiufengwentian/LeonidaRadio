@@ -245,6 +245,35 @@ void test_rebuild_reason_reports_the_changed_style_not_the_first_cached_variant(
     CHECK(cache->statistics().last_rebuild_reason == "content");
 }
 
+void test_rebuild_reason_breaks_style_candidate_ties_by_most_recent_use() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 8);
+    CHECK(cache->layout_line(L"海岸", {.font_size = 48.0, .spacing_percent = -50}) != nullptr);
+    CHECK(cache->layout_line(L"海岸", {.font_size = 96.0, .spacing_percent = -40}) != nullptr);
+    const auto tied = cache->layout_line(
+        L"海岸", {.font_size = 96.0, .spacing_percent = -50});
+    CHECK(tied != nullptr);
+    // 48/-50 differs only in font size and 96/-40 differs only in spacing.
+    // The most recently used relevant layout (96/-40) identifies spacing.
+    CHECK(cache->statistics().last_rebuild_reason == "spacing");
+
+    auto recent_cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 8);
+    const auto normal = recent_cache->layout_line(
+        L"海岸", {.font_size = 48.0, .spacing_percent = -50});
+    CHECK(recent_cache->layout_line(
+        L"海岸", {.font_size = 96.0, .spacing_percent = -40}) != nullptr);
+    // A hit makes 48/-50 the most recently used tied candidate.
+    CHECK(recent_cache->layout_line(
+        L"海岸", {.font_size = 48.0, .spacing_percent = -50}) == normal);
+    CHECK(recent_cache->layout_line(
+        L"海岸", {.font_size = 96.0, .spacing_percent = -50}) != nullptr);
+    CHECK(recent_cache->statistics().last_rebuild_reason == "font_size");
+}
+
 void test_single_entry_cache_eviction_returns_requested_text_and_size() {
     auto font = load_font();
     CHECK(font != nullptr);
@@ -438,6 +467,7 @@ int main() {
     test_cache_eviction_returns_the_new_layout_and_tracks_real_reason();
     test_rebuild_reason_follows_most_recent_request_after_cache_hit();
     test_rebuild_reason_reports_the_changed_style_not_the_first_cached_variant();
+    test_rebuild_reason_breaks_style_candidate_ties_by_most_recent_use();
     test_single_entry_cache_eviction_returns_requested_text_and_size();
     test_zero_spacing_preserves_directwrite_glyph_offsets_and_advances();
     test_token_caches_reuse_shared_han_clusters_and_latin_segments();

@@ -635,9 +635,9 @@ std::shared_ptr<const LineLayout> TextLayoutCache::layout_line(
         rebuild_reason = "initial";
     } else {
         const Impl::LineKey* closest = nullptr;
+        std::uint64_t closest_use_tick = 0;
         int fewest_changes = 4;
         for (const auto& [cached_key, cached] : impl_->lines) {
-            (void)cached;
             if (cached_key.content != key.content) {
                 continue;
             }
@@ -645,9 +645,11 @@ std::shared_ptr<const LineLayout> TextLayoutCache::layout_line(
                 static_cast<int>(cached_key.font_size != key.font_size) +
                 static_cast<int>(cached_key.spacing_percent != key.spacing_percent) +
                 static_cast<int>(cached_key.minimum_gap_em != key.minimum_gap_em);
-            if (changes < fewest_changes) {
+            if (changes < fewest_changes ||
+                (changes == fewest_changes && cached.use_tick > closest_use_tick)) {
                 fewest_changes = changes;
                 closest = &cached_key;
+                closest_use_tick = cached.use_tick;
             }
         }
         if (closest != nullptr) {
