@@ -393,10 +393,10 @@ void test_initial_apply_rejected() {
     CHECK(!guard.coordinator->start(
         GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
     CHECK(!guard.coordinator->diagnostics().running);
-    CHECK(!guard.coordinator->diagnostics().settings_active);
     CHECK(captured_contains(logs, "event=settings result=failed"));
     CHECK(!captured_contains(logs, "event=settings result=ok state=running"));
     CHECK(guard.coordinator->wait_until_exited(5000));
+    CHECK(!guard.coordinator->diagnostics().settings_active);
 }
 
 void test_stale_scene_observation() {
