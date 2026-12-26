@@ -43,6 +43,17 @@ struct HudScene {
     [[nodiscard]] static HudScene first_screen(const std::filesystem::path& maple_font_path);
 };
 
+struct HudSceneCommitToken {
+    const void* context = nullptr;
+    bool (*is_current)(const void* context) noexcept = nullptr;
+
+    // Adapters call this immediately before changing their visible scene.
+    // The check must be short and must not call back into the overlay.
+    [[nodiscard]] bool current() const noexcept {
+        return is_current == nullptr || is_current(context);
+    }
+};
+
 enum class OverlayError {
     none,
     invalid_argument,
@@ -134,6 +145,12 @@ public:
         std::uint32_t startup_timeout_ms = 5000) noexcept;
 
     [[nodiscard]] bool set_scene(const HudScene& scene) noexcept;
+    // Commits only if the caller's submission is still current while the
+    // pending-scene queue is locked. Identical visible scenes are accepted
+    // without scheduling another frame or layout build.
+    [[nodiscard]] bool set_scene(
+        const HudScene& scene,
+        HudSceneCommitToken commit) noexcept;
     void request_stop() noexcept;
     [[nodiscard]] bool wait_until_exited(std::uint32_t timeout_ms) noexcept;
     [[nodiscard]] HudOverlayDiagnostics diagnostics() const noexcept;

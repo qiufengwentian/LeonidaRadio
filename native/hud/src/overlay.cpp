@@ -1210,6 +1210,10 @@ OverlayError HudOverlay::start(
 }
 
 bool HudOverlay::set_scene(const HudScene& scene) noexcept {
+    return set_scene(scene, HudSceneCommitToken{});
+}
+
+bool HudOverlay::set_scene(const HudScene& scene, HudSceneCommitToken commit) noexcept {
     try {
         if (control_ == nullptr || !valid_start_scene(scene)) {
             return false;
@@ -1220,6 +1224,9 @@ bool HudOverlay::set_scene(const HudScene& scene) noexcept {
         {
             std::lock_guard lock(control_->snapshot_mutex);
             if (control_->stop_requested.load(std::memory_order_acquire)) {
+                return false;
+            }
+            if (!commit.current()) {
                 return false;
             }
             if (control_->pending_scene.font_path != scene.font_path ||
