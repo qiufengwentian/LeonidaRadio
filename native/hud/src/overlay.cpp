@@ -273,6 +273,8 @@ struct OverlayWindow {
     ~OverlayWindow();
 };
 
+void destroy_overlay_window(OverlayWindow& state) noexcept;
+
 LRESULT CALLBACK overlay_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
         case WM_NCHITTEST:
@@ -340,11 +342,7 @@ bool create_overlay_window(OverlayWindow& state, HINSTANCE instance) {
     // windows; alpha 255 preserves the DirectComposition surface's
     // premultiplied alpha.
     if (SetLayeredWindowAttributes(state.window, 0, 255, LWA_ALPHA) == FALSE) {
-        DestroyWindow(state.window);
-        state.window = nullptr;
-        UnregisterClassW(state.class_name.c_str(), state.instance);
-        state.class_registered = false;
-        state.class_name.clear();
+        destroy_overlay_window(state);
         return false;
     }
     return true;
@@ -779,7 +777,7 @@ void run_worker(HudOverlayControl* control, bool& module_unload_safe) {
     if (!create_overlay_window(window, instance)) {
         state.running = false;
         state.start_error = OverlayError::window_create_failed;
-        state.last_error = "RegisterClassExW/CreateWindowExW failed";
+        state.last_error = "overlay window creation failed";
         state.worker_exited = true;
         publish_diagnostics(control, state);
         return;
