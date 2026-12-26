@@ -151,13 +151,26 @@ if(BUILD_TESTING)
   target_compile_options(leonidaradio_hud_owner_tests PRIVATE /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_hud_owner_tests PRIVATE
     leonidaradio_hud dwmapi)
-  add_test(
-    NAME "LeonidaRadio.HudOwner.slow-worker-exit"
-    COMMAND "$<TARGET_FILE:leonidaradio_hud_owner_tests>")
-  set_tests_properties("LeonidaRadio.HudOwner.slow-worker-exit" PROPERTIES
-    TIMEOUT 30
-    SKIP_RETURN_CODE 77
-    ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+  foreach(hud_owner_scenario
+      early-stop-before-overlay
+      overlay-event-failure
+      font-initialization-failure
+      diagnostics-do-not-deadlock
+      slow-worker-exit
+      late-external-overlay-reference)
+    add_test(
+      NAME "LeonidaRadio.HudOwner.${hud_owner_scenario}"
+      COMMAND "$<TARGET_FILE:leonidaradio_hud_owner_tests>" "${hud_owner_scenario}")
+    set_tests_properties("LeonidaRadio.HudOwner.${hud_owner_scenario}" PROPERTIES
+      TIMEOUT 30
+      SKIP_RETURN_CODE 77
+      ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+  endforeach()
+  set_tests_properties(
+    "LeonidaRadio.HudOwner.font-initialization-failure"
+    "LeonidaRadio.HudOwner.slow-worker-exit"
+    "LeonidaRadio.HudOwner.late-external-overlay-reference"
+    PROPERTIES RESOURCE_LOCK "hud-owner-installed-font")
 
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
     COMMAND "${CMAKE_COMMAND}"
