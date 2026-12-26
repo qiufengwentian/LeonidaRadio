@@ -1,6 +1,7 @@
 #include "runtime/plugin_runtime.hpp"
 
 #include "runtime/hud_owner.hpp"
+#include "runtime/hud_presentation_coordinator.hpp"
 #include "leonidaradio/radio/radio_playback.hpp"
 #include "runtime/lifecycle_log.hpp"
 
@@ -67,6 +68,8 @@ std::atomic<State> g_state{State::fresh};
 std::unique_ptr<platform::EnvironmentCapabilityMonitor> g_capabilities;
 std::unique_ptr<HudOwner> g_hud;
 bool g_hud_started = false;
+std::unique_ptr<HudPresentationCoordinator> g_coordinator;
+bool g_coordinator_started = false;
 std::unique_ptr<radio::RadioProvider> g_radio_provider;
 uint64_t g_next_radio_retry = 0;
 uint64_t g_radio_sample_sequence = 0;
@@ -299,6 +302,35 @@ void start_production_hud_once(HMODULE module) noexcept {
     start_production_hud(module);
 }
 
+void start_shared_presentation_once(HMODULE module) noexcept {
+    if (g_state.load(std::memory_order_acquire) != State::running ||
+        g_coordinator_started) {
+        return;
+    }
+    if (g_hud == nullptr) {
+        return;
+    }
+    const std::shared_ptr<hud::HudOverlay> overlay = g_hud->overlay();
+    if (overlay == nullptr) {
+        return;
+    }
+    g_coordinator_started = true;
+    try {
+        auto coordinator = std::make_unique<HudPresentationCoordinator>();
+        if (!coordinator->start(module, overlay, &hud_log_sink, &g_host)) {
+            hud_log_sink(
+                &g_host,
+                "event=settings result=failed reason=coordinator_start_failed");
+            return;
+        }
+        g_coordinator = std::move(coordinator);
+    } catch (...) {
+        hud_log_sink(
+            &g_host,
+            "event=settings result=failed reason=coordinator_start_failed");
+    }
+}
+
 void report_failed_initialization(
     const HostApi& host,
     std::string_view reason,
@@ -511,11 +543,16 @@ void run_script(HMODULE module) noexcept {
         scriptWait(0);
         refresh_capabilities_on_tick(g_host);
         start_production_hud_once(module);
+        start_shared_presentation_once(module);
         refresh_radio_on_tick(g_host);
     }
 }
 
 void shutdown() noexcept {
+    if (g_coordinator) {
+        g_coordinator->request_stop();
+        g_coordinator.reset();
+    }
     if (g_hud) {
         g_hud->request_stop();
         g_hud.reset();

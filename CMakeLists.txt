@@ -39,6 +39,7 @@ endif()
 add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
   src/runtime/hud_owner.cpp
+  src/runtime/hud_presentation_coordinator.cpp
   src/runtime/lifecycle_log.cpp
   src/platform/environment_capabilities.cpp
   src/platform/hook_version.cpp
@@ -54,6 +55,14 @@ target_include_directories(LeonidaRadio PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(LeonidaRadio PRIVATE "${LEONIDARADIO_VICEHOOK_SDK}/lib/ViceHook.lib")
 target_link_libraries(LeonidaRadio PRIVATE leonidaradio_radio)
+target_include_directories(LeonidaRadio PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/timeline/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/resources/include")
+target_link_libraries(LeonidaRadio PRIVATE leonidaradio_resources leonidaradio_hud)
+if(TARGET leonidaradio_timeline)
+  target_link_libraries(LeonidaRadio PRIVATE leonidaradio_timeline)
+endif()
 target_compile_definitions(LeonidaRadio PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
   LEONIDARADIO_PLUGIN_VERSION="${PROJECT_VERSION}")
@@ -61,9 +70,11 @@ target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 
 include(CTest)
 add_subdirectory(native/resources)
+add_subdirectory(native/timeline)
 add_subdirectory(native/radio)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/CMakeLists.txt")
   add_subdirectory(native/settings)
+  target_link_libraries(LeonidaRadio PRIVATE leonidaradio_settings)
 endif()
 
 if(BUILD_TESTING)
@@ -96,6 +107,7 @@ if(BUILD_TESTING)
       initialize
       hud-lifecycle
       hud-owner-sync-failure
+      shared-presentation-fail-closed
       hud-lifecycle-installed
       duplicate-start
       duplicate-load
@@ -136,6 +148,7 @@ if(BUILD_TESTING)
           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_lifecycle.cmake")
       set_tests_properties("LeonidaRadio.Lifecycle.${scenario}" PROPERTIES
         TIMEOUT 30
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
         ENVIRONMENT_MODIFICATION
           "PATH=path_list_prepend:$<TARGET_FILE_DIR:fake_vicehook>")
     endif()

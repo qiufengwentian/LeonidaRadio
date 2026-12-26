@@ -154,6 +154,17 @@ bool contains(const std::string& text, const std::string& needle) {
     return text.find(needle) != std::string::npos;
 }
 
+std::string quoted_command_path(const fs::path& value) {
+    const std::wstring wide = value.wstring();
+    std::string result = "\"";
+    for (wchar_t character : wide) {
+        CHECK(character >= 0x20 && character < 0x7F);
+        result.push_back(static_cast<char>(character));
+    }
+    result.push_back('"');
+    return result;
+}
+
 size_t occurrences(const std::string& text, const std::string& needle) {
     size_t count = 0;
     size_t offset = 0;
@@ -421,6 +432,60 @@ void scenario_hud_owner_sync_failure(const fs::path& source_plugin) {
     CHECK(occurrences(forwarded, kOwnerUnavailable) == 1);
     CHECK(occurrences(own, kOwnerUnavailable) == 1);
     hook.restore();
+}
+
+void scenario_shared_presentation_fail_closed(const fs::path& source_plugin) {
+    const InstallPaths paths = prepare_install(L"shared-presentation-fail-closed", source_plugin);
+    install_maple_font(paths);
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    if (!try_contains_file(paths.log_file, kHudRunning)) {
+        require_desktop_environment();
+    }
+    CHECK(wait_for_file(paths.log_file, kHudRunning, 8000));
+    struct TickUntil {
+        std::string needle;
+        size_t expected;
+        unsigned int max_ticks;
+    };
+    const auto tick_until = [&](const TickUntil& goal) {
+        for (unsigned int tick = 0; tick < goal.max_ticks; ++tick) {
+            fake_run_ticks(1);
+            Sleep(25);
+            try {
+                if (occurrences(read_text(paths.log_file), goal.needle) >= goal.expected) {
+                    return;
+                }
+            } catch (const TestFailure&) {
+            }
+        }
+        throw TestFailure("tick_until timed out waiting for " + goal.needle);
+    };
+    tick_until({"event=settings result=ok state=running", 1, 160});
+    CHECK(wait_for_file(paths.log_file, "event=settings result=ok state=running", 8000));
+    CHECK(wait_for_file(
+        paths.log_file,
+        "event=resources result=unavailable reason=no_selected_pack",
+        8000));
+    const std::string started = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(started, kHudRunning) == 1);
+    CHECK(occurrences(started, "event=settings result=ok state=running") == 1);
+    CHECK(occurrences(started, "event=resources result=unavailable reason=no_selected_pack") == 1);
+    CHECK(!contains(started, "event=settings result=failed"));
+    fake_reload_all();
+    CHECK(fake_max_unload_handler_ms() < kMaxUnloadHandlerMs);
+    CHECK(fake_wait_for_unloads(8000) == 1);
+    CHECK(contains(read_text_retry(paths.log_file, 1200), "event=shutdown result=ok reason=reload"));
+    load_and_start(paths.plugin);
+    CHECK(fake_active_scripts() == 1);
+    CHECK(wait_for_file(paths.log_file, kHudRunning, 8000));
+    tick_until({"event=settings result=ok state=running", 2, 160});
+    CHECK(wait_for_file_occurrences(
+        paths.log_file, "event=settings result=ok state=running", 2, 8000));
+    const std::string restarted = read_text_retry(paths.log_file, 1200);
+    CHECK(occurrences(restarted, kHudRunning) == 2);
+    CHECK(occurrences(restarted, "event=settings result=ok state=running") == 2);
+    CHECK(!contains(restarted, "event=settings result=failed"));
 }
 
 void seed_log(const fs::path& path, uint64_t size) {
@@ -1188,6 +1253,8 @@ int wmain(int argc, wchar_t** argv) {
                 scenario_hud_lifecycle(plugin);
             } else if (scenario == L"hud-owner-sync-failure") {
                 scenario_hud_owner_sync_failure(plugin);
+            } else if (scenario == L"shared-presentation-fail-closed") {
+                scenario_shared_presentation_fail_closed(plugin);
             } else if (scenario == L"hud-lifecycle-installed") {
                 scenario_hud_lifecycle_installed(plugin);
             } else if (scenario == L"duplicate-start") {
