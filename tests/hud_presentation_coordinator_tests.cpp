@@ -183,7 +183,7 @@ bool wait_until(Predicate&& predicate, std::uint32_t timeout_ms) {
 
 class HostWindow final {
 public:
-    HostWindow() {
+    explicit HostWindow(bool background = false) {
         class_name_ = L"LeonidaRadioCoordinatorTestHost." +
             std::to_wstring(GetCurrentProcessId()) + L"." +
             std::to_wstring(reinterpret_cast<std::uintptr_t>(this));
@@ -200,7 +200,7 @@ public:
             0,
             class_name_.c_str(),
             L"LeonidaRadio Coordinator Test Host",
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | (background ? 0 : WS_VISIBLE),
             100,
             100,
             800,
@@ -213,13 +213,15 @@ public:
             UnregisterClassW(class_name_.c_str(), window_class.hInstance);
             throw TestFailure("host window creation failed");
         }
-        activate_window(window_);
-        Sleep(150);
-        if (GetForegroundWindow() != window_) {
-            DestroyWindow(window_);
-            window_ = nullptr;
-            UnregisterClassW(class_name_.c_str(), window_class.hInstance);
-            throw EnvironmentPending("test host could not obtain foreground desktop");
+        if (!background) {
+            activate_window(window_);
+            Sleep(150);
+            if (GetForegroundWindow() != window_) {
+                DestroyWindow(window_);
+                window_ = nullptr;
+                UnregisterClassW(class_name_.c_str(), window_class.hInstance);
+                throw EnvironmentPending("test host could not obtain foreground desktop");
+            }
         }
     }
 
@@ -301,7 +303,8 @@ struct OverlayFixture final {
 
 OverlayFixture start_overlay(
     HostWindow& host,
-    const fs::path& font_path) {
+    const fs::path& font_path,
+    bool background = false) {
     const leonidaradio::hud::HudScene initial_scene =
         leonidaradio::hud::HudScene::first_screen(font_path);
     leonidaradio::hud::HudOverlayOptions options;
@@ -316,7 +319,7 @@ OverlayFixture start_overlay(
     fixture.overlay = std::shared_ptr<leonidaradio::hud::HudOverlay>(std::move(unique));
     CHECK(wait_until([&]() {
         const auto diagnostics = fixture.overlay->diagnostics();
-        return diagnostics.running && diagnostics.visible;
+        return diagnostics.running && (background || diagnostics.visible);
     }, 5000));
     return fixture;
 }
@@ -381,8 +384,8 @@ void test_initial_loaded_settings() {
 void test_initial_apply_rejected() {
     require_desktop_environment();
     InstalledFixture fixture(-25);
-    HostWindow host;
-    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
     overlay.overlay->request_stop();
     CHECK(overlay.overlay->wait_until_exited(5000));
 
