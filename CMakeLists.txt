@@ -61,6 +61,7 @@ target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 
 include(CTest)
 add_subdirectory(native/resources)
+add_subdirectory(native/timeline)
 add_subdirectory(native/radio)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/CMakeLists.txt")
   add_subdirectory(native/settings)
