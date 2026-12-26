@@ -2471,6 +2471,214 @@ void test_whitespace_only_cue_identity_is_rejected_through_real_pack() {
     runtime.reset();
 }
 
+void test_preclear_rejection_recovers_while_query_stays_blocked() {
+    for (int with_observer = 0; with_observer < 2; ++with_observer) {
+        struct PortState {
+            std::mutex mutex;
+            std::condition_variable changed;
+            bool query_entered = false;
+            bool release_query = false;
+            bool rendered_visible = false;
+            int clear_attempts = 0;
+        };
+        auto state = std::make_shared<PortState>();
+        TimelineQueryPort query;
+        query.query_at_seconds = [state](const std::string& audio_id, double) {
+            leonidaradio::resources::QueryResult result;
+            if (audio_id == "old_track") {
+                result.cue = leonidaradio::resources::SubtitleCue{
+                    audio_id, 0.0, 10.0, "source", "old caption", "host", "old_c001", 1};
+                return result;
+            }
+            {
+                std::lock_guard lock(state->mutex);
+                state->query_entered = true;
+                state->changed.notify_all();
+            }
+            std::unique_lock lock(state->mutex);
+            state->changed.wait(lock, [state]() { return state->release_query; });
+            return result;
+        };
+        auto reject_until = std::make_shared<std::chrono::steady_clock::time_point>();
+        TimelineScenePort port;
+        port.publish = [state, reject_until](const HudScene& scene, HudSceneCommitToken commit) {
+            std::lock_guard lock(state->mutex);
+            if (!commit.current()) return false;
+            if (scene.visible) {
+                state->rendered_visible = true;
+                state->changed.notify_all();
+                return true;
+            }
+            ++state->clear_attempts;
+            state->changed.notify_all();
+            if (std::chrono::steady_clock::now() < *reject_until) return false;
+            state->rendered_visible = false;
+            state->changed.notify_all();
+            return true;
+        };
+        port.observe = [state, with_observer]() {
+            if (with_observer == 0) return TimelinePresentationObservation{};
+            std::lock_guard lock(state->mutex);
+            return TimelinePresentationObservation{true, state->rendered_visible, false, false};
+        };
+        std::unique_ptr<TimelineRuntime> runtime;
+        expect(TimelineRuntime::start(
+                   ExpectedIdentity{"radio", "original-dialogue-v1"},
+                   std::move(query),
+                   std::move(port),
+                   hidden_template(),
+                   runtime) == TimelineStartError::none,
+               "long pre-clear rejection runtime starts");
+        if (!runtime) continue;
+        runtime->submit_playback(
+            PlaybackSnapshot{"old_track", "original-dialogue-v1", 500, true});
+        expect(runtime->wait_until_applied(2000), "old caption applies before long rejection");
+        if (with_observer != 0) {
+            expect(runtime->wait_until_presented(500), "old caption is observed before long rejection");
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            *reject_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        }
+        const auto reject_end = [&]() {
+            std::lock_guard lock(state->mutex);
+            return *reject_until;
+        }();
+        runtime->submit_playback(
+            PlaybackSnapshot{"new_track", "original-dialogue-v1", 2500, true});
+        {
+            std::unique_lock lock(state->mutex);
+            expect(state->changed.wait_for(lock, std::chrono::seconds(2), [&]() {
+                       return state->query_entered;
+                   }), "new query enters while clear rejection window is active");
+        }
+        std::this_thread::sleep_until(reject_end + std::chrono::milliseconds(30));
+        bool visible_at_recovery = false;
+        int attempts_at_recovery = 0;
+        {
+            std::lock_guard lock(state->mutex);
+            visible_at_recovery = state->rendered_visible;
+            attempts_at_recovery = state->clear_attempts;
+        }
+        const bool cleared_without_new_snapshot = wait_for_hud([&]() {
+            std::lock_guard lock(state->mutex);
+            return !state->rendered_visible && !runtime->current_scene().visible;
+        }, 1500);
+        expect(cleared_without_new_snapshot,
+               "port recovery clears old caption without releasing query or a new snapshot");
+        if (visible_at_recovery) {
+            std::lock_guard lock(state->mutex);
+            expect(state->clear_attempts > attempts_at_recovery,
+                   "clear retries continue after the rejection window ends");
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            state->release_query = true;
+        }
+        state->changed.notify_all();
+        runtime->request_stop();
+        expect(runtime->wait_until_stopped(2000), "long pre-clear rejection runtime stops");
+        runtime.reset();
+    }
+}
+
+void test_no_cue_compensation_recovers_after_clear_rejection() {
+    struct NoCueState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::chrono::steady_clock::time_point reject_until{};
+        bool query_done = false;
+        bool rendered_visible = false;
+        int clear_attempts = 0;
+    };
+    auto state = std::make_shared<NoCueState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [state](const std::string& audio_id, double) {
+        leonidaradio::resources::QueryResult result;
+        if (audio_id == "cue_track") {
+            result.cue = leonidaradio::resources::SubtitleCue{
+                audio_id, 0.0, 10.0, "source", "old gapless caption", "host", "gap_c001", 1};
+            return result;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        {
+            std::lock_guard lock(state->mutex);
+            state->query_done = true;
+            state->changed.notify_all();
+        }
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        if (scene.visible) {
+            state->rendered_visible = true;
+            state->changed.notify_all();
+            return true;
+        }
+        ++state->clear_attempts;
+        state->changed.notify_all();
+        if (std::chrono::steady_clock::now() < state->reject_until) return false;
+        state->rendered_visible = false;
+        state->changed.notify_all();
+        return true;
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "original-dialogue-v1"},
+               std::move(query),
+               std::move(port),
+               hidden_template(),
+               runtime) == TimelineStartError::none,
+           "no-cue rejection recovery runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"cue_track", "original-dialogue-v1", 500, true});
+    expect(runtime->wait_until_applied(2000), "baseline caption applies before gap rejection");
+    {
+        std::lock_guard lock(state->mutex);
+        state->reject_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    }
+    std::chrono::steady_clock::time_point reject_end;
+    {
+        std::lock_guard lock(state->mutex);
+        reject_end = state->reject_until;
+    }
+    runtime->submit_playback(
+        PlaybackSnapshot{"gap_track", "original-dialogue-v1", 2500, true});
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(lock, std::chrono::seconds(2), [&]() {
+                   return state->query_done;
+               }), "gap query finishes with no_cue during rejection window");
+    }
+    expect(runtime->wait_until_settled(2000) == false || !runtime->status().showing(),
+           "gap result never reports old caption as showing");
+    std::this_thread::sleep_until(reject_end + std::chrono::milliseconds(30));
+    bool visible_at_recovery = false;
+    int attempts_at_recovery = 0;
+    {
+        std::lock_guard lock(state->mutex);
+        visible_at_recovery = state->rendered_visible;
+        attempts_at_recovery = state->clear_attempts;
+    }
+    const bool cleared_after_recovery = wait_for_hud([&]() {
+        std::lock_guard lock(state->mutex);
+        return !state->rendered_visible && !runtime->current_scene().visible;
+    }, 1500);
+    expect(cleared_after_recovery,
+           "port recovery clears no_cue gap residue without another snapshot");
+    if (visible_at_recovery) {
+        std::lock_guard lock(state->mutex);
+        expect(state->clear_attempts > attempts_at_recovery,
+               "no_cue compensation clear keeps retrying past rejection window");
+    }
+    expect(!runtime->status().showing(), "recovered gap remains hidden");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "no-cue rejection recovery runtime stops");
+}
+
 }  // namespace
 
 int main() {
@@ -2503,6 +2711,8 @@ int main() {
     test_same_track_cue_and_gap_hide_old_caption_while_query_is_blocked();
     test_blocked_observation_does_not_prevent_stop_clear();
     test_whitespace_only_cue_identity_is_rejected_through_real_pack();
+    test_preclear_rejection_recovers_while_query_stays_blocked();
+    test_no_cue_compensation_recovers_after_clear_rejection();
     test_start_allocation_failure_returns_safe_error_and_releases_cleanup();
     test_retry_allocation_failure_does_not_terminate_or_lose_runtime();
     if (failures != 0) {

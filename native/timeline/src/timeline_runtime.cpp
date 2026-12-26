@@ -16,6 +16,7 @@ namespace leonidaradio::timeline {
 namespace {
 
 constexpr DWORD kObservationIntervalMs = 5;
+constexpr auto kClearRetryInterval = std::chrono::milliseconds(100);
 constexpr int kMaxTransitionAttempts = 4;
 constexpr auto kStopObservationTimeout = std::chrono::milliseconds(150);
 
@@ -378,6 +379,7 @@ struct TimelineRuntime::Impl {
     std::uint64_t stop_clear_target_epoch = 0;
     bool stop_clear_waiting = false;
     bool stop_clear_success = false;
+    bool clear_pending = false;
     bool stop = false;
     bool observer_exit = false;
     bool final_clear_done = false;
@@ -519,6 +521,7 @@ struct TimelineRuntime::Impl {
                     status.presented_generation = 0;
                     observed_generation = 0;
                     clear_visible_tracking_locked();
+                    clear_pending = false;
                     ++presentation_epoch;
                     observer_wake.notify_all();
                     applied.notify_all();
@@ -658,6 +661,7 @@ struct TimelineRuntime::Impl {
                         generation != submitted_generation ||
                         pending.has_value();
                     current = std::move(next);
+                    clear_pending = false;
                     ++presentation_epoch;
                     observer_wake.notify_all();
                     if (message.outcome.shown) {
@@ -729,6 +733,9 @@ struct TimelineRuntime::Impl {
                     status.hidden_reason = message.outcome.reason;
                 } else {
                     status.hidden_reason = TimelineHiddenReason::scene_rejected;
+                    if (!hidden_now) {
+                        clear_pending = true;
+                    }
                 }
                 applied.notify_all();
             } catch (...) {
@@ -741,7 +748,10 @@ struct TimelineRuntime::Impl {
                     had_visible = current.visible;
                 }
                 if (had_visible) {
-                    (void)clear_current_scene_bounded(false);
+                if (!clear_current_scene_bounded(false)) {
+                    std::lock_guard lock(mutex);
+                    if (!stop) clear_pending = true;
+                }
                 }
                 std::lock_guard lock(mutex);
                 if (!stop && generation == submitted_generation &&
@@ -969,14 +979,21 @@ struct TimelineRuntime::Impl {
             try {
                 std::optional<PlaybackSnapshot> snapshot;
                 std::optional<QueryResultMessage> message;
+                bool retry_pending_clear = false;
                 std::uint64_t generation = 0;
                 bool needs_preclear = false;
                 {
                     std::unique_lock lock(mutex);
-                    coordinator_wake.wait(lock, [this]() {
+                    const auto ready = [this]() {
                         return stop || pending.has_value() ||
                                query_result.has_value();
-                    });
+                    };
+                    if (clear_pending) {
+                        coordinator_wake.wait_for(
+                            lock, kClearRetryInterval, ready);
+                    } else {
+                        coordinator_wake.wait(lock, ready);
+                    }
                     if (stop) break;
                     if (pending.has_value()) {
                         snapshot.emplace(std::move(*pending));
@@ -988,13 +1005,23 @@ struct TimelineRuntime::Impl {
                         query_result.reset();
                         if (message->generation != submitted_generation) {
                             message.reset();
-                            continue;
+                            if (!clear_pending) continue;
                         }
                     }
+                    if (!snapshot.has_value() && !message.has_value() &&
+                        clear_pending) {
+                        retry_pending_clear = true;
+                    }
+                }
+                if (retry_pending_clear) {
+                    (void)clear_current_scene_bounded(false);
+                    continue;
                 }
                 if (snapshot.has_value()) {
-                    if (needs_preclear) {
-                        (void)clear_current_scene_bounded(false);
+                    if (needs_preclear &&
+                        !clear_current_scene_bounded(false)) {
+                        std::lock_guard lock(mutex);
+                        if (!stop) clear_pending = true;
                     }
                     bool still_current = false;
                     {
