@@ -1,0 +1,1127 @@
+#include "leonidaradio/settings/detail/runtime_control.hpp"
+
+#include "leonidaradio/hud/render.hpp"
+
+#include <windows.h>
+#include <windowsx.h>
+
+#include <d2d1_1.h>
+#include <d2d1_1helper.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace leonidaradio::settings::detail {
+
+using Microsoft::WRL::ComPtr;
+using namespace leonidaradio::hud;
+
+struct UiResources {
+    std::unique_ptr<TextLayoutCache> ui_layouts;
+    ComPtr<ID2D1Factory> factory;
+    ComPtr<ID2D1HwndRenderTarget> target;
+    ComPtr<ID2D1SolidColorBrush> brush;
+};
+
+void UiResourcesDeleter::operator()(void* pointer) const noexcept {
+    delete static_cast<UiResources*>(pointer);
+}
+
+UiResources* ui_resources(SettingsControl& control) noexcept {
+    return static_cast<UiResources*>(control.ui.get());
+}
+
+const UiResources* ui_resources(const SettingsControl& control) noexcept {
+    return static_cast<const UiResources*>(control.ui.get());
+}
+
+namespace {
+
+constexpr UINT kHotkeyModifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+constexpr UINT kHotkeyVirtualKey = '0';
+constexpr double kPanelX = 64.0;
+constexpr double kPanelY = 43.0;
+constexpr double kPanelWidth = 748.0;
+constexpr double kPanelHeight = 614.0;
+constexpr double kContentX = kPanelX + 176.0;
+constexpr double kContentWidth = kPanelX + kPanelWidth - 24.0 - kContentX;
+
+D2D1_COLOR_F to_color(std::uint32_t bgra, double alpha = 1.0) noexcept {
+    const double a = static_cast<double>((bgra >> 24) & 0xFFu) / 255.0 * alpha;
+    return D2D1::ColorF(
+        static_cast<float>((bgra >> 16) & 0xFFu) / 255.0f,
+        static_cast<float>((bgra >> 8) & 0xFFu) / 255.0f,
+        static_cast<float>(bgra & 0xFFu) / 255.0f,
+        static_cast<float>(a));
+}
+
+const wchar_t* nav_label(UiLanguage language, SettingsPage page) noexcept {
+    static constexpr const wchar_t* chinese[6] = {
+        L"外观与字体", L"字幕与行人", L"歌词设置", L"战术板", L"资源管理", L"运行诊断"};
+    static constexpr const wchar_t* english[6] = {
+        L"Appearance", L"Captions & NPCs", L"Lyrics", L"Tactical board", L"Resources", L"Diagnostics"};
+    return language == UiLanguage::english
+        ? english[static_cast<std::size_t>(page)]
+        : chinese[static_cast<std::size_t>(page)];
+}
+
+const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept {
+    static constexpr const wchar_t* chinese[6] = {
+        L"调整界面与文字，效果即时同步至画面。",
+        L"分别设置歌词、底部字幕和行人对话的呈现方式。",
+        L"调整右侧歌词高亮与进度显示，即时同步至画面。",
+        L"调整画面中的警频战术板与材质。",
+        L"资源管理由后续设置票接入。",
+        L"运行诊断由后续设置票接入。"};
+    static constexpr const wchar_t* english[6] = {
+        L"Tune the interface and typography. Changes appear live.",
+        L"Choose how lyrics and bottom captions appear.",
+        L"Adjust lyric highlights and progress display live.",
+        L"Adjust the police dispatch board and its material.",
+        L"Resource management is provided by its own settings ticket.",
+        L"Runtime diagnostics are provided by their own settings ticket."};
+    return language == UiLanguage::english
+        ? english[static_cast<std::size_t>(page)]
+        : chinese[static_cast<std::size_t>(page)];
+}
+
+const wchar_t* caption_label(UiLanguage language, CaptionMode mode) noexcept {
+    if (language == UiLanguage::english) {
+        if (mode == CaptionMode::bilingual) return L"Bilingual";
+        if (mode == CaptionMode::original) return L"Original";
+        return L"Translation";
+    }
+    if (mode == CaptionMode::bilingual) return L"双语";
+    if (mode == CaptionMode::original) return L"原文";
+    return L"译文";
+}
+
+const wchar_t* order_label(UiLanguage language, BilingualOrder order) noexcept {
+    if (language == UiLanguage::english) {
+        return order == BilingualOrder::translation_first
+            ? L"Translation on top"
+            : L"Original on top";
+    }
+    return order == BilingualOrder::translation_first ? L"译文在上" : L"原文在上";
+}
+
+const wchar_t* language_label(UiLanguage language) noexcept {
+    if (language == UiLanguage::english) return L"English";
+    if (language == UiLanguage::traditional_chinese) return L"繁體中文";
+    return L"简体中文";
+}
+
+UiLanguage next_language(UiLanguage language) noexcept {
+    if (language == UiLanguage::simplify_chinese) return UiLanguage::traditional_chinese;
+    if (language == UiLanguage::traditional_chinese) return UiLanguage::english;
+    return UiLanguage::simplify_chinese;
+}
+
+CaptionMode next_caption(CaptionMode mode) noexcept {
+    if (mode == CaptionMode::bilingual) return CaptionMode::original;
+    if (mode == CaptionMode::original) return CaptionMode::translation;
+    return CaptionMode::bilingual;
+}
+
+
+bool hit(const RECT& rect, LONG x, LONG y) noexcept {
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+}
+
+bool ensure_device(UiResources& ui, HWND window) noexcept {
+    if (ui.target != nullptr) {
+        return true;
+    }
+    RECT client{};
+    if (!GetClientRect(window, &client)) {
+        return false;
+    }
+    if (ui.factory == nullptr &&
+        FAILED(D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory),
+            reinterpret_cast<void**>(ui.factory.GetAddressOf())))) {
+        return false;
+    }
+    D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties();
+    properties.dpiX = 96.0f;
+    properties.dpiY = 96.0f;
+    D2D1_HWND_RENDER_TARGET_PROPERTIES window_properties =
+        D2D1::HwndRenderTargetProperties(
+            window,
+            D2D1::SizeU(
+                static_cast<UINT32>(std::max<LONG>(1, client.right - client.left)),
+                static_cast<UINT32>(std::max<LONG>(1, client.bottom - client.top))));
+    if (FAILED(ui.factory->CreateHwndRenderTarget(
+            properties, window_properties, ui.target.GetAddressOf()))) {
+        return false;
+    }
+    ui.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    ui.target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    return SUCCEEDED(ui.target->CreateSolidColorBrush(to_color(0xFFFFFFFFu), ui.brush.GetAddressOf()));
+}
+
+void fill_round(
+    ID2D1HwndRenderTarget* target,
+    ID2D1SolidColorBrush* brush,
+    const RECT& rect,
+    std::uint32_t bgra,
+    double alpha,
+    float radius) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    const D2D1_RECT_F d2d = D2D1::RectF(
+        static_cast<float>(rect.left), static_cast<float>(rect.top),
+        static_cast<float>(rect.right), static_cast<float>(rect.bottom));
+    brush->SetColor(to_color(bgra, alpha));
+    target->FillRoundedRectangle(D2D1::RoundedRect(d2d, radius, radius), brush);
+}
+
+void stroke_round(
+    ID2D1HwndRenderTarget* target,
+    ID2D1SolidColorBrush* brush,
+    const RECT& rect,
+    std::uint32_t bgra,
+    float radius) {
+    const D2D1_RECT_F d2d = D2D1::RectF(
+        static_cast<float>(rect.left), static_cast<float>(rect.top),
+        static_cast<float>(rect.right), static_cast<float>(rect.bottom));
+    brush->SetColor(to_color(bgra));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(d2d, radius, radius), brush, 1.0f);
+}
+
+std::shared_ptr<const LineLayout> fixed_line(
+    TextLayoutCache& cache,
+    const wchar_t* text,
+    double size) {
+    return cache.layout_line(text, {.font_size = size, .spacing_percent = 0});
+}
+
+// HUD 的 NativeTextRenderer 只接受 ID2D1DeviceContext（HUD 覆盖层持有一个）。
+// 设置窗自带的是 ID2D1HwndRenderTarget，因此这里直接在该渲染目标上按
+// #5 相同的字形游标语义绘制：灰色抗锯齿、每个字形 run 用自身字号与
+// 字距，不做额外缩放，保证预览与真实 HUD 使用同一份字形数据。
+void draw_glyph_runs_on_target(
+    ID2D1RenderTarget* target,
+    const LineLayout& layout,
+    double origin_x,
+    double origin_y,
+    std::uint32_t bgra,
+    double alpha,
+    ID2D1SolidColorBrush* brush) {
+    if (target == nullptr || brush == nullptr || layout.native_font_face == nullptr ||
+        alpha <= 0.0) {
+        return;
+    }
+    auto* font_face = static_cast<IDWriteFontFace*>(layout.native_font_face);
+    brush->SetColor(to_color(bgra, alpha));
+    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    for (const PositionedGlyphRun& run : layout.runs) {
+        if (run.glyph_indices.empty() ||
+            run.glyph_indices.size() != run.glyph_advances.size()) {
+            continue;
+        }
+        std::vector<FLOAT> advances;
+        advances.reserve(run.glyph_advances.size());
+        for (const double advance : run.glyph_advances) {
+            advances.push_back(static_cast<FLOAT>(advance));
+        }
+        std::vector<DWRITE_GLYPH_OFFSET> offsets(run.glyph_indices.size());
+        for (std::size_t index = 0; index < offsets.size(); ++index) {
+            offsets[index].advanceOffset = index < run.glyph_offsets_x.size()
+                ? static_cast<FLOAT>(run.glyph_offsets_x[index])
+                : 0.0f;
+            offsets[index].ascenderOffset = index < run.glyph_offsets_y.size()
+                ? static_cast<FLOAT>(run.glyph_offsets_y[index])
+                : 0.0f;
+        }
+        DWRITE_GLYPH_RUN glyph_run{};
+        glyph_run.fontFace = font_face;
+        glyph_run.fontEmSize = static_cast<FLOAT>(run.font_size);
+        glyph_run.glyphCount = static_cast<UINT32>(run.glyph_indices.size());
+        glyph_run.glyphIndices = run.glyph_indices.data();
+        glyph_run.glyphAdvances = advances.data();
+        glyph_run.glyphOffsets = offsets.data();
+        glyph_run.isSideways = FALSE;
+        glyph_run.bidiLevel = 0;
+        target->DrawGlyphRun(
+            D2D1_POINT_2F{
+                static_cast<FLOAT>(origin_x + run.x),
+                static_cast<FLOAT>(origin_y + run.y)},
+            &glyph_run,
+            brush,
+            DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
+void draw_ui_text(
+    UiResources& ui,
+    TextLayoutCache& cache,
+    const wchar_t* text,
+    double size,
+    double x,
+    double baseline_y,
+    std::uint32_t bgra,
+    double alpha = 1.0) {
+    const auto line = fixed_line(cache, text, size);
+    if (line != nullptr) {
+        draw_glyph_runs_on_target(ui.target.Get(), *line, x, baseline_y, bgra, alpha, ui.brush.Get());
+    }
+}
+
+void draw_ui_centered(
+    UiResources& ui,
+    TextLayoutCache& cache,
+    const wchar_t* text,
+    double size,
+    double center,
+    double baseline_y,
+    std::uint32_t bgra) {
+    const auto line = fixed_line(cache, text, size);
+    if (line != nullptr) {
+        draw_glyph_runs_on_target(
+            ui.target.Get(), *line, center - line->width / 2.0, baseline_y, bgra, 1.0, ui.brush.Get());
+    }
+}
+
+void draw_ui_right(
+    UiResources& ui,
+    TextLayoutCache& cache,
+    const wchar_t* text,
+    double size,
+    double right,
+    double baseline_y,
+    std::uint32_t bgra) {
+    const auto line = fixed_line(cache, text, size);
+    if (line != nullptr) {
+        draw_glyph_runs_on_target(
+            ui.target.Get(), *line, right - line->width, baseline_y, bgra, 1.0, ui.brush.Get());
+    }
+}
+
+void draw_preview_lines(
+    UiResources& ui,
+    ID2D1HwndRenderTarget* target,
+    const SettingsDiagnostics& diagnostics,
+    const std::shared_ptr<const LineLayout>& chinese,
+    const std::shared_ptr<const LineLayout>& english) {
+    // CSS 基准：.lr-preview 内边距 16px，meta 行高约 14px + 下边距 10px；
+    // 两行 21px/10px 文本基线间距为行高 33.6/17px + gap 4px。
+    // DrawGlyphRun 的 origin_y 是基线；Maple 字体 ascent≈1.02em，因此行框顶部
+    // baseline = top + ascent。这里按字体度量说明放置，保持与基准截图一致。
+    const double content_x = diagnostics.preview_rect.left + 16.0;
+    double baseline = diagnostics.preview_rect.top + 16.0 + 13.95 + 10.0 + 21.0 * 1.02;
+    const bool chinese_first =
+        diagnostics.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。";
+    auto draw_chinese = [&]() {
+        if (chinese != nullptr) {
+            draw_glyph_runs_on_target(
+                target, *chinese, content_x, baseline, 0xFFF2F3ECu, 1.0, ui.brush.Get());
+        }
+    };
+    auto draw_english = [&]() {
+        if (english != nullptr) {
+            draw_glyph_runs_on_target(
+                target, *english, content_x, baseline, 0xFFA7B9C4u, 1.0, ui.brush.Get());
+        }
+    };
+    if (chinese_first) {
+        draw_chinese();
+        baseline += 33.6 + 4.0 + 10.0 * 1.02 - 21.0 * 1.02;
+        draw_english();
+    } else {
+        draw_english();
+        baseline += 17.0 + 4.0 + 21.0 * 1.02 - 10.0 * 1.02;
+        draw_chinese();
+    }
+}
+
+void paint_window(HWND window) noexcept {
+    auto* control = reinterpret_cast<SettingsControl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (control == nullptr || control->ui == nullptr) return;
+    try {
+        UiResources& resources = *ui_resources(*control);
+        if (!ensure_device(resources, window)) return;
+        if (resources.ui_layouts == nullptr) return;
+        SettingsDiagnostics snapshot;
+        std::shared_ptr<const LineLayout> preview_chinese;
+        std::shared_ptr<const LineLayout> preview_english;
+        {
+            std::lock_guard lock(control->mutex);
+            publish_locked(*control);
+            snapshot = control->diagnostics;
+            preview_chinese = control->preview_chinese;
+            preview_english = control->preview_english;
+        }
+        const SettingsState& state = snapshot.state;
+        const UiLanguage language = state.ui_language;
+        const SettingsPage active_page = snapshot.page;
+        auto* target = resources.target.Get();
+        auto* brush = resources.brush.Get();
+        auto& ui = resources;
+        const auto& d = snapshot;
+        target->BeginDraw();
+        target->Clear(to_color(0x00000000u, 0.0));
+
+        fill_round(target, brush, d.panel_rect, 0xFF141B21u, 0.965, 17.0f);
+        stroke_round(target, brush, d.panel_rect, 0x33FFFFFFu, 17.0f);
+        const RECT header{
+            d.panel_rect.left + 1, d.panel_rect.top + 1,
+            d.panel_rect.right - 1, d.panel_rect.top + 66};
+        fill_round(target, brush, header, 0xFF242B31u, 0.96, 15.0f);
+        draw_ui_text(ui, *resources.ui_layouts,
+            language == UiLanguage::english ? L"Overlay settings" : L"叠加层设置",
+            17.0, kPanelX + 78.0, kPanelY + 36.0, 0xFFE8EEF1u);
+        draw_ui_text(ui, *resources.ui_layouts,
+            language == UiLanguage::english ? L"LEONIDA RADIO · PLUGIN SETTINGS" : L"LEONIDA RADIO · 插件设置",
+            11.0, kPanelX + 78.0, kPanelY + 55.0, 0xFF929FA8u);
+        draw_ui_centered(ui, *resources.ui_layouts, L"×", 22.0,
+            (d.close_rect.left + d.close_rect.right) / 2.0,
+            d.close_rect.top + 24.0, 0xFFDDE7ECu);
+
+        const RECT nav_bg{
+            static_cast<LONG>(kPanelX + 1.0), static_cast<LONG>(kPanelY + 67.0),
+            static_cast<LONG>(kPanelX + 161.0), d.panel_rect.bottom - 54};
+        fill_round(target, brush, nav_bg, 0x20090F15u, 0.65, 0.0f);
+        for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
+            const SettingsPage page = static_cast<SettingsPage>(index);
+            if (page == active_page) {
+                fill_round(target, brush, d.nav_rects[index], 0x288CE5E8u, 0.42, 7.0f);
+                const RECT marker{
+                    d.nav_rects[index].left, d.nav_rects[index].top + 10,
+                    d.nav_rects[index].left + 2, d.nav_rects[index].bottom - 10};
+                fill_round(target, brush, marker, 0xFF8CE5E8u, 1.0, 1.0f);
+            }
+            draw_ui_text(ui, *resources.ui_layouts, nav_label(language, page), 13.5,
+                d.nav_rects[index].left + 14.0, d.nav_rects[index].top + 25.0,
+                page == active_page ? 0xFFC8F5F6u : 0xFFAAB7BFu);
+        }
+        const RECT content_divider{
+            static_cast<LONG>(kPanelX + 161.0), static_cast<LONG>(kPanelY + 67.0),
+            static_cast<LONG>(kPanelX + 162.0), d.panel_rect.bottom - 54};
+        fill_round(target, brush, content_divider, 0x18FFFFFFu, 1.0, 0.0f);
+
+        draw_ui_text(ui, *resources.ui_layouts, nav_label(language, active_page), 24.0,
+            kContentX, kPanelY + 110.0, 0xFFE8EEF1u);
+        draw_ui_text(ui, *resources.ui_layouts, page_description(language, active_page), 12.5,
+            kContentX, kPanelY + 139.0, 0xFF929FA8u);
+
+        const auto card = [&](double top, double height) {
+            const RECT rect{
+                static_cast<LONG>(kContentX), static_cast<LONG>(top),
+                static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(top + height)};
+            fill_round(target, brush, rect, 0x0BFFFFFFu, 0.8, 10.0f);
+            stroke_round(target, brush, rect, 0x16FFFFFFu, 10.0f);
+        };
+
+        if (active_page == SettingsPage::appearance) {
+            fill_round(target, brush, d.spacing_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
+            stroke_round(target, brush, d.spacing_card_rect, 0x16FFFFFFu, 10.0f);
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Chinese character spacing" : L"中文字符间距",
+                15.0, kContentX + 16.0, kPanelY + 201.0, 0xFFE1E8EDu);
+            const std::wstring percent = std::to_wstring(state.han_spacing_percent) + L"%";
+            const RECT chip{
+                static_cast<LONG>(kContentX + kContentWidth - 67.0), static_cast<LONG>(kPanelY + 185.0),
+                static_cast<LONG>(kContentX + kContentWidth - 16.0), static_cast<LONG>(kPanelY + 214.0)};
+            fill_round(target, brush, chip, 0x288CE5E8u, 0.5, 5.0f);
+            stroke_round(target, brush, chip, 0x308CE5E8u, 5.0f);
+            draw_ui_centered(ui, *resources.ui_layouts, percent.c_str(), 13.0,
+                (chip.left + chip.right) / 2.0, chip.top + 20.0, 0xFF8CE5E8u);
+            const RECT& track = d.spacing_track_rect;
+            fill_round(target, brush, track, 0x50FFFFFFu, 0.5, 2.0f);
+            const double fraction = static_cast<double>(state.han_spacing_percent + 50) / 50.0;
+            const LONG knob_x = track.left + static_cast<LONG>(
+                std::clamp(fraction, 0.0, 1.0) * static_cast<double>(track.right - track.left));
+            const RECT knob{knob_x - 7, track.top - 5, knob_x + 7, track.bottom + 5};
+            fill_round(target, brush, knob, 0xFF8CE5E8u, 1.0, 7.0f);
+            draw_ui_text(ui, *resources.ui_layouts, L"−50%", 9.0,
+                track.left, kPanelY + 249.0, 0xFF7E8C97u);
+            draw_ui_right(ui, *resources.ui_layouts, L"0%", 9.0,
+                track.right, kPanelY + 249.0, 0xFF7E8C97u);
+            fill_round(target, brush, d.preset_compact_rect, 0x0FFFFFFFu, 0.35, 5.0f);
+            stroke_round(target, brush, d.preset_compact_rect, 0x448CE5E8u, 5.0f);
+            fill_round(target, brush, d.preset_standard_rect, 0x0FFFFFFFu, 0.35, 5.0f);
+            stroke_round(target, brush, d.preset_standard_rect, 0x30FFFFFFu, 5.0f);
+            draw_ui_centered(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Compact −40%" : L"紧凑 −40%",
+                11.0, (d.preset_compact_rect.left + d.preset_compact_rect.right) / 2.0,
+                d.preset_compact_rect.top + 19.0,
+                state.han_spacing_percent == -40 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
+            draw_ui_centered(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Standard 0%" : L"标准 0%",
+                11.0, (d.preset_standard_rect.left + d.preset_standard_rect.right) / 2.0,
+                d.preset_standard_rect.top + 19.0,
+                state.han_spacing_percent == 0 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
+
+            // 保留原文字预览卡片：暗色渐变块、圆点+标题、固定双语例句，嵌在间距卡视觉组内。
+            fill_round(target, brush, d.preview_rect, 0x2A0C141Bu, 1.0, 9.0f);
+            fill_round(target, brush, d.preview_rect, 0x2018252Cu, 1.0, 9.0f);
+            stroke_round(target, brush, d.preview_rect, 0x268CE5E8u, 9.0f);
+            fill_round(target, brush, d.preview_dot_rect, 0xFF89E3E6u, 1.0, 2.0f);
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
+                9.0, d.preview_meta_rect.left + 10.0, d.preview_meta_rect.top + 11.0, 0xFF88B7BDu);
+            draw_preview_lines(ui, target, d, preview_chinese, preview_english);
+
+            fill_round(target, brush, d.language_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
+            stroke_round(target, brush, d.language_card_rect, 0x16FFFFFFu, 10.0f);
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Interface language" : L"界面语言",
+                15.0, kContentX + 16.0, d.ui_selector_rect.top + 24.0, 0xFFE1E8EDu);
+            fill_round(target, brush, d.ui_selector_rect, 0xFF161E25u, 1.0, 6.0f);
+            stroke_round(target, brush, d.ui_selector_rect, 0x28FFFFFFu, 6.0f);
+            draw_ui_centered(ui, *resources.ui_layouts, language_label(language), 13.0,
+                (d.ui_selector_rect.left + d.ui_selector_rect.right) / 2.0 - 6.0,
+                d.ui_selector_rect.top + 23.0, 0xFFD9E5EBu);
+            // 下拉箭头，保持旧卡片控件密度。
+            const LONG arrow_x = d.ui_selector_rect.right - 18;
+            const LONG arrow_y = d.ui_selector_rect.top + 15;
+            for (int step = 0; step < 4; ++step) {
+                const RECT line{arrow_x - 4 + step, arrow_y + step,
+                    arrow_x - 3 + step, arrow_y + 1 + step};
+                fill_round(target, brush, line, 0xFFB5C3CBu, 1.0, 0.5f);
+                const RECT mirror{arrow_x + 3 - step, arrow_y + step,
+                    arrow_x + 4 - step, arrow_y + 1 + step};
+                fill_round(target, brush, mirror, 0xFFB5C3CBu, 1.0, 0.5f);
+            }
+            const LONG row_divider_y = d.language_card_rect.top + 62;
+            fill_round(target, brush, RECT{d.language_card_rect.left + 1, row_divider_y,
+                d.language_card_rect.right - 1, row_divider_y + 1}, 0x14FFFFFFu, 1.0, 0.0f);
+            const LONG second_row_top = d.ui_selector_rect.bottom + 27;
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"Target resolution" : L"目标分辨率",
+                15.0, kContentX + 16.0, second_row_top + 24.0, 0xFFE1E8EDu);
+            draw_ui_right(ui, *resources.ui_layouts, L"1920 × 1080", 13.0,
+                kContentX + kContentWidth - 34.0, second_row_top + 23.0, 0xFFD9E5EBu);
+            const LONG arrow_rx = d.ui_selector_rect.right - 18;
+            const LONG arrow_ry = second_row_top + 15;
+            for (int step = 0; step < 4; ++step) {
+                fill_round(target, brush, RECT{arrow_rx - 4 + step, arrow_ry + step,
+                    arrow_rx - 3 + step, arrow_ry + 1 + step}, 0xFFB5C3CBu, 1.0, 0.5f);
+                fill_round(target, brush, RECT{arrow_rx + 3 - step, arrow_ry + step,
+                    arrow_rx + 4 - step, arrow_ry + 1 + step}, 0xFFB5C3CBu, 1.0, 0.5f);
+            }
+        } else if (active_page == SettingsPage::captions) {
+            card(kPanelY + 168.0, 186.0);
+            const wchar_t* labels[3] = {
+                language == UiLanguage::english ? L"Right-side lyrics" : L"右侧歌词",
+                language == UiLanguage::english ? L"Bottom captions" : L"底部字幕",
+                language == UiLanguage::english ? L"Bilingual order" : L"双语显示顺序"};
+            const RECT* selectors[3] = {
+                &d.lyrics_selector_rect, &d.bottom_selector_rect, &d.order_selector_rect};
+            const wchar_t* values[3] = {
+                caption_label(language, state.lyrics_mode),
+                caption_label(language, state.bottom_caption_mode),
+                order_label(language, state.bilingual_order)};
+            for (int index = 0; index < 3; ++index) {
+                const LONG row_top = selectors[index]->top;
+                draw_ui_text(ui, *resources.ui_layouts, labels[index], 15.0,
+                    kContentX + 16.0, row_top + 23.0, 0xFFE1E8EDu);
+                fill_round(target, brush, *selectors[index], 0xFF161E25u, 1.0, 6.0f);
+                stroke_round(target, brush, *selectors[index], 0x28FFFFFFu, 6.0f);
+                draw_ui_centered(ui, *resources.ui_layouts, values[index], 13.0,
+                    (selectors[index]->left + selectors[index]->right) / 2.0 - 6.0,
+                    row_top + 23.0, 0xFFD9E5EBu);
+            }
+            // 字幕页同样使用旧预览块样式，置于选项卡下方 10px。
+            RECT preview = d.preview_rect;
+            preview.top = static_cast<LONG>(kPanelY + 364.0);
+            preview.bottom = preview.top + 112;
+            fill_round(target, brush, preview, 0x2A0C141Bu, 1.0, 9.0f);
+            fill_round(target, brush, preview, 0x2018252Cu, 1.0, 9.0f);
+            stroke_round(target, brush, preview, 0x268CE5E8u, 9.0f);
+            const RECT dot{preview.left + 17, preview.top + 22, preview.left + 21, preview.top + 26};
+            fill_round(target, brush, dot, 0xFF89E3E6u, 1.0, 2.0f);
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
+                9.0, dot.right + 6.0, preview.top + 27.0, 0xFF88B7BDu);
+            SettingsDiagnostics preview_diag = d;
+            preview_diag.preview_rect = preview;
+            draw_preview_lines(ui, target, preview_diag, preview_chinese, preview_english);
+        } else {
+            card(kPanelY + 158.0, 116.0);
+            draw_ui_text(ui, *resources.ui_layouts,
+                language == UiLanguage::english
+                    ? L"Wired by this page's own settings ticket. No actions are available yet."
+                    : L"此页由后续设置票接入，当前没有可执行动作。",
+                14.0, kContentX + 16.0, kPanelY + 214.0, 0xFFB5C3CBu);
+        }
+
+        fill_round(target, brush, d.reset_page_rect, 0x0FFFFFFFu, 0.6, 6.0f);
+        stroke_round(target, brush, d.reset_page_rect, 0x30FFFFFFu, 6.0f);
+        draw_ui_centered(ui, *resources.ui_layouts,
+            language == UiLanguage::english ? L"Reset page" : L"恢复本页", 13.0,
+            (d.reset_page_rect.left + d.reset_page_rect.right) / 2.0,
+            d.reset_page_rect.top + 19.0, 0xFFD9E5EBu);
+        fill_round(target, brush, d.reset_all_rect, 0x0FFFFFFFu, 0.6, 6.0f);
+        stroke_round(target, brush, d.reset_all_rect, 0x30FFFFFFu, 6.0f);
+        draw_ui_centered(ui, *resources.ui_layouts,
+            language == UiLanguage::english ? L"Reset all" : L"全部恢复默认", 13.0,
+            (d.reset_all_rect.left + d.reset_all_rect.right) / 2.0,
+            d.reset_all_rect.top + 19.0, 0xFFD9E5EBu);
+        draw_ui_text(ui, *resources.ui_layouts,
+            language == UiLanguage::english
+                ? (d.last_save_status == "failed"
+                    ? L"Could not save settings. Changes apply only to this session."
+                    : L"Changes applied live")
+                : (d.last_save_status == "failed"
+                    ? L"无法保存设置，更改仅在本次运行中生效。"
+                    : L"更改已实时生效"),
+            12.0, kPanelX + 20.0, d.panel_rect.bottom - 21.0, 0xFF98A8B1u);
+        if (FAILED(target->EndDraw())) {
+            resources.target.Reset();
+            resources.brush.Reset();
+        }
+        ValidateRect(window, nullptr);
+    } catch (...) {
+    }
+}
+
+// Win32 capture 调用会同步分发 WM_CAPTURECHANGED，必须在释放 mutex 后调用。
+void set_capture(SettingsControl& control, bool active) noexcept {
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (active) {
+        {
+            std::lock_guard lock(control.mutex);
+            if (control.capture_active) return;
+            control.capture_active = true;
+            publish_locked(control);
+        }
+        if (window != nullptr) SetCapture(window);
+        return;
+    }
+    if (window != nullptr && GetCapture() == window) {
+        ReleaseCapture();
+    }
+    std::lock_guard lock(control.mutex);
+    control.capture_active = false;
+    publish_locked(control);
+}
+
+void drag_spacing(SettingsControl& control, LONG x) {
+    RECT track{};
+    {
+        std::lock_guard lock(control.mutex);
+        if (!control.drag_track) return;
+        track = control.diagnostics.spacing_track_rect;
+    }
+    const double fraction = std::clamp(
+        static_cast<double>(x - track.left) /
+            static_cast<double>(track.right - track.left),
+        0.0, 1.0);
+    const int percent = -50 + static_cast<int>(std::lround(fraction * 50.0));
+    apply_mutation(control,
+        [percent](SettingsState& state) { state.han_spacing_percent = percent; },
+        SettingsPage::appearance, std::nullopt, true);
+}
+
+void on_press(SettingsControl& control, LONG x, LONG y) {
+    SettingsDiagnostics d;
+    {
+        std::lock_guard lock(control.mutex);
+        d = control.diagnostics;
+    }
+    for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
+        if (hit(d.nav_rects[index], x, y)) {
+            select_page(control, static_cast<SettingsPage>(index));
+            return;
+        }
+    }
+    if (hit(d.close_rect, x, y)) {
+        request_window_close(&control, true);
+        return;
+    }
+    if (hit(d.reset_all_rect, x, y)) {
+        reset_all_state(control);
+        return;
+    }
+    if (hit(d.reset_page_rect, x, y)) {
+        reset_page_state(control, d.page);
+        return;
+    }
+    if (d.page == SettingsPage::appearance) {
+        if (hit(d.spacing_track_rect, x, y)) {
+            {
+                std::lock_guard lock(control.mutex);
+                control.drag_track = true;
+                publish_locked(control);
+            }
+            set_capture(control, true);
+            const double fraction = std::clamp(
+                static_cast<double>(x - d.spacing_track_rect.left) /
+                    static_cast<double>(d.spacing_track_rect.right - d.spacing_track_rect.left),
+                0.0, 1.0);
+            const int percent = -50 + static_cast<int>(std::lround(fraction * 50.0));
+            apply_mutation(control,
+                [percent](SettingsState& state) { state.han_spacing_percent = percent; },
+                SettingsPage::appearance, std::nullopt, true);
+            return;
+        }
+        if (hit(d.preset_compact_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) { state.han_spacing_percent = -40; },
+                SettingsPage::appearance, std::nullopt, true);
+            return;
+        }
+        if (hit(d.preset_standard_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) { state.han_spacing_percent = 0; },
+                SettingsPage::appearance, std::nullopt, true);
+            return;
+        }
+        if (hit(d.ui_selector_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) { state.ui_language = next_language(state.ui_language); },
+                SettingsPage::appearance, std::nullopt, true);
+            return;
+        }
+    } else if (d.page == SettingsPage::captions) {
+        if (hit(d.lyrics_selector_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) { state.lyrics_mode = next_caption(state.lyrics_mode); },
+                SettingsPage::captions, PreviewChannel::lyrics, true);
+            return;
+        }
+        if (hit(d.bottom_selector_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) { state.bottom_caption_mode = next_caption(state.bottom_caption_mode); },
+                SettingsPage::captions, PreviewChannel::bottom_caption, true);
+            return;
+        }
+        if (hit(d.order_selector_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) {
+                    state.bilingual_order = state.bilingual_order == BilingualOrder::translation_first
+                        ? BilingualOrder::original_first
+                        : BilingualOrder::translation_first;
+                },
+                SettingsPage::captions, std::nullopt, true);
+            return;
+        }
+    }
+}
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+    auto* control = reinterpret_cast<SettingsControl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+        control = static_cast<SettingsControl*>(create->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(control));
+        if (control != nullptr) {
+            control->window.store(window, std::memory_order_release);
+        }
+        return TRUE;
+    }
+    if (control == nullptr) {
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+    try {
+        switch (message) {
+            case WM_PAINT:
+                paint_window(window);
+                return 0;
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_MOUSEMOVE:
+                drag_spacing(*control, GET_X_LPARAM(lparam));
+                return 0;
+            case WM_LBUTTONDOWN:
+                on_press(*control, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+                return 0;
+            case WM_LBUTTONUP:
+                set_capture(*control, false);
+                {
+                    std::lock_guard lock(control->mutex);
+                    control->drag_track = false;
+                    publish_locked(*control);
+                }
+                return 0;
+            case WM_CAPTURECHANGED:
+            {
+                std::lock_guard lock(control->mutex);
+                control->drag_track = false;
+                control->capture_active = false;
+                publish_locked(*control);
+                return 0;
+            }
+            case WM_KEYDOWN:
+            {
+                bool open = false;
+                SettingsPage page = SettingsPage::appearance;
+                {
+                    std::lock_guard lock(control->mutex);
+                    open = control->open;
+                    page = control->page;
+                }
+                if (!open) return 0;
+                if (wparam == VK_ESCAPE) {
+                    request_window_close(control, true);
+                } else if (wparam == VK_TAB) {
+                    const SettingsPage next = static_cast<SettingsPage>(
+                        (static_cast<std::size_t>(page) + 1) % 6);
+                    select_page(*control, next);
+                }
+                return 0;
+            }
+            case WM_ACTIVATE:
+                if (LOWORD(wparam) == WA_INACTIVE) {
+                    bool suppress = false;
+                    {
+                        std::lock_guard lock(control->mutex);
+                        suppress = control->suppress_focus_loss;
+                    }
+                    if (suppress) {
+                        return 0;
+                    }
+                    {
+                        std::lock_guard lock(control->mutex);
+                        control->focused = false;
+                        control->open = false;
+                        control->drag_track = false;
+                        control->capture_active = false;
+                        publish_locked(*control);
+                    }
+                    if (GetCapture() == window) ReleaseCapture();
+                    ShowWindow(window, SW_HIDE);
+                } else if (LOWORD(wparam) == WA_ACTIVE || LOWORD(wparam) == WA_CLICKACTIVE) {
+                    GUITHREADINFO info{};
+                    info.cbSize = sizeof(info);
+                    const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+                    const bool local_focus = GetGUIThreadInfo(thread, &info) != FALSE &&
+                        info.hwndActive == window && info.hwndFocus == window;
+                    std::lock_guard lock(control->mutex);
+                    control->suppress_focus_loss = false;
+                    control->focused = local_focus;
+                    publish_locked(*control);
+                }
+                return 0;
+            case WM_KILLFOCUS:
+            {
+                bool suppress = false;
+                bool open = false;
+                {
+                    std::lock_guard lock(control->mutex);
+                    suppress = control->suppress_focus_loss;
+                    open = control->open;
+                }
+                if (suppress) {
+                    return 0;
+                }
+                if (open) {
+                    request_window_close(control, true);
+                }
+                return 0;
+            }
+            case kMessageOpen:
+                request_window_open(control);
+                return 0;
+            case kMessageClose:
+                request_window_close(control, true);
+                return 0;
+            case kMessageStop:
+                if (control->options.register_hotkey) {
+                    (void)UnregisterHotKey(window, kHotkeyId);
+                }
+                request_window_close(control, false);
+                DestroyWindow(window);
+                PostQuitMessage(0);
+                return 0;
+            case WM_HOTKEY:
+                if (wparam == kHotkeyId) {
+                    bool open = false;
+                    {
+                        std::lock_guard lock(control->mutex);
+                        open = control->open;
+                    }
+                    if (open) {
+                        request_window_close(control, true);
+                    } else {
+                        request_window_open(control);
+                    }
+                }
+                return 0;
+            case WM_CLOSE:
+                request_window_close(control, true);
+                return 0;
+            case WM_DESTROY:
+            {
+                control->window.store(nullptr, std::memory_order_release);
+                std::lock_guard lock(control->mutex);
+                control->open = false;
+                control->focused = false;
+                control->drag_track = false;
+                control->capture_active = false;
+                publish_locked(*control);
+                if (GetCapture() == window) {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
+            default:
+                return DefWindowProcW(window, message, wparam, lparam);
+        }
+    } catch (...) {
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+}
+
+}  // namespace
+
+void layout_rects(SettingsControl& control) noexcept {
+    // 默认尺寸对齐 demos/hud/settings.css 的 1920x1080 基准（按本机面板原点平移）。
+    SettingsDiagnostics& d = control.diagnostics;
+    d.panel_rect = RECT{
+        static_cast<LONG>(kPanelX), static_cast<LONG>(kPanelY),
+        static_cast<LONG>(kPanelX + kPanelWidth), static_cast<LONG>(kPanelY + kPanelHeight)};
+    for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
+        const LONG top = static_cast<LONG>(kPanelY + 92.0 + index * 44.0);
+        d.nav_rects[index] = RECT{
+            static_cast<LONG>(kPanelX + 10.0), top,
+            static_cast<LONG>(kPanelX + 141.0), top + 39};
+    }
+    d.close_rect = RECT{
+        static_cast<LONG>(kPanelX + kPanelWidth - 58.0), static_cast<LONG>(kPanelY + 18.0),
+        static_cast<LONG>(kPanelX + kPanelWidth - 22.0), static_cast<LONG>(kPanelY + 52.0)};
+
+    // 外观页：间距卡(211..358) -> 预览块(368..480) -> 语言/分辨率卡(480..603)。
+    d.spacing_card_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 168.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 315.0)};
+    d.spacing_track_rect = RECT{
+        static_cast<LONG>(kContentX + 16.0), static_cast<LONG>(kPanelY + 232.0),
+        static_cast<LONG>(kContentX + kContentWidth - 16.0), static_cast<LONG>(kPanelY + 236.0)};
+    d.preset_compact_rect = RECT{
+        static_cast<LONG>(kContentX + 16.0), static_cast<LONG>(kPanelY + 269.0),
+        static_cast<LONG>(kContentX + 103.0), static_cast<LONG>(kPanelY + 298.0)};
+    d.preset_standard_rect = RECT{
+        static_cast<LONG>(kContentX + 111.0), static_cast<LONG>(kPanelY + 269.0),
+        static_cast<LONG>(kContentX + 184.0), static_cast<LONG>(kPanelY + 298.0)};
+    d.preview_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 325.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 437.0)};
+    d.preview_meta_rect = RECT{
+        d.preview_rect.left + 17, d.preview_rect.top + 16,
+        d.preview_rect.right - 17, d.preview_rect.top + 30};
+    d.preview_dot_rect = RECT{
+        d.preview_rect.left + 17, d.preview_rect.top + 22,
+        d.preview_rect.left + 21, d.preview_rect.top + 26};
+    d.language_card_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 437.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 560.0)};
+    d.ui_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 451.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 485.0)};
+
+    // 字幕页：三行选项卡与下方最近通道预览。
+    d.lyrics_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 182.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 216.0)};
+    d.bottom_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 243.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 277.0)};
+    d.order_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 170.0), static_cast<LONG>(kPanelY + 304.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 338.0)};
+
+    d.reset_page_rect = RECT{
+        static_cast<LONG>(kPanelX + kPanelWidth - 248.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),
+        static_cast<LONG>(kPanelX + kPanelWidth - 174.0), static_cast<LONG>(kPanelY + kPanelHeight - 14.0)};
+    d.reset_all_rect = RECT{
+        static_cast<LONG>(kPanelX + kPanelWidth - 166.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),
+        static_cast<LONG>(kPanelX + kPanelWidth - 14.0), static_cast<LONG>(kPanelY + kPanelHeight - 14.0)};
+    d.preview_meta_visible = true;
+    d.preview_chinese_font_size = 21.0;
+    d.preview_english_font_size = 10.0;
+    d.preview_meta_font_size = 9.0;
+}
+
+bool create_settings_window(SettingsControl& control) {
+    control.ui.reset(new UiResources());
+    auto* resources = static_cast<UiResources*>(control.ui.get());
+    if (control.font == nullptr) {
+        return false;
+    }
+    resources->ui_layouts = std::make_unique<TextLayoutCache>(*control.font, 512);
+    layout_rects(control);
+    WNDCLASSEXW window_class{};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = &window_proc;
+    window_class.hInstance = GetModuleHandleW(nullptr);
+    window_class.lpszClassName = kWindowClass;
+    window_class.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (RegisterClassExW(&window_class) == 0 &&
+        GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+    const int screen_width = GetSystemMetrics(SM_CXSCREEN);
+    const int screen_height = GetSystemMetrics(SM_CYSCREEN);
+    const int width = std::clamp(screen_width, 820, 1600);
+    const int height = std::clamp(screen_height, 720, 1000);
+    const HWND window = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        kWindowClass,
+        L"LeonidaRadio Settings",
+        WS_POPUP,
+        0, 0, width, height,
+        nullptr, nullptr, GetModuleHandleW(nullptr), &control);
+    if (window == nullptr) {
+        return false;
+    }
+    control.window.store(window, std::memory_order_release);
+    // 透明像素直接由 D2D 画布提供，不能使用整窗 LWA_ALPHA；
+    // 以颜色键让清屏透明区不显黑底，同时保留圆角/阴影的真实 alpha。
+    SetLayeredWindowAttributes(window, RGB(0, 0, 0), 0, LWA_COLORKEY);
+    control.diagnostics.hotkey_registered = control.options.register_hotkey &&
+        RegisterHotKey(
+            window,
+            kHotkeyId,
+            kHotkeyModifiers,
+            kHotkeyVirtualKey) != FALSE;
+    if (!control.diagnostics.hotkey_registered && control.options.register_hotkey) {
+        control.diagnostics.last_error = "RegisterHotKey failed";
+    }
+    control.diagnostics.running = true;
+    return true;
+}
+
+DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
+    std::unique_ptr<std::shared_ptr<SettingsControl>> retained(
+        static_cast<std::shared_ptr<SettingsControl>*>(parameter));
+    if (retained == nullptr || *retained == nullptr) {
+        return 0;
+    }
+    std::shared_ptr<SettingsControl> owner = *retained;
+    SettingsControl* control = owner.get();
+    bool created = false;
+    try {
+        created = create_settings_window(*control);
+        if (created) {
+            {
+                std::lock_guard lock(control->mutex);
+                publish_locked(*control);
+            }
+            if (control->ready_event != nullptr) {
+                SetEvent(control->ready_event);
+            }
+            MSG message{};
+            while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    } catch (...) {
+        created = false;
+    }
+    {
+        std::lock_guard lock(control->mutex);
+        control->window.store(nullptr, std::memory_order_release);
+        control->open = false;
+        control->focused = false;
+        control->capture_active = false;
+        control->drag_track = false;
+        control->diagnostics.running = false;
+        control->diagnostics.hotkey_registered = false;
+        publish_locked(*control);
+    }
+    if (control->ready_event != nullptr) {
+        SetEvent(control->ready_event);
+    }
+    return 0;
+}
+
+void activate_settings_window(HWND window) noexcept {
+    const HWND foreground = GetForegroundWindow();
+    const DWORD foreground_thread = GetWindowThreadProcessId(foreground, nullptr);
+    const DWORD current_thread = GetCurrentThreadId();
+    bool attached = false;
+    if (foreground_thread != 0 && foreground_thread != current_thread) {
+        attached = AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
+    }
+    ShowWindow(window, SW_SHOWNORMAL);
+    SetWindowPos(
+        window, HWND_TOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(window);
+    // Windows 的前台锁会阻止后台进程直接抢焦点；一次合成的 Alt 键切换可解除该锁，
+    // 随后由真实 SetForegroundWindow 激活，不是伪造 focused 诊断。
+    INPUT keyboard[4]{};
+    for (int index = 0; index < 4; ++index) {
+        keyboard[index].type = INPUT_KEYBOARD;
+        keyboard[index].ki.wVk = VK_MENU;
+        keyboard[index].ki.dwFlags = index == 0 ? 0 : KEYEVENTF_KEYUP;
+    }
+    keyboard[0].ki.dwFlags = 0;
+    keyboard[1].ki.dwFlags = 0;
+    keyboard[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    keyboard[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    (void)SendInput(4, keyboard, sizeof(INPUT));
+    SetForegroundWindow(window);
+    SetFocus(window);
+    if (attached) {
+        AttachThreadInput(current_thread, foreground_thread, FALSE);
+    }
+}
+
+void request_window_open(SettingsControl* control) noexcept {
+    if (control == nullptr) {
+        return;
+    }
+    const HWND window = control->window.load(std::memory_order_acquire);
+    if (window == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard lock(control->mutex);
+        control->suppress_focus_loss = true;
+        control->open = true;
+        control->focused = false;
+        control->page = SettingsPage::appearance;
+        control->diagnostics.focused_control = "nav.0";
+        control->preview_channel = PreviewChannel::lyrics;
+        refresh_preview(*control);
+        publish_locked(*control);
+    }
+    // 真实取得前台与键盘焦点：弹出窗口不抢激活会让 Tab/Esc 无法工作。
+    activate_settings_window(window);
+    {
+        std::lock_guard lock(control->mutex);
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+        control->focused = GetGUIThreadInfo(thread, &info) != FALSE &&
+            info.hwndActive == window && info.hwndFocus == window;
+        control->suppress_focus_loss = false;
+        publish_locked(*control);
+    }
+    InvalidateRect(window, nullptr, FALSE);
+    UpdateWindow(window);
+}
+
+void request_window_close(SettingsControl* control, bool hidden) noexcept {
+    if (control == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard lock(control->mutex);
+        control->open = false;
+        control->focused = false;
+        control->drag_track = false;
+        control->capture_active = false;
+        control->page = SettingsPage::appearance;
+        publish_locked(*control);
+    }
+    const HWND window = control->window.load(std::memory_order_acquire);
+    if (hidden && window != nullptr) {
+        if (GetCapture() == window) {
+            ReleaseCapture();
+        }
+        ShowWindow(window, SW_HIDE);
+    }
+}
+}  // namespace leonidaradio::settings::detail
