@@ -707,9 +707,13 @@ bool HudPresentationCoordinator::start(
             impl->settings_controller->diagnostics().load_status;
         const settings::SettingsState loaded =
             impl->settings_controller->state();
-        impl->emit_settings_log(load_status);
         hud::HudScene applied_scene;
-        (void)impl->apply_settings(loaded, applied_scene);
+        if (!impl->apply_settings(loaded, applied_scene)) {
+            const bool failed = fail_after_worker_created();
+            impl->emit_log("event=settings result=failed reason=initial_apply_rejected");
+            return failed;
+        }
+        impl->emit_settings_log(load_status);
         impl->emit_resource_unavailable();
         bool stopped = false;
         {

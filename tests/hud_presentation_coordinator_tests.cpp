@@ -378,6 +378,27 @@ void test_initial_loaded_settings() {
     }, 5000));
 }
 
+void test_initial_apply_rejected() {
+    require_desktop_environment();
+    InstalledFixture fixture(-25);
+    HostWindow host;
+    OverlayFixture overlay = start_overlay(host, fixture.font_path());
+    overlay.overlay->request_stop();
+    CHECK(overlay.overlay->wait_until_exited(5000));
+
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(!guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    CHECK(!guard.coordinator->diagnostics().running);
+    CHECK(!guard.coordinator->diagnostics().settings_active);
+    CHECK(captured_contains(logs, "event=settings result=failed"));
+    CHECK(!captured_contains(logs, "event=settings result=ok state=running"));
+    CHECK(guard.coordinator->wait_until_exited(5000));
+}
+
 void test_stale_scene_observation() {
     require_desktop_environment();
     InstalledFixture fixture(-40);
@@ -851,6 +872,8 @@ int main(int argc, char** argv) {
     try {
         if (scenario == "initial-loaded-settings") {
             test_initial_loaded_settings();
+        } else if (scenario == "initial-apply-rejected") {
+            test_initial_apply_rejected();
         } else if (scenario == "stale-scene-observation") {
             test_stale_scene_observation();
         } else if (scenario == "settings-transaction-retry") {

@@ -219,6 +219,7 @@ if(BUILD_TESTING)
     LeonidaRadio leonidaradio_coordinator_fixture_dll)
   foreach(coordinator_scenario
       initial-loaded-settings
+      initial-apply-rejected
       stale-scene-observation
       settings-transaction-retry
       controller-retry-after-failure
