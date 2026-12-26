@@ -7,15 +7,48 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace {
+
+std::atomic<bool> g_inject_controller_allocation_failure{false};
+std::atomic<DWORD> g_controller_allocation_thread{0};
+std::atomic<int> g_injected_controller_allocations{0};
+
+}  // namespace
+
+// 标准 C++ 失败注入边界：只在设置窗口已经发布后让下一次 nothrow 控制器分配失败。
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    if (g_inject_controller_allocation_failure.load(std::memory_order_acquire) &&
+        GetCurrentThreadId() ==
+            g_controller_allocation_thread.load(std::memory_order_relaxed) &&
+        FindWindowW(L"LeonidaRadioNativeSettings", nullptr) != nullptr) {
+        if (g_inject_controller_allocation_failure.exchange(
+                false, std::memory_order_acq_rel)) {
+            g_injected_controller_allocations.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+    }
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void operator delete(void* pointer, const std::nothrow_t&) noexcept {
+    ::operator delete(pointer);
+}
 
 namespace {
 
@@ -81,6 +114,219 @@ bool wait_until(std::uint32_t timeout_ms, Predicate&& predicate) {
         Sleep(4);
     }
 }
+
+using CreateThreadSignature = HANDLE(WINAPI*)(
+    LPSECURITY_ATTRIBUTES,
+    SIZE_T,
+    LPTHREAD_START_ROUTINE,
+    LPVOID,
+    DWORD,
+    LPDWORD);
+
+std::atomic<CreateThreadSignature> g_real_create_thread{nullptr};
+std::atomic<bool> g_pause_next_created_thread{false};
+std::atomic<HANDLE> g_paused_thread_duplicate{nullptr};
+std::atomic<DWORD> g_paused_thread_id{0};
+
+// 测试夹具的系统调用边界：只拦截本次 CreateThread，以挂起状态创建后交回测试恢复。
+HANDLE WINAPI intercept_create_thread(
+    LPSECURITY_ATTRIBUTES attributes,
+    SIZE_T stack_size,
+    LPTHREAD_START_ROUTINE start_routine,
+    LPVOID parameter,
+    DWORD creation_flags,
+    LPDWORD thread_id) {
+    const CreateThreadSignature original =
+        g_real_create_thread.load(std::memory_order_acquire);
+    if (original == nullptr) {
+        SetLastError(ERROR_INVALID_FUNCTION);
+        return nullptr;
+    }
+    const bool pause =
+        g_pause_next_created_thread.exchange(false, std::memory_order_acq_rel);
+    const DWORD effective_flags =
+        pause ? (creation_flags | CREATE_SUSPENDED) : creation_flags;
+    DWORD local_thread_id = 0;
+    HANDLE thread = original(
+        attributes,
+        stack_size,
+        start_routine,
+        parameter,
+        effective_flags,
+        thread_id != nullptr ? thread_id : &local_thread_id);
+    if (thread == nullptr || !pause) {
+        return thread;
+    }
+    const DWORD created_id = thread_id != nullptr ? *thread_id : local_thread_id;
+    HANDLE duplicate = nullptr;
+    if (DuplicateHandle(
+            GetCurrentProcess(),
+            thread,
+            GetCurrentProcess(),
+            &duplicate,
+            THREAD_SUSPEND_RESUME | SYNCHRONIZE | THREAD_QUERY_INFORMATION,
+            FALSE,
+            0) != FALSE) {
+        g_paused_thread_duplicate.store(duplicate, std::memory_order_release);
+    }
+    g_paused_thread_id.store(created_id, std::memory_order_release);
+    return thread;
+}
+
+void** find_import_slot(
+    HMODULE module,
+    const char* module_name,
+    const char* function_name) noexcept {
+    auto* bytes = reinterpret_cast<unsigned char*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(bytes);
+    if (dos == nullptr || dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return nullptr;
+    }
+    const auto* nt =
+        reinterpret_cast<const IMAGE_NT_HEADERS*>(bytes + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return nullptr;
+    }
+    const IMAGE_DATA_DIRECTORY directory =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (directory.VirtualAddress == 0 || directory.Size == 0) {
+        return nullptr;
+    }
+    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(
+        bytes + directory.VirtualAddress);
+    for (; descriptor->Name != 0; ++descriptor) {
+        const auto* imported_module =
+            reinterpret_cast<const char*>(bytes + descriptor->Name);
+        if (_stricmp(imported_module, module_name) != 0) {
+            continue;
+        }
+        const DWORD lookup_rva = descriptor->OriginalFirstThunk != 0
+            ? descriptor->OriginalFirstThunk
+            : descriptor->FirstThunk;
+        auto* lookup = reinterpret_cast<IMAGE_THUNK_DATA*>(bytes + lookup_rva);
+        auto* iat =
+            reinterpret_cast<IMAGE_THUNK_DATA*>(bytes + descriptor->FirstThunk);
+        for (; lookup->u1.AddressOfData != 0; ++lookup, ++iat) {
+            if (IMAGE_SNAP_BY_ORDINAL64(lookup->u1.Ordinal)) {
+                continue;
+            }
+            const auto* import = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                bytes + lookup->u1.AddressOfData);
+            if (std::strcmp(
+                    reinterpret_cast<const char*>(import->Name),
+                    function_name) == 0) {
+                return reinterpret_cast<void**>(&iat->u1.Function);
+            }
+        }
+    }
+    return nullptr;
+}
+
+class PausedThreadFixture {
+public:
+    PausedThreadFixture() = default;
+    PausedThreadFixture(const PausedThreadFixture&) = delete;
+    PausedThreadFixture& operator=(const PausedThreadFixture&) = delete;
+
+    ~PausedThreadFixture() {
+        (void)uninstall();
+        close_duplicate();
+    }
+
+    bool install() noexcept {
+        if (installed_) {
+            return true;
+        }
+        if (g_real_create_thread.load(std::memory_order_acquire) != nullptr ||
+            g_paused_thread_duplicate.load(std::memory_order_acquire) != nullptr) {
+            return false;
+        }
+        void** slot = find_import_slot(
+            GetModuleHandleW(nullptr), "KERNEL32.dll", "CreateThread");
+        if (slot == nullptr || *slot == nullptr) {
+            return false;
+        }
+        const void* original = *slot;
+        DWORD page_protection = 0;
+        if (VirtualProtect(
+                slot, sizeof(void*), PAGE_READWRITE, &page_protection) == FALSE) {
+            return false;
+        }
+        g_real_create_thread.store(
+            reinterpret_cast<CreateThreadSignature>(const_cast<void*>(original)),
+            std::memory_order_release);
+        *slot = reinterpret_cast<void*>(&intercept_create_thread);
+        FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+        DWORD ignored = 0;
+        if (VirtualProtect(slot, sizeof(void*), page_protection, &ignored) == FALSE) {
+            *slot = const_cast<void*>(original);
+            FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+            (void)VirtualProtect(slot, sizeof(void*), page_protection, &ignored);
+            g_real_create_thread.store(nullptr, std::memory_order_release);
+            return false;
+        }
+        slot_ = slot;
+        original_ = original;
+        page_protection_ = page_protection;
+        g_paused_thread_duplicate.store(nullptr, std::memory_order_release);
+        g_paused_thread_id.store(0, std::memory_order_release);
+        g_pause_next_created_thread.store(true, std::memory_order_release);
+        installed_ = true;
+        return true;
+    }
+
+    bool uninstall() noexcept {
+        if (!installed_) {
+            return true;
+        }
+        DWORD ignored = 0;
+        if (VirtualProtect(
+                slot_, sizeof(void*), PAGE_READWRITE, &ignored) == FALSE) {
+            return false;
+        }
+        *slot_ = const_cast<void*>(original_);
+        FlushInstructionCache(GetCurrentProcess(), slot_, sizeof(void*));
+        g_pause_next_created_thread.store(false, std::memory_order_release);
+        g_real_create_thread.store(nullptr, std::memory_order_release);
+        installed_ = false;
+        return VirtualProtect(
+            slot_, sizeof(void*), page_protection_, &ignored) != FALSE;
+    }
+
+    HANDLE thread() const noexcept {
+        return g_paused_thread_duplicate.load(std::memory_order_acquire);
+    }
+
+    DWORD thread_id() const noexcept {
+        return g_paused_thread_id.load(std::memory_order_acquire);
+    }
+
+    DWORD resume() const noexcept {
+        const HANDLE handle = thread();
+        return handle != nullptr ? ResumeThread(handle) : static_cast<DWORD>(-1);
+    }
+
+    DWORD wait_exited(DWORD timeout_ms) const noexcept {
+        const HANDLE handle = thread();
+        return handle != nullptr
+            ? WaitForSingleObject(handle, timeout_ms)
+            : WAIT_FAILED;
+    }
+
+    void close_duplicate() noexcept {
+        const HANDLE handle =
+            g_paused_thread_duplicate.exchange(nullptr, std::memory_order_acq_rel);
+        if (handle != nullptr) {
+            (void)CloseHandle(handle);
+        }
+    }
+
+private:
+    void** slot_ = nullptr;
+    const void* original_ = nullptr;
+    DWORD page_protection_ = 0;
+    bool installed_ = false;
+};
 
 struct HostWindow {
     HWND hwnd = nullptr;
@@ -250,6 +496,26 @@ bool bring_to_foreground_best_effort(HWND window) {
     });
 }
 
+struct HotkeyProbeResult {
+    bool available = false;
+    DWORD error = ERROR_SUCCESS;
+};
+
+// 独立核对系统是否允许注册同一组合键；探针成功时立即释放，不能替产品占用热键。
+HotkeyProbeResult probe_hotkey_registration(HWND window) noexcept {
+    constexpr int kProbeId = 0x4C53;
+    constexpr UINT kModifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    constexpr UINT kVirtualKey = '0';
+    SetLastError(ERROR_SUCCESS);
+    const bool registered =
+        RegisterHotKey(window, kProbeId, kModifiers, kVirtualKey) != FALSE;
+    const DWORD error = registered ? ERROR_SUCCESS : GetLastError();
+    if (registered) {
+        (void)UnregisterHotKey(window, kProbeId);
+    }
+    return HotkeyProbeResult{registered, error};
+}
+
 std::filesystem::path test_config(const std::wstring& name) {
     const char* output = std::getenv("LEONIDARADIO_TEST_OUTPUT_DIR");
     const std::filesystem::path root =
@@ -335,6 +601,7 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
     options.font_path = font_path();
     options.owner_window = host.hwnd;
     options.allow_warp_fallback = true;
+    const HotkeyProbeResult hotkey_probe = probe_hotkey_registration(host.hwnd);
     std::unique_ptr<SettingsController> controller;
     CHECK(SettingsController::start(options, controller));
     CHECK(controller != nullptr);
@@ -348,10 +615,25 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
     CHECK(wait_until(3000, [&]() { return controller->diagnostics().running; }));
     SettingsDiagnostics initial = controller->diagnostics();
     if (!initial.hotkey_registered) {
-        hotkey_injected = true;
-        std::fprintf(
-            stderr,
-            "RegisterHotKey unavailable in this desktop session; using WM_HOTKEY injection.\n");
+        // 探针成功说明系统允许注册，产品仍失败就是真实缺陷；只有桌面拒绝或已占用
+        // 才允许改为验证 WM_HOTKEY 分发，且必须留下明确的环境限制记录。
+        CHECK(!hotkey_probe.available);
+        CHECK(
+            hotkey_probe.error == ERROR_ACCESS_DENIED ||
+            hotkey_probe.error == ERROR_HOTKEY_ALREADY_REGISTERED);
+        if (!hotkey_probe.available) {
+            hotkey_injected = true;
+            std::fprintf(
+                stderr,
+                hotkey_probe.error == ERROR_HOTKEY_ALREADY_REGISTERED
+                    ? "RegisterHotKey unavailable: Ctrl+Alt+0 is occupied (error=%lu); "
+                      "using WM_HOTKEY injection.\n"
+                    : "RegisterHotKey unavailable in this desktop session (error=%lu); "
+                      "using WM_HOTKEY injection.\n",
+                static_cast<unsigned long>(hotkey_probe.error));
+        }
+    } else {
+        CHECK(hotkey_probe.available);
     }
     CHECK(!initial.open);
     CHECK(initial.hud_start_error == leonidaradio::hud::OverlayError::none);
@@ -382,9 +664,11 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         }
     };
     trigger_hotkey();
-    CHECK(wait_until(1800, [&]() {
+    CHECK(wait_until(3000, [&]() {
+        const HWND window = settings_window();
         const auto state = controller->diagnostics();
-        return state.running && state.open;
+        return state.running && state.open && state.focused &&
+            window != nullptr && window_has_real_foreground_and_focus(window);
     }));
     const HWND settings_window_handle = settings_window();
     CHECK(settings_window_handle != nullptr);
@@ -394,6 +678,35 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         return;
     }
     SettingsDiagnostics opened = controller->diagnostics();
+    if (!opened.focused || IsWindowVisible(settings_window_handle) == FALSE) {
+        const HWND foreground = GetForegroundWindow();
+        DWORD foreground_process = 0;
+        const DWORD foreground_thread =
+            GetWindowThreadProcessId(foreground, &foreground_process);
+        const DWORD settings_thread =
+            GetWindowThreadProcessId(settings_window_handle, nullptr);
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        const BOOL info_available = settings_thread != 0 &&
+            GetGUIThreadInfo(settings_thread, &info) != FALSE;
+        std::fprintf(
+            stderr,
+            "HOTKEYDBG open=%d focused=%d visible=%d foreground=%p settings=%p "
+            "host=%p fg_pid=%lu fg_thread=%lu settings_thread=%lu "
+            "active_is_settings=%d focus_is_settings=%d last_error=%s\n",
+            opened.open ? 1 : 0,
+            opened.focused ? 1 : 0,
+            IsWindowVisible(settings_window_handle) ? 1 : 0,
+            static_cast<void*>(foreground),
+            static_cast<void*>(settings_window_handle),
+            static_cast<void*>(host.hwnd),
+            static_cast<unsigned long>(foreground_process),
+            static_cast<unsigned long>(foreground_thread),
+            static_cast<unsigned long>(settings_thread),
+            info_available != FALSE && info.hwndActive == settings_window_handle ? 1 : 0,
+            info_available != FALSE && info.hwndFocus == settings_window_handle ? 1 : 0,
+            opened.last_error.c_str());
+    }
     CHECK(opened.focused);
     CHECK(IsWindowVisible(settings_window_handle) != FALSE);
     CHECK(opened.panel_rect.right > opened.panel_rect.left + 600);
@@ -405,9 +718,11 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
             IsWindowVisible(settings_window_handle) == FALSE;
     }));
     trigger_hotkey();
-    CHECK(wait_until(1200, [&]() {
+    CHECK(wait_until(3000, [&]() {
         const auto state = controller->diagnostics();
-        return state.open && IsWindowVisible(settings_window_handle) != FALSE;
+        return state.open && state.focused &&
+            IsWindowVisible(settings_window_handle) != FALSE &&
+            window_has_real_foreground_and_focus(settings_window_handle);
     }));
     const SettingsDiagnostics reopened = controller->diagnostics();
 
@@ -427,11 +742,19 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
     }));
     CHECK(dragged.preview_chinese_width > reopened.preview_chinese_width);
     CHECK(dragged.preview_english_width == reopened.preview_english_width);
+    CHECK(dragged.hud_scene.spacing_percent == -25);
+    CHECK(dragged.save_count >= 1);
+    CHECK(read_utf8(config).find("-25") != std::string::npos);
+    // 设置窗取得真实前台焦点时，只跟随游戏宿主的 HUD 自动隐藏；关闭后宿主复前台，
+    // 再用实际重建的布局理由确认新间距已送达并呈现在真实 HUD 端口。
+    trigger_hotkey();
+    CHECK(wait_until(1200, [&]() {
+        return !controller->diagnostics().open &&
+            IsWindowVisible(settings_window_handle) == FALSE;
+    }));
     CHECK(wait_until(1800, [&]() {
         return controller->diagnostics().hud.layout_last_rebuild_reason == "spacing";
     }));
-    CHECK(dragged.save_count >= 1);
-    CHECK(read_utf8(config).find("-25") != std::string::npos);
 
     controller->request_stop();
     CHECK(controller->wait_until_exited(4000));
@@ -449,14 +772,43 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         CHECK(re.hud_scene.spacing_percent == -25);
         CHECK(re.load_status == LoadStatus::loaded);
         CHECK(restarted->set_open(true));
-        CHECK(wait_until(1500, [&]() { return restarted->diagnostics().open; }));
+        const auto restarted_window = [&]() -> HWND {
+            SettingsDiagnostics state = restarted->diagnostics();
+            return state.running
+                ? FindWindowW(L"LeonidaRadioNativeSettings", nullptr)
+                : nullptr;
+        };
+        CHECK(wait_until(3000, [&]() {
+            const HWND window = restarted_window();
+            const auto state = restarted->diagnostics();
+            return state.open && state.focused && window != nullptr &&
+                window_has_real_foreground_and_focus(window);
+        }));
         CHECK(restarted->reset_page(SettingsPage::appearance));
         CHECK(wait_until(1500, [&]() {
             const auto state = restarted->diagnostics();
             return state.state.han_spacing_percent == -40 && state.hud_scene.spacing_percent == -40;
         }));
         restarted->request_stop();
-        CHECK(restarted->wait_until_exited(3000));
+        const bool restarted_exited = restarted->wait_until_exited(3000);
+        if (!restarted_exited) {
+            const SettingsDiagnostics stalled = restarted->diagnostics();
+            const HWND window =
+                FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+            std::fprintf(
+                stderr,
+                "STOPDBG running=%d open=%d hud_running=%d hud_exited=%d "
+                "window=%p visible=%d state=%d hud_state=%d\n",
+                stalled.running ? 1 : 0,
+                stalled.open ? 1 : 0,
+                stalled.hud.running ? 1 : 0,
+                stalled.hud.worker_exited ? 1 : 0,
+                static_cast<void*>(window),
+                window != nullptr && IsWindowVisible(window) ? 1 : 0,
+                stalled.state.han_spacing_percent,
+                stalled.hud_scene.spacing_percent);
+        }
+        CHECK(restarted_exited);
     }
 }
 
@@ -1241,6 +1593,340 @@ void test_concurrent_controller_updates_preserve_each_field() {
     pump_messages(80);
 }
 
+// 启动等待超时后，晚到创建的设置窗口与 UI 线程必须被取消并清理。
+void test_startup_timeout_cancels_late_settings_window() {
+    PausedThreadFixture paused_thread;
+    CHECK(paused_thread.install());
+    if (!paused_thread.install()) {
+        return;
+    }
+    SettingsOptions options;
+    options.config_path = test_config(L"startup-timeout");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    // 用外部 HUD 端口排除自有 HUD 的工作线程，确保夹具挂起的是设置 UI 线程。
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+    std::unique_ptr<SettingsController> controller;
+    const bool started = SettingsController::start(options, controller);
+    CHECK(!started);
+    CHECK(controller == nullptr);
+    CHECK(paused_thread.thread() != nullptr);
+    CHECK(paused_thread.thread_id() != 0);
+    CHECK(paused_thread.thread_id() != GetCurrentThreadId());
+    CHECK(paused_thread.uninstall());
+    const DWORD previous_suspend_count = paused_thread.resume();
+    CHECK(previous_suspend_count != static_cast<DWORD>(-1));
+    // 窗口发布与取消息都发生在恢复后的晚到 UI 线程；必须等它真正退出，
+    // 不能只看恢复瞬间尚不存在的窗口而假通过。
+    CHECK(paused_thread.wait_exited(3000) == WAIT_OBJECT_0);
+    HWND leftover = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    CHECK(leftover == nullptr);
+    if (leftover != nullptr) {
+        // 只用于让旧实现失败后退出消息循环，避免夹具本身遗留进程。
+        PostMessageW(leftover, 0x8000u + 0x512u, 0, 0);
+        CHECK(paused_thread.wait_exited(3000) == WAIT_OBJECT_0);
+    }
+    pump_messages(60);
+    CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+}
+
+// 启动末段控制器分配失败不能遗留已发布的窗口、线程或自有 HUD。
+void test_controller_allocation_failure_releases_started_host() {
+    std::atomic<int> hud_exit_observations{0};
+    SettingsOptions options;
+    options.config_path = test_config(L"allocation-failure");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.allow_warp_fallback = true;
+    options.exit_observer = [](void* context) noexcept {
+        static_cast<std::atomic<int>*>(context)->fetch_add(
+            1, std::memory_order_acq_rel);
+    };
+    options.exit_observer_context = &hud_exit_observations;
+    std::unique_ptr<SettingsController> controller;
+    g_injected_controller_allocations.store(0, std::memory_order_release);
+    g_controller_allocation_thread.store(
+        GetCurrentThreadId(), std::memory_order_release);
+    g_inject_controller_allocation_failure.store(true, std::memory_order_release);
+    const bool started = SettingsController::start(options, controller);
+    g_inject_controller_allocation_failure.store(false, std::memory_order_release);
+    CHECK(!started);
+    CHECK(controller == nullptr);
+    // 先证明夹具确实在窗口发布后拦到一次真实控制器分配，再看清理结果。
+    CHECK(g_injected_controller_allocations.load(std::memory_order_acquire) == 1);
+    const bool host_closed_before_return =
+        FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr;
+    const bool hud_stopped_before_return =
+        hud_exit_observations.load(std::memory_order_acquire) == 1;
+    CHECK(host_closed_before_return);
+    CHECK(hud_stopped_before_return);
+    if (HWND leftover = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+        leftover != nullptr) {
+        // 只清理旧实现遗留窗口，使其持有对象随 UI 线程退出后析构。
+        PostMessageW(leftover, 0x8000u + 0x512u, 0, 0);
+        (void)wait_until(1500, [&]() {
+            return hud_exit_observations.load(std::memory_order_acquire) == 1;
+        });
+    }
+    pump_messages(60);
+    if (host_closed_before_return) {
+        CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+    }
+}
+
+// 端口拒绝或异常后保存的值不能在重启时冒充已应用；同值提交必须再次送达端口。
+void test_port_rejection_and_exception_survive_restart() {
+    const std::filesystem::path rejected_config = test_config(L"port-restart-rejected");
+    FakeExistingHudSession rejecting;
+    rejecting.accept = false;
+    SettingsOptions options;
+    options.config_path = rejected_config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&rejecting](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return rejecting.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> first;
+    CHECK(SettingsController::start(options, first));
+    if (first) {
+        CHECK(wait_until(2500, [&]() { return first->diagnostics().running; }));
+        CHECK(first->set_han_spacing(-25));
+        CHECK(wait_until(1200, [&]() {
+            const auto state = first->diagnostics();
+            return state.state.han_spacing_percent == -25 &&
+                   state.last_save_status == "saved" &&
+                   state.hud_apply_status == HudApplyStatus::rejected &&
+                   state.hud_update_count == 0 && !state.last_error.empty();
+        }));
+        first->request_stop();
+        CHECK(first->wait_until_exited(3000));
+        pump_messages(60);
+    }
+    SettingsState persisted;
+    CHECK(load_settings_file(rejected_config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.han_spacing_percent == -25);
+
+    FakeExistingHudSession accepting;
+    SettingsOptions restart_options = options;
+    restart_options.hud_port.apply =
+        [&accepting](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return accepting.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(restart_options, restarted));
+    if (restarted) {
+        CHECK(wait_until(2500, [&]() { return restarted->diagnostics().running; }));
+        CHECK(restarted->diagnostics().state.han_spacing_percent == -25);
+        CHECK(restarted->diagnostics().load_status == LoadStatus::loaded);
+        {
+            std::lock_guard lock(accepting.mutex);
+            CHECK(accepting.states.empty());
+        }
+        CHECK(restarted->set_han_spacing(-25));
+        CHECK(wait_until(1500, [&]() {
+            const auto state = restarted->diagnostics();
+            return state.hud_update_count == 1 && state.hud_scene.spacing_percent == -25 &&
+                   state.hud_apply_status == HudApplyStatus::applied &&
+                   state.last_error.empty();
+        }));
+        {
+            std::lock_guard lock(accepting.mutex);
+            CHECK(accepting.states.size() == 1);
+            CHECK(accepting.scenes.size() == 1);
+            if (!accepting.states.empty()) {
+                CHECK(accepting.states.back().han_spacing_percent == -25);
+            }
+            if (!accepting.scenes.empty()) {
+                CHECK(accepting.scenes.back().spacing_percent == -25);
+            }
+        }
+        restarted->request_stop();
+        CHECK(restarted->wait_until_exited(3000));
+        pump_messages(60);
+    }
+
+    const std::filesystem::path throw_config = test_config(L"port-restart-throw");
+    std::atomic<int> throwing_calls{0};
+    SettingsOptions throwing_options;
+    throwing_options.config_path = throw_config;
+    throwing_options.font_path = font_path();
+    throwing_options.register_hotkey = false;
+    throwing_options.hud_port.apply =
+        [&throwing_calls](const SettingsState&, leonidaradio::hud::HudScene&) -> bool {
+            ++throwing_calls;
+            throw std::runtime_error("existing HUD session unavailable");
+        };
+    std::unique_ptr<SettingsController> throwing;
+    CHECK(SettingsController::start(throwing_options, throwing));
+    if (throwing) {
+        CHECK(wait_until(2500, [&]() { return throwing->diagnostics().running; }));
+        CHECK(throwing->set_han_spacing(-30));
+        CHECK(wait_until(1200, [&]() {
+            const auto state = throwing->diagnostics();
+            return state.state.han_spacing_percent == -30 &&
+                   state.last_save_status == "saved" &&
+                   state.hud_apply_status == HudApplyStatus::rejected &&
+                   state.hud_update_count == 0 && !state.last_error.empty();
+        }));
+        CHECK(throwing_calls.load() == 1);
+        throwing->request_stop();
+        CHECK(throwing->wait_until_exited(3000));
+        pump_messages(60);
+        throwing.reset();
+    }
+    CHECK(load_settings_file(throw_config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.han_spacing_percent == -30);
+
+    FakeExistingHudSession retry_session;
+    SettingsOptions retry_options = throwing_options;
+    retry_options.hud_port.apply =
+        [&retry_session](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            return retry_session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> retried;
+    CHECK(SettingsController::start(retry_options, retried));
+    if (retried) {
+        CHECK(wait_until(2500, [&]() { return retried->diagnostics().running; }));
+        CHECK(retried->diagnostics().state.han_spacing_percent == -30);
+        CHECK(retried->set_han_spacing(-30));
+        CHECK(wait_until(1500, [&]() {
+            const auto state = retried->diagnostics();
+            return state.hud_update_count == 1 && state.hud_scene.spacing_percent == -30 &&
+                   state.hud_apply_status == HudApplyStatus::applied &&
+                   state.last_error.empty();
+        }));
+        {
+            std::lock_guard lock(retry_session.mutex);
+            CHECK(retry_session.states.size() == 1);
+            if (!retry_session.states.empty()) {
+                CHECK(retry_session.states.back().han_spacing_percent == -30);
+            }
+        }
+        retried->request_stop();
+        CHECK(retried->wait_until_exited(3000));
+        pump_messages(60);
+    }
+}
+
+// request_stop/wait 必须与并发改值、端口回调及自有 HUD 释放串行，停止后不再接受改值。
+void test_stop_serializes_with_mutations_and_owned_hud_release() {
+    const std::filesystem::path port_config = test_config(L"stop-port-race");
+    FakeExistingHudSession session;
+    std::atomic<bool> callback_entered{false};
+    std::atomic<bool> callback_release{false};
+    SettingsOptions options;
+    options.config_path = port_config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [&](const SettingsState& state, leonidaradio::hud::HudScene& scene) {
+            callback_entered.store(true);
+            while (!callback_release.load()) {
+                Sleep(1);
+            }
+            return session.apply(state, scene);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (controller) {
+        CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+        bool in_flight_result = false;
+        std::thread mutate([&]() {
+            in_flight_result = controller->set_han_spacing(-25);
+        });
+        CHECK(wait_until(1500, [&]() { return callback_entered.load(); }));
+        std::atomic<bool> stop_requested{false};
+        std::thread stop([&]() {
+            controller->request_stop();
+            stop_requested.store(true);
+        });
+        Sleep(50);
+        CHECK(!stop_requested.load());
+        callback_release.store(true);
+        mutate.join();
+        stop.join();
+        CHECK(in_flight_result);
+        CHECK(stop_requested.load());
+        CHECK(controller->wait_until_exited(5000));
+        pump_messages(60);
+        const SettingsDiagnostics before = controller->diagnostics();
+        CHECK(before.state.han_spacing_percent == -25);
+        CHECK(before.hud_apply_status == HudApplyStatus::applied);
+        CHECK(!controller->set_han_spacing(-30));
+        CHECK(!controller->set_ui_language(UiLanguage::english));
+        CHECK(!controller->reset_all());
+        const SettingsDiagnostics after = controller->diagnostics();
+        CHECK(same_state_values(after.state, before.state));
+        {
+            std::lock_guard lock(session.mutex);
+            CHECK(session.states.size() == 1);
+        }
+        controller.reset();
+        pump_messages(60);
+    }
+
+    const std::filesystem::path own_config = test_config(L"stop-owned-hud");
+    SettingsOptions own_options;
+    own_options.config_path = own_config;
+    own_options.font_path = font_path();
+    own_options.register_hotkey = false;
+    own_options.allow_warp_fallback = true;
+    std::unique_ptr<SettingsController> owned;
+    CHECK(SettingsController::start(own_options, owned));
+    if (owned) {
+        CHECK(wait_until(2500, [&]() { return owned->diagnostics().running; }));
+        std::atomic<bool> go{false};
+        std::atomic<bool> stop_returned{false};
+        std::atomic<bool> stop_finished{false};
+        std::atomic<std::uint64_t> attempts{0};
+        std::atomic<std::uint64_t> accepted_after_stop{0};
+        const auto worker = [&](auto&& mutate) {
+            while (!go.load(std::memory_order_acquire)) {}
+            while (!stop_finished.load(std::memory_order_acquire)) {
+                attempts.fetch_add(1, std::memory_order_relaxed);
+                if (mutate()) {
+                    if (stop_returned.load(std::memory_order_acquire)) {
+                        accepted_after_stop.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                Sleep(1);
+            }
+        };
+        std::thread spacing(worker, [&]() {
+            return owned->set_han_spacing(-25);
+        });
+        std::thread language(worker, [&]() {
+            return owned->set_ui_language(UiLanguage::english);
+        });
+        std::thread caption(worker, [&]() {
+            return owned->set_lyrics_mode(CaptionMode::original);
+        });
+        go.store(true, std::memory_order_release);
+        CHECK(wait_until(2000, [&]() { return attempts.load() >= 6; }));
+        owned->request_stop();
+        CHECK(owned->wait_until_exited(5000));
+        stop_returned.store(true, std::memory_order_release);
+        Sleep(60);
+        stop_finished.store(true, std::memory_order_release);
+        spacing.join();
+        language.join();
+        caption.join();
+        CHECK(accepted_after_stop.load() == 0);
+        const SettingsState final_state = owned->state();
+        SettingsState persisted;
+        CHECK(load_settings_file(own_config, persisted) == LoadStatus::loaded);
+        CHECK(same_state_values(persisted, final_state));
+        CHECK(!owned->diagnostics().hud.running);
+        owned.reset();
+        pump_messages(80);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1259,6 +1945,10 @@ int main(int argc, char** argv) {
     else if (only == "preview") test_preview_card_geometry_matches_original_baseline();
     else if (only == "retry") test_hud_port_rejection_and_exception_allow_same_value_retry();
     else if (only == "concurrent") test_concurrent_controller_updates_preserve_each_field();
+    else if (only == "startup-cancel") test_startup_timeout_cancels_late_settings_window();
+    else if (only == "allocation-failure") test_controller_allocation_failure_releases_started_host();
+    else if (only == "port-restart") test_port_rejection_and_exception_survive_restart();
+    else if (only == "stop-race") test_stop_serializes_with_mutations_and_owned_hud_release();
     else {
         test_defaults_and_spacing_endpoints();
         test_persistence_and_recovery_contract();
@@ -1273,6 +1963,10 @@ int main(int argc, char** argv) {
         test_concurrent_controller_updates_preserve_each_field();
         test_focus_loss_and_escape_release_the_window();
         test_preview_card_geometry_matches_original_baseline();
+        test_startup_timeout_cancels_late_settings_window();
+        test_controller_allocation_failure_releases_started_host();
+        test_port_rejection_and_exception_survive_restart();
+        test_stop_serializes_with_mutations_and_owned_hud_release();
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d settings runtime test checks failed\n", failures);
