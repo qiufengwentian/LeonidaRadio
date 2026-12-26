@@ -34,6 +34,7 @@ struct SettingsControl {
     HANDLE ui_thread = nullptr;
     HANDLE ready_event = nullptr;
     mutable std::mutex mutex;
+    std::mutex lifecycle_mutex;
 
     SettingsOptions options;
     std::unique_ptr<leonidaradio::hud::MapleFont> font;
@@ -41,6 +42,7 @@ struct SettingsControl {
     std::unique_ptr<leonidaradio::hud::HudOverlay> hud;
     SettingsState state_snapshot;
     SettingsState applied_state;
+    bool has_applied_state = false;
     SettingsDiagnostics diagnostics;
     std::shared_ptr<const leonidaradio::hud::LineLayout> preview_chinese;
     std::shared_ptr<const leonidaradio::hud::LineLayout> preview_english;
@@ -78,17 +80,27 @@ void apply_mutation(
     SettingsPage preview_page,
     std::optional<PreviewChannel> preview_channel,
     bool persist) noexcept;
+[[nodiscard]] bool try_apply_mutation(
+    SettingsControl& control,
+    const std::function<void(SettingsState&)>& mutate,
+    SettingsPage preview_page,
+    std::optional<PreviewChannel> preview_channel,
+    bool persist) noexcept;
 void select_page(SettingsControl& control, SettingsPage page) noexcept;
+[[nodiscard]] bool try_select_page(SettingsControl& control, SettingsPage page) noexcept;
 void reset_page_state(SettingsControl& control, SettingsPage page) noexcept;
+[[nodiscard]] bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept;
 void reset_all_state(SettingsControl& control) noexcept;
+[[nodiscard]] bool try_reset_all_state(SettingsControl& control) noexcept;
+void post_stop_message_locked(SettingsControl& control) noexcept;
 void layout_rects(SettingsControl& control) noexcept;
-void request_window_open_locked(SettingsControl& control) noexcept;
 
 bool create_settings_window(SettingsControl& control);
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept;
 void request_window_open(SettingsControl* control) noexcept;
 void request_window_close(SettingsControl* control, bool hidden) noexcept;
-void stop_owned_overlay(std::unique_ptr<leonidaradio::hud::HudOverlay>& overlay) noexcept;
+bool stop_owned_overlay(
+    std::unique_ptr<leonidaradio::hud::HudOverlay>& overlay) noexcept;
 [[nodiscard]] bool wait_ui_thread(SettingsControl& control, std::uint32_t timeout_ms) noexcept;
 
 }  // namespace leonidaradio::settings::detail

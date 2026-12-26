@@ -39,7 +39,11 @@ if(BUILD_TESTING)
         focus
         preview
         retry
-        concurrent)
+        concurrent
+        startup-cancel
+        allocation-failure
+        port-restart
+        stop-race)
     foreach(scenario IN LISTS LEONIDARADIO_SETTINGS_SCENARIOS)
         add_test(NAME "LeonidaRadio.Settings.${scenario}"
             COMMAND leonidaradio_settings_runtime_tests "${scenario}")
