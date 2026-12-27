@@ -55,7 +55,6 @@
 - [GameSub Overlay 自测](https://github.com/jimokulou2-ops/gamesub-overlay#performance-and-testing) 在 9700X 上四库持续搜索约占 2.6 至 2.8 个逻辑核、3.1 GB 内存。评估时应分别测量识别和绘制开销。
 - [翻译项目](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations) 独立发布字幕包，共用声纹库由 Veyra-LocalizationPlus 提供。[v1.3.0](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.3.0) 的简繁中文均覆盖四类资源。
 - 按[数据契约](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/blob/HEAD/SPEC.md)，先核对 resource_id 和 audio_revision，再按 audio_id 选轨、cue_id 关联译文。源时间以毫秒计，运行库的 a、b 以秒计。游戏内录音标识与 audio_id 的映射仍待验证。
- 按[数据契约](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/blob/HEAD/SPEC.md)，先核对 resource_id 和 audio_revision，再按 audio_id 选轨、cue_id 关联译文。源时间以毫秒计，运行库的 a、b 以秒计。游戏内录音标识与 audio_id 的映射仍待验证。
 
 ## 2026-12-27 最新核对（v0.35.0）
 
@@ -75,4 +74,4 @@
 
 实体电台开关与切台回调同样为 `inferred-descriptive, not checked in game`：`VI_ADD_ENTITY_RADIO_ON_OFF_CALLBACK`（`0x162F83ECA6218A46`，`entity, any`，返回回调 id，收到开关布尔值）、`VI_ADD_ENTITY_RADIO_STATION_CALLBACK`（`0x0EBE4BD680AD8903`，`entity, any`，收到新台名称 hash 或 `"off"` hash）、`VI_ADD_PLAYER_RADIO_STATION_CALLBACK`（`0x091882DE52B6EA54`，`any`）以及 `VI_REMOVE_RADIO_CALLBACK`（`0xFDCAF8B7B65A82CA`，`int`）。页面说明 `any` 参数是脚本函数，回调列表由电台管理器维护。
 
-这些命名线索仍不构成四路完整录音到 `audio_id`/clip 位置的实测证明；`radioStationNow` 在关机时保留选台、`audioState` 仅统计插件自己经 `audioPlay`/`audioPlayAt` 播放的音频这两项边界维持不变。按初版 Larp 范围，继续不改游戏目录、不下载或生成音乐。需在人工辅助实机测试中确认四项：语音 hash 到字幕条目及变体的映射、剩余时间在暂停与打断语境中的单位与语义、`VI_IS_POLICE_REPORT_PLAYING` 是否只在警频实际已播出时为真、电台开关与切台回调的参数及所有权契约。本节仅覆盖公开静态核对；上述四项与识别率、同步误差及帧耗时均属实机边界。
+这些命名线索仍不构成四路完整录音到 `audio_id`/clip 位置的实测证明；`radioStationNow` 在关机时保留选台、`audioState` 仅统计插件自己经 `audioPlay`/`audioPlayAt` 播放的音频这两项边界维持不变。需在人工辅助实机测试中确认四项：语音 hash 到字幕条目及变体的映射、剩余时间在暂停与打断语境中的单位与语义、`VI_IS_POLICE_REPORT_PLAYING` 是否只在警频实际已播出时为真、电台开关与切台回调的参数及所有权契约。本节仅覆盖公开静态核对；上述四项与识别率、同步误差及帧耗时均属实机边界。
