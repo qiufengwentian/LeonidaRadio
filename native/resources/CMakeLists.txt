@@ -4,6 +4,7 @@ project(leonidaradio_resources LANGUAGES CXX)
 
 add_library(leonidaradio_resources STATIC
     src/subtitle_pack.cpp
+    src/language_pack_catalog.cpp
 )
 
 target_include_directories(leonidaradio_resources
@@ -12,6 +13,7 @@ target_include_directories(leonidaradio_resources
 )
 
 target_compile_features(leonidaradio_resources PUBLIC cxx_std_20)
+target_compile_options(leonidaradio_resources PRIVATE /utf-8)
 
 if(WIN32)
     target_link_libraries(leonidaradio_resources PUBLIC winsqlite3)
@@ -30,5 +32,19 @@ if(BUILD_TESTING)
         LEONIDARADIO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output"
     )
+    target_compile_options(leonidaradio_resources_tests PRIVATE /utf-8)
     add_test(NAME leonidaradio_resources_tests COMMAND leonidaradio_resources_tests)
+
+    add_executable(leonidaradio_language_pack_catalog_tests
+        tests/language_pack_catalog_tests.cpp
+    )
+    target_link_libraries(leonidaradio_language_pack_catalog_tests PRIVATE leonidaradio_resources)
+    target_compile_definitions(leonidaradio_language_pack_catalog_tests PRIVATE
+        LEONIDARADIO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        LEONIDARADIO_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output-catalog"
+    )
+    target_compile_options(leonidaradio_language_pack_catalog_tests PRIVATE /utf-8)
+    add_test(NAME leonidaradio_language_pack_catalog_tests
+             COMMAND leonidaradio_language_pack_catalog_tests)
 endif()
