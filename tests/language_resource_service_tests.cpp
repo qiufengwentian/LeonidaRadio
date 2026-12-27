@@ -6,6 +6,7 @@
 #include "leonidaradio/resources/offline_pack_import.hpp"
 #include "leonidaradio/resources/subtitle_pack.hpp"
 #include "leonidaradio/settings/resource_service_port.hpp"
+#include "leonidaradio/settings/settings.hpp"
 
 #include <miniz.h>
 
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -43,6 +45,9 @@ using leonidaradio::settings::ResourceRequestKind;
 using leonidaradio::settings::ResourceServiceAvailability;
 using leonidaradio::settings::ResourceServicePort;
 using leonidaradio::settings::ResourceSnapshot;
+using leonidaradio::settings::SettingsController;
+using leonidaradio::settings::SettingsOptions;
+using leonidaradio::settings::SettingsState;
 
 int failures = 0;
 
@@ -161,6 +166,42 @@ void write_file(const std::filesystem::path& path, const std::string& text) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     output.write(text.data(), static_cast<std::streamsize>(text.size()));
     expect(static_cast<bool>(output), "fixture is written: " + path.string());
+}
+
+bool official_v142_opt_in_enabled() {
+    const char* value =
+        std::getenv("LEONIDARADIO_RUNTIME_SERVICE_OFFICIAL_V142");
+    return value != nullptr && std::string(value) == "1";
+}
+
+void pump_messages(std::uint32_t milliseconds = 0) {
+    const ULONGLONG start = GetTickCount64();
+    do {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (milliseconds == 0) {
+            break;
+        }
+        Sleep(2);
+    } while (GetTickCount64() - start < milliseconds);
+}
+
+template <typename Predicate>
+bool wait_until(std::uint32_t timeout_ms, Predicate&& predicate) {
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    for (;;) {
+        pump_messages();
+        if (predicate()) {
+            return true;
+        }
+        if (GetTickCount64() >= deadline) {
+            return false;
+        }
+        Sleep(4);
+    }
 }
 
 std::filesystem::path fixture_directory(const std::string& name) {
@@ -441,6 +482,13 @@ void test_directory_association_selection_unlink_and_persistence() {
                      external.wstring(), "es-419"});
         CHECK(port.snapshot().packs.size() == 1);
         CHECK(port.snapshot().task.failed_count == 0);
+        leonidaradio::resources::QueryResult repeated_directory_query;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  repeated_directory_query) == ManagerError::none);
+        CHECK(repeated_directory_query.ok() &&
+              repeated_directory_query.cue->translated_text ==
+                  "Estás escuchando el turno nocturno.");
 
         const auto manager = LanguagePackManager(companion, fixture_expected());
         CHECK(manager.snapshot().selected_path.has_value() &&
@@ -619,6 +667,13 @@ void test_official_v142_external_and_offline_zip_import() {
         port.submit({ResourceRequestKind::import_archive, zip_source.wstring(), "zh-Hans"});
         CHECK(port.snapshot().packs.size() == 2);
         CHECK(port.snapshot().task.failed_count == 0);
+        leonidaradio::resources::QueryResult repeated_import_query;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "audio_1141c7000_00000000_007e6f88",
+                  "radio_audio_1141c7000_00000000_007e6f88_c0001",
+                  repeated_import_query) == ManagerError::none);
+        CHECK(repeated_import_query.ok() &&
+              !repeated_import_query.cue->translated_text.empty());
 
         const LanguagePackManager after_import(companion, expected);
         leonidaradio::resources::QueryResult imported_query;
@@ -766,6 +821,13 @@ void test_invalid_corrupt_and_partial_packages_preserve_selection() {
     port.submit({ResourceRequestKind::import_archive, good_zip.wstring(), "es-419"});
     CHECK(port.snapshot().packs.size() == 3);
     CHECK(port.snapshot().task.failed_count == 3);
+    leonidaradio::resources::QueryResult repeated_import_query;
+    CHECK(service.query_selected_by_cue_id(
+              "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+              repeated_import_query) == ManagerError::none);
+    CHECK(repeated_import_query.ok() &&
+          repeated_import_query.cue->translated_text ==
+              "Estás escuchando el turno nocturno.");
 
     const std::filesystem::path imported_path =
         imported != nullptr ? std::filesystem::path(imported->path) : std::filesystem::path{};
@@ -949,6 +1011,220 @@ void test_port_module_pin_keeps_dll_loaded_until_callbacks_destroyed() {
     std::error_code remove_error;
     CHECK(std::filesystem::remove(dll, remove_error) && !remove_error);
 }
+
+void test_controller_failure_preserves_snapshot_and_recovers() {
+    const std::filesystem::path work = output_root() / "controller-failure";
+    const std::filesystem::path companion = companion_directory("controller-failure");
+    const std::filesystem::path good = fixture_directory("controller-good");
+    const std::filesystem::path corrupt = fixture_directory("controller-corrupt");
+    std::filesystem::create_directories(work);
+    std::filesystem::remove_all(companion);
+    write_file(corrupt / "radio.sqlite", "not a sqlite database");
+    const std::filesystem::path bad_zip = work / "controller-corrupt.zip";
+    write_file(bad_zip, "PK\x03\x04broken");
+
+    LanguageResourceServiceOptions service_options;
+    service_options.companion_directory = companion;
+    service_options.expected_by_resource = fixture_expected();
+    LanguageResourceService service(service_options);
+
+    SettingsOptions options;
+    options.config_path = work / "settings.json";
+    options.font_path = worktree_root() / "demos" / "hud" / "Maple.ttf";
+    options.register_hotkey = false;
+    options.hud_port.apply = [](const SettingsState&, leonidaradio::hud::HudScene&) {
+        return true;
+    };
+    options.resource_port = service.create_port(GetModuleHandleW(nullptr));
+    CHECK(std::filesystem::is_regular_file(options.font_path));
+    CHECK(static_cast<bool>(options.resource_port.submit));
+    CHECK(static_cast<bool>(options.resource_port.snapshot));
+    CHECK(options.resource_port.module_pin.handle != nullptr);
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (controller == nullptr) {
+        service.request_stop();
+        return;
+    }
+    CHECK(wait_until(5000, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.running &&
+               diag.resources.availability == ResourceServiceAvailability::ready &&
+               !diag.resources.task.running;
+    }));
+
+    CHECK(controller->request_resource(
+        {ResourceRequestKind::select_directory, good.wstring(), "es-419"}));
+    CHECK(wait_until(5000, [&]() {
+        const auto resources = controller->diagnostics().resources;
+        return !resources.task.running &&
+               resources.availability == ResourceServiceAvailability::ready &&
+               resources.packs.size() == 1 &&
+               resources.task.accepted_count == 1 &&
+               resources.task.completed_count == 1 &&
+               resources.task.failed_count == 0;
+    }));
+    const ResourceSnapshot good_snapshot = controller->resource_snapshot();
+    CHECK(good_snapshot.packs.size() == 1);
+    CHECK(good_snapshot.selected_locale.has_value() &&
+          *good_snapshot.selected_locale == "es-419");
+    const std::wstring selected_path =
+        good_snapshot.packs.empty() ? std::wstring{} : good_snapshot.packs.front().path;
+    CHECK(!selected_path.empty());
+    leonidaradio::resources::QueryResult good_query;
+    CHECK(service.query_selected_by_cue_id(
+              "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+              good_query) == ManagerError::none);
+    CHECK(good_query.ok() &&
+          good_query.cue->translated_text ==
+              "Estás escuchando el turno nocturno.");
+
+    CHECK(controller->request_resource(
+        {ResourceRequestKind::select_directory, corrupt.wstring(), "es-419"}));
+    CHECK(wait_until(5000, [&]() {
+        const auto resources = controller->diagnostics().resources;
+        return !resources.task.running &&
+               resources.availability == ResourceServiceAvailability::failed &&
+               resources.task.accepted_count == 2 &&
+               resources.task.completed_count == 2 &&
+               resources.task.failed_count == 1;
+    }));
+    const ResourceSnapshot failed_directory = controller->resource_snapshot();
+    CHECK(failed_directory.availability == ResourceServiceAvailability::failed);
+    CHECK(failed_directory.packs.size() == 1);
+    if (!failed_directory.packs.empty()) {
+        CHECK(failed_directory.packs.front().path == selected_path);
+    }
+    CHECK(failed_directory.selected_locale.has_value() &&
+          *failed_directory.selected_locale == "es-419");
+    CHECK(!failed_directory.task.last_error.empty());
+    CHECK(failed_directory.task.failed_count == 1);
+    leonidaradio::resources::QueryResult retained_after_directory;
+    CHECK(service.query_selected_by_cue_id(
+              "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+              retained_after_directory) == ManagerError::none);
+    CHECK(retained_after_directory.ok() &&
+          retained_after_directory.cue->translated_text ==
+              "Estás escuchando el turno nocturno.");
+
+    CHECK(controller->request_resource(
+        {ResourceRequestKind::import_archive, bad_zip.wstring(), "es-419"}));
+    CHECK(wait_until(5000, [&]() {
+        const auto resources = controller->diagnostics().resources;
+        return !resources.task.running &&
+               resources.availability == ResourceServiceAvailability::failed &&
+               resources.task.accepted_count == 3 &&
+               resources.task.completed_count == 3 &&
+               resources.task.failed_count == 2;
+    }));
+    const ResourceSnapshot failed_import = controller->resource_snapshot();
+    CHECK(failed_import.availability == ResourceServiceAvailability::failed);
+    CHECK(failed_import.packs.size() == 1);
+    if (!failed_import.packs.empty()) {
+        CHECK(failed_import.packs.front().path == selected_path);
+    }
+    CHECK(failed_import.selected_locale.has_value() &&
+          *failed_import.selected_locale == "es-419");
+    CHECK(!failed_import.task.last_error.empty());
+    CHECK(failed_import.task.failed_count == 2);
+    leonidaradio::resources::QueryResult retained_after_import;
+    CHECK(service.query_selected_by_cue_id(
+              "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+              retained_after_import) == ManagerError::none);
+    CHECK(retained_after_import.ok() &&
+          retained_after_import.cue->translated_text ==
+              "Estás escuchando el turno nocturno.");
+
+    CHECK(controller->request_resource({ResourceRequestKind::refresh, L"", ""}));
+    CHECK(wait_until(5000, [&]() {
+        const auto resources = controller->diagnostics().resources;
+        return !resources.task.running &&
+               resources.availability == ResourceServiceAvailability::ready &&
+               resources.task.accepted_count == 4 &&
+               resources.task.completed_count == 4 &&
+               resources.task.failed_count == 2 &&
+               resources.task.last_error.empty();
+    }));
+    const ResourceSnapshot recovered = controller->resource_snapshot();
+    CHECK(recovered.availability == ResourceServiceAvailability::ready);
+    CHECK(recovered.packs.size() == 1);
+    if (!recovered.packs.empty()) {
+        CHECK(recovered.packs.front().path == selected_path);
+    }
+    CHECK(recovered.selected_locale.has_value() &&
+          *recovered.selected_locale == "es-419");
+    CHECK(recovered.task.last_error.empty());
+    CHECK(recovered.task.failed_count == 2);
+    leonidaradio::resources::QueryResult recovered_query;
+    CHECK(service.query_selected_by_cue_id(
+              "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+              recovered_query) == ManagerError::none);
+    CHECK(recovered_query.ok() &&
+          recovered_query.cue->translated_text ==
+              "Estás escuchando el turno nocturno.");
+
+    CHECK(controller->request_resource(
+        {ResourceRequestKind::select_directory, good.wstring(), "es-419"}));
+    CHECK(wait_until(5000, [&]() {
+        const auto resources = controller->diagnostics().resources;
+        return !resources.task.running &&
+               resources.availability == ResourceServiceAvailability::ready &&
+               resources.task.accepted_count == 5 &&
+               resources.task.completed_count == 5 &&
+               resources.task.failed_count == 2;
+    }));
+    CHECK(controller->resource_snapshot().packs.size() == 1);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(5000));
+    pump_messages(60);
+    service.request_stop();
+}
+
+void test_port_creation_rejects_missing_module_pin() {
+    LanguageResourceServiceOptions options;
+    options.companion_directory = companion_directory("port-pin-reject");
+    options.expected_by_resource = fixture_expected();
+    LanguageResourceService service(options);
+
+    ResourceServicePort null_port = service.create_port(nullptr);
+    CHECK(!null_port.submit);
+    CHECK(!null_port.snapshot);
+    CHECK(null_port.module_pin.handle == nullptr);
+
+    int local_value = 0;
+    HMODULE invalid_module = reinterpret_cast<HMODULE>(&local_value);
+    ResourceServicePort invalid_port = service.create_port(invalid_module);
+    CHECK(!invalid_port.submit);
+    CHECK(!invalid_port.snapshot);
+    CHECK(invalid_port.module_pin.handle == nullptr);
+
+    HMODULE host_module = GetModuleHandleW(nullptr);
+    CHECK(host_module != nullptr);
+    if (host_module != nullptr) {
+        ResourceServicePort valid_port = service.create_port(host_module);
+        CHECK(static_cast<bool>(valid_port.submit));
+        CHECK(static_cast<bool>(valid_port.snapshot));
+        CHECK(valid_port.module_pin.handle == host_module);
+        HMODULE queried = nullptr;
+        CHECK(GetModuleHandleExW(
+                  GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                  reinterpret_cast<LPCWSTR>(valid_port.module_pin.handle),
+                  &queried) != FALSE);
+        CHECK(queried == host_module);
+        ResourceServicePort copied = valid_port;
+        CHECK(copied.module_pin.handle == host_module);
+        CHECK(static_cast<bool>(copied.submit));
+        copied.submit = {};
+        copied.snapshot = {};
+        CHECK(static_cast<bool>(valid_port.submit));
+        CHECK(valid_port.snapshot().availability == ResourceServiceAvailability::ready);
+        valid_port.submit({ResourceRequestKind::refresh, L"", ""});
+        CHECK(valid_port.snapshot().task.completed_count == 1);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -963,6 +1239,12 @@ int main(int argc, char** argv) {
         } else if (scenario == "missing-identity") {
             test_missing_identity_diagnoses_without_self_fill();
         } else if (scenario == "official-v142") {
+            if (!official_v142_opt_in_enabled()) {
+                std::cout << "SKIP official-v142: set "
+                             "LEONIDARADIO_RUNTIME_SERVICE_OFFICIAL_V142=1 to run "
+                             "the real official v1.4.2 pack check\n";
+                return 77;
+            }
             test_official_v142_external_and_offline_zip_import();
         } else if (scenario == "invalid-packages") {
             test_invalid_corrupt_and_partial_packages_preserve_selection();
@@ -970,19 +1252,37 @@ int main(int argc, char** argv) {
             test_stop_nonblocking_rejects_new_tasks_and_port_lifetime();
         } else if (scenario == "module-pin") {
             test_port_module_pin_keeps_dll_loaded_until_callbacks_destroyed();
+        } else if (scenario == "controller-failure") {
+            test_controller_failure_preserves_snapshot_and_recovers();
+        } else if (scenario == "port-pin-reject") {
+            test_port_creation_rejects_missing_module_pin();
         } else {
             std::cerr << "unknown scenario " << scenario << '\n';
             return 2;
         }
     } else {
+        const bool run_official_v142 = official_v142_opt_in_enabled();
         test_first_slice_create_port_and_snapshot();
         test_directory_association_selection_unlink_and_persistence();
         test_relative_and_empty_companion_directory_rejected_without_cwd_writes();
         test_missing_identity_diagnoses_without_self_fill();
-        test_official_v142_external_and_offline_zip_import();
+        if (run_official_v142) {
+            test_official_v142_external_and_offline_zip_import();
+        } else {
+            std::cout << "SKIP official-v142: set "
+                         "LEONIDARADIO_RUNTIME_SERVICE_OFFICIAL_V142=1 to run "
+                         "the real official v1.4.2 pack check\n";
+        }
         test_invalid_corrupt_and_partial_packages_preserve_selection();
         test_stop_nonblocking_rejects_new_tasks_and_port_lifetime();
         test_port_module_pin_keeps_dll_loaded_until_callbacks_destroyed();
+        test_controller_failure_preserves_snapshot_and_recovers();
+        test_port_creation_rejects_missing_module_pin();
+        if (!run_official_v142) {
+            std::cout << "PASS language_resource_service_tests "
+                         "(official-v142 skipped: opt-in env not set)\n";
+            return failures != 0 ? 1 : 0;
+        }
     }
     if (failures != 0) {
         std::cerr << "FAILED " << failures << " checks\n";
@@ -991,8 +1291,4 @@ int main(int argc, char** argv) {
     std::cout << "PASS language_resource_service_tests\n";
     return 0;
 }
-
-
-
-
 

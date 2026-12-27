@@ -85,10 +85,6 @@ std::wstring widen_path(const std::filesystem::path& path) {
     return result;
 }
 
-std::wstring format_bytes(std::uintmax_t bytes) {
-    return std::to_wstring(bytes) + L" bytes";
-}
-
 std::wstring format_coverage(const leonidaradio::resources::ManagedPack& pack) {
     std::wstring text = L"cues ";
     text += std::to_wstring(pack.translated_cues);
@@ -104,22 +100,6 @@ std::wstring format_coverage(const leonidaradio::resources::ManagedPack& pack) {
         text += std::to_wstring(pack.rejected_resources.size());
     }
     return text;
-}
-
-std::wstring timestamp_now() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
-    std::tm utc{};
-#ifdef _WIN32
-    gmtime_s(&utc, &seconds);
-#else
-    gmtime_r(&seconds, &utc);
-#endif
-    wchar_t buffer[32]{};
-    std::swprintf(buffer, std::size(buffer), L"%04d-%02d-%02dT%02d:%02d:%02dZ",
-                  utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
-                  utc.tm_min, utc.tm_sec);
-    return buffer;
 }
 
 std::wstring action_name(leonidaradio::settings::ResourceRequestKind kind) {
@@ -351,10 +331,9 @@ struct LanguageResourceService::Impl {
                         const std::wstring& error) noexcept {
         std::lock_guard guard(state_mutex);
         // 失败只更新诊断，不替换已验证的包列表与当前选择。
-        published.availability =
-            (configuration_error.empty() && identity_available)
-            ? settings::ResourceServiceAvailability::ready
-            : settings::ResourceServiceAvailability::failed;
+        // 消费方（Settings worker）以 availability != ready 判失败；失败后
+        // 保持 failed，由下一次成功刷新或操作按实际配置恢复 ready。
+        published.availability = settings::ResourceServiceAvailability::failed;
         published.status_message = truncate_status(error);
         published.task.last_action = action_name(request.kind);
         published.task.last_error = truncate_status(error);
@@ -587,16 +566,18 @@ LanguageResourceService::~LanguageResourceService() noexcept = default;
 
 settings::ResourceServicePort LanguageResourceService::create_port(HMODULE module) {
     settings::ResourceServicePort port;
-    if (module != nullptr) {
-        HMODULE retained = nullptr;
-        if (GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                reinterpret_cast<LPCWSTR>(module),
-                &retained) != FALSE &&
-            retained != nullptr) {
-            port.module_pin = hud::detail::PortModulePin(retained);
-        }
+    if (module == nullptr) {
+        return port;
     }
+    HMODULE retained = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(module),
+            &retained) == FALSE ||
+        retained == nullptr) {
+        return port;
+    }
+    port.module_pin = hud::detail::PortModulePin(retained);
     std::shared_ptr<Impl> implementation = impl_;
     port.submit = [implementation](const settings::ResourceRequest& request) noexcept {
         implementation->submit(request);

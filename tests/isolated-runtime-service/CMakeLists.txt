@@ -25,6 +25,8 @@ set(LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_ROOT
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 add_subdirectory("${SERVICE_WORKTREE_ROOT}/native/resources" leonidaradio_resources)
 target_include_directories(leonidaradio_resources PUBLIC "${LEONIDARADIO_RESOURCES_INCLUDE}")
+add_subdirectory("${SERVICE_WORKTREE_ROOT}/native/hud" leonidaradio_hud)
+add_subdirectory("${SERVICE_WORKTREE_ROOT}/native/settings" leonidaradio_settings)
 
 add_library(leonidaradio_language_resource_service STATIC
     "${SERVICE_WORKTREE_ROOT}/src/runtime/language_resource_service.cpp"
@@ -65,6 +67,7 @@ set_target_properties(leonidaradio_language_resource_service_tests PROPERTIES
 )
 target_link_libraries(leonidaradio_language_resource_service_tests PRIVATE
     leonidaradio_language_resource_service
+    leonidaradio_settings
 )
 target_compile_definitions(leonidaradio_language_resource_service_tests PRIVATE
     LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR="${SERVICE_WORKTREE_ROOT}"
