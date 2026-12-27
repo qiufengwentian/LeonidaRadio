@@ -789,6 +789,154 @@ void test_nonblocking_stop_and_module_pin() {
     CHECK(holder.coordinator->wait_until_exited(10000));
 }
 
+struct RealProductionNode {
+    fs::path root;
+    fs::path dll;
+    fs::path companion;
+    fs::path font;
+    fs::path config;
+    HMODULE module = nullptr;
+
+    RealProductionNode(const std::string& scenario, const fs::path& dll_source) {
+        const char* temp_value = std::getenv("LEONIDARADIO_PRODUCTION_TEMP_ROOT");
+        fs::path temp_root = (temp_value != nullptr && *temp_value != '\0')
+            ? fs::path(utf8_to_wide(temp_value))
+            : fs::temp_directory_path() / L"leonidaradio-production-wiring";
+        std::error_code ignored;
+        fs::create_directories(temp_root, ignored);
+        root = temp_root / ("production-" + scenario + "-" +
+                            std::to_string(GetCurrentProcessId()));
+        fs::remove_all(root, ignored);
+        companion = root / L"LeonidaRadio";
+        font = companion / L"fonts" / L"Maple.ttf";
+        config = companion / L"config" / L"settings.json";
+        dll = root / L"LeonidaRadioProductionFixture.dll";
+        fs::create_directories(font.parent_path());
+        fs::create_directories(config.parent_path());
+        fs::copy_file(dll_source, dll, fs::copy_options::overwrite_existing);
+        fs::copy_file(
+            env_path("LEONIDARADIO_PRODUCTION_REPO_ROOT") /
+                L"demos" / L"hud" / L"Maple.ttf",
+            font, fs::copy_options::overwrite_existing);
+        write_file(
+            config,
+            "{\"schema_version\":1,\"ui_language\":\"zh-CN\","
+            "\"han_spacing_percent\":-40,\"lyrics_mode\":\"bilingual\","
+            "\"bottom_caption_mode\":\"translation\","
+            "\"bilingual_order\":\"translation_first\"}\n");
+        module = LoadLibraryW(dll.c_str());
+        if (module == nullptr) {
+            throw std::runtime_error(
+                "fixture DLL load failed: " + std::to_string(GetLastError()));
+        }
+    }
+
+    ~RealProductionNode() noexcept {
+        if (module != nullptr) {
+            FreeLibrary(module);
+            module = nullptr;
+        }
+        std::error_code ignored;
+        fs::remove_all(root, ignored);
+    }
+
+    RealProductionNode(const RealProductionNode&) = delete;
+    RealProductionNode& operator=(const RealProductionNode&) = delete;
+};
+
+fs::path production_official_root() {
+    const char* configured = std::getenv("LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT");
+    if (configured != nullptr && *configured != '\0') {
+        return fs::path(utf8_to_wide(configured));
+    }
+    const fs::path repo = env_path("LEONIDARADIO_PRODUCTION_REPO_ROOT");
+    std::error_code ignored;
+    for (const fs::path& candidate :
+         {repo / L".tmp", repo / L".." / L".." / L".tmp"}) {
+        if (fs::exists(
+                candidate / L"upstream-v1.4.2-check" / L"index.json",
+                ignored)) {
+            return fs::weakly_canonical(candidate, ignored);
+        }
+    }
+    return repo / L".tmp";
+}
+
+void test_real_directory_public_seam(const fs::path& dll_path) {
+    const fs::path official = production_official_root();
+    const fs::path external =
+        official / L"upstream-v1.4.2-bundle-check" / L"allowed" / L"zh-Hans";
+    if (!fs::is_directory(external)) {
+        throw EnvironmentPending("official v1.4.2 zh-Hans directory unavailable");
+    }
+    RealProductionNode node("real-seam", dll_path);
+    CoordinatorSession session(node.font);
+    LogCapture logs;
+    auto coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(coordinator->start_with_production_resources(
+        node.module, session.shared(), &capture_log, &logs));
+    if (!coordinator->wait_until_ready(30000)) {
+        std::cerr << "coordinator not ready: "
+                  << coordinator->diagnostics().last_error << "\n";
+        coordinator->request_stop();
+        (void)coordinator->wait_until_exited(15000);
+        coordinator.reset();
+        return;
+    }
+    CHECK(coordinator->diagnostics().running);
+    CHECK(coordinator->diagnostics().settings_active);
+    CHECK(!coordinator->current_scene().visible);
+
+    QueryResult unselected;
+    CHECK(coordinator->query_selected_at_time(
+              "radio", "audio_1141c7000_00000000_007e6f88", 3.0, unselected) ==
+          ManagerError::pack_not_found);
+    CHECK(!unselected.ok());
+
+    const ResourceRequest select_directory{
+        ResourceRequestKind::select_directory, path_to_wide(external), ""};
+    CHECK(coordinator->request_resource(select_directory));
+    ResourceSnapshot snapshot;
+    CHECK(wait_until(60000, [&]() {
+        snapshot = coordinator->resource_snapshot();
+        return snapshot.packs.size() == 1 &&
+               snapshot.packs[0].selected &&
+               !snapshot.task.running;
+    }));
+    CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+    CHECK(snapshot.packs.size() == 1);
+    if (snapshot.packs.size() == 1) {
+        CHECK(snapshot.packs[0].locale == "zh-Hans");
+        CHECK(snapshot.packs[0].version == "1.4.2");
+        CHECK(snapshot.packs[0].external_readonly);
+        CHECK(snapshot.packs[0].selected);
+        CHECK(!snapshot.packs[0].coverage.empty());
+    }
+    CHECK(snapshot.selected_locale.has_value() &&
+          *snapshot.selected_locale == "zh-Hans");
+
+    QueryResult selected_result;
+    CHECK(coordinator->query_selected_at_time(
+              "radio", "audio_1141c7000_00000000_007e6f88", 3.0,
+              selected_result) == ManagerError::none);
+    CHECK(selected_result.ok());
+    if (selected_result.cue.has_value()) {
+        CHECK(selected_result.cue->cue_id ==
+              "radio_audio_1141c7000_00000000_007e6f88_c0001");
+        CHECK(!selected_result.cue->translated_text.empty());
+    }
+
+    coordinator->request_stop();
+    CHECK(coordinator->wait_until_exited(15000));
+    coordinator.reset();
+    const std::wstring dll_text = node.dll.wstring();
+    CHECK(node.module != nullptr);
+    CHECK(FreeLibrary(node.module) != FALSE);
+    node.module = nullptr;
+    CHECK(GetModuleHandleW(dll_text.c_str()) == nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -804,6 +952,12 @@ int main(int argc, char** argv) {
             test_import_failure_keeps_previous_selection();
         } else if (scenario == "nonblocking-stop") {
             test_nonblocking_stop_and_module_pin();
+        } else if (scenario == "real-seam") {
+            if (argc < 3) {
+                std::cerr << "missing fixture DLL path\n";
+                return 2;
+            }
+            test_real_directory_public_seam(fs::path(utf8_to_wide(argv[2])));
         } else {
             std::cerr << "unknown scenario: " << scenario << "\n";
             return 2;
