@@ -6,6 +6,7 @@ add_library(leonidaradio_resources STATIC
     src/subtitle_pack.cpp
     src/language_pack_catalog.cpp
     src/offline_archive.cpp
+    src/language_pack_manager.cpp
 )
 
 add_subdirectory(third_party/miniz miniz)
@@ -67,4 +68,17 @@ if(BUILD_TESTING)
     target_compile_options(leonidaradio_offline_archive_tests PRIVATE /utf-8)
     add_test(NAME leonidaradio_offline_archive_tests
              COMMAND leonidaradio_offline_archive_tests)
+
+    add_executable(leonidaradio_language_pack_manager_tests
+        tests/language_pack_manager_tests.cpp
+    )
+    target_link_libraries(leonidaradio_language_pack_manager_tests PRIVATE leonidaradio_resources)
+    target_compile_definitions(leonidaradio_language_pack_manager_tests PRIVATE
+        LEONIDARADIO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        LEONIDARADIO_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output-manager"
+    )
+    target_compile_options(leonidaradio_language_pack_manager_tests PRIVATE /utf-8)
+    add_test(NAME leonidaradio_language_pack_manager_tests
+             COMMAND leonidaradio_language_pack_manager_tests)
 endif()
