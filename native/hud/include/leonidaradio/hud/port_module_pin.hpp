@@ -13,16 +13,8 @@ struct PortModulePin {
     PortModulePin() noexcept = default;
     explicit PortModulePin(HMODULE retained_handle) noexcept
         : handle(retained_handle) {}
-    PortModulePin(const PortModulePin& other) noexcept
-        : handle(retain(other.handle)) {}
-    PortModulePin& operator=(const PortModulePin& other) noexcept {
-        if (this != &other) {
-            HMODULE next = retain(other.handle);
-            release_handle();
-            handle = next;
-        }
-        return *this;
-    }
+    PortModulePin(const PortModulePin&) = delete;
+    PortModulePin& operator=(const PortModulePin&) = delete;
     PortModulePin(PortModulePin&& other) noexcept : handle(other.handle) {
         other.handle = nullptr;
     }
@@ -36,27 +28,31 @@ struct PortModulePin {
     }
     ~PortModulePin() noexcept { release_handle(); }
 
+    [[nodiscard]] bool retain_from(const PortModulePin& other) noexcept {
+        if (handle != nullptr) {
+            return false;
+        }
+        if (other.handle == nullptr) {
+            return true;
+        }
+        HMODULE retained = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(other.handle),
+                &retained) == FALSE ||
+            retained == nullptr) {
+            return false;
+        }
+        handle = retained;
+        return true;
+    }
+
     void release_handle() noexcept {
         if (handle != nullptr) {
             HMODULE old = handle;
             handle = nullptr;
             FreeLibrary(old);
         }
-    }
-
-private:
-    static HMODULE retain(HMODULE handle) noexcept {
-        if (handle == nullptr) {
-            return nullptr;
-        }
-        HMODULE retained = nullptr;
-        if (GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                reinterpret_cast<LPCWSTR>(handle),
-                &retained) == FALSE) {
-            return nullptr;
-        }
-        return retained;
     }
 };
 

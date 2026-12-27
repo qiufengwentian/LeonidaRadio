@@ -226,6 +226,8 @@ if(BUILD_TESTING)
       late-port-release
       late-port-module-pin
       port-teardown-unload
+      port-settings-teardown-unload
+      port-copy-pin-retain-failure
       slow-settings-stop
       timeline-runtime-port
       start-failure-cleanup)

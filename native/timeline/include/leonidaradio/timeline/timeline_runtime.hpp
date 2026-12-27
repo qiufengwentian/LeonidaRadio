@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <utility>
 #include <memory>
 #include <string>
@@ -86,10 +87,13 @@ struct TimelineScenePort {
     std::function<TimelinePresentationObservation()> observe;
 
     TimelineScenePort() = default;
-    TimelineScenePort(const TimelineScenePort& other)
-        : module_pin(other.module_pin),
-          publish(other.publish),
-          observe(other.observe) {}
+    TimelineScenePort(const TimelineScenePort& other) {
+        if (!module_pin.retain_from(other.module_pin)) {
+            throw std::runtime_error("module pin retain failed");
+        }
+        publish = other.publish;
+        observe = other.observe;
+    }
     TimelineScenePort(TimelineScenePort&& other) noexcept
         : module_pin(std::move(other.module_pin)),
           publish(std::move(other.publish)),

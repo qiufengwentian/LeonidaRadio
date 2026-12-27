@@ -35,8 +35,39 @@ using WakeAllConditionVariableFn = BOOL(WINAPI*)(PVOID);
 
 std::atomic<WakeAllConditionVariableFn> g_real_wake_all{nullptr};
 std::atomic<DWORD> g_lease_release_tid{0};
+std::atomic<int> g_pin_retain_calls{0};
+std::atomic<int> g_pin_retain_fail_at{0};
 HANDLE g_lease_in_notify = nullptr;
 HANDLE g_lease_resume = nullptr;
+
+BOOL WINAPI hooked_pin_retain_get_module_handle_ex(
+    DWORD flags,
+    LPCWSTR module_name,
+    HMODULE* module) {
+    using RealFn = BOOL(WINAPI*)(DWORD, LPCWSTR, HMODULE*);
+    static const auto real = reinterpret_cast<RealFn>(GetProcAddress(
+        GetModuleHandleW(L"KERNEL32.dll"), "GetModuleHandleExW"));
+    const int call = g_pin_retain_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const int fail_at = g_pin_retain_fail_at.load(std::memory_order_acquire);
+    if (fail_at > 0 && call == fail_at &&
+        (flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) == 0) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    return real(flags, module_name, module);
+}
+
+bool timeline_port_is_empty(
+    const leonidaradio::timeline::TimelineScenePort& port) {
+    return port.module_pin.handle == nullptr &&
+           !port.publish &&
+           !port.observe;
+}
+
+bool hud_apply_port_is_empty(
+    const leonidaradio::settings::HudApplyPort& port) {
+    return port.module_pin.handle == nullptr && !port.apply;
+}
 
 BOOL WINAPI hooked_lease_wake_all(PVOID condition) noexcept {
     const WakeAllConditionVariableFn real =
@@ -798,6 +829,402 @@ void test_port_teardown_unload(const std::string& dll_argument) {
     CHECK(unloaded);
 }
 
+void test_port_copy_pin_retain_failure(const std::string& dll_argument) {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    const fs::path dll_path = dll_argument.empty()
+        ? current_executable().parent_path() / L"leonidaradio_coordinator_fixture.dll"
+        : fs::path(std::wstring(dll_argument.begin(), dll_argument.end()));
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    CHECK(module != nullptr);
+    using CreateSessionFn = void* (*)(HWND, const wchar_t*);
+    using DestroySessionFn = void (*)(void*);
+    using StartDualPortFn = int (*)(void*, void**, int*);
+    using ExportTimelinePortFn = int (*)(
+        void*, leonidaradio::timeline::TimelineScenePort*);
+    using ExportSettingsPortFn = int (*)(
+        void*, leonidaradio::settings::HudApplyPort*);
+    using WaitDualWorkerFn = int (*)(void*, unsigned int, int*);
+    using DestroyDualHolderFn = int (*)(void*);
+    const auto create_session = reinterpret_cast<CreateSessionFn>(
+        GetProcAddress(module, "coordinator_fixture_create_background_session"));
+    const auto destroy_session = reinterpret_cast<DestroySessionFn>(
+        GetProcAddress(module, "coordinator_fixture_destroy_session"));
+    const auto start_dual_port = reinterpret_cast<StartDualPortFn>(
+        GetProcAddress(module, "coordinator_fixture_start_dual_port"));
+    const auto export_timeline_port =
+        reinterpret_cast<ExportTimelinePortFn>(
+            GetProcAddress(
+                module,
+                "coordinator_fixture_export_dual_timeline_port"));
+    const auto export_settings_port = reinterpret_cast<ExportSettingsPortFn>(
+        GetProcAddress(
+            module,
+            "coordinator_fixture_export_dual_settings_port"));
+    const auto wait_dual_worker = reinterpret_cast<WaitDualWorkerFn>(
+        GetProcAddress(module, "coordinator_fixture_wait_dual_port_worker"));
+    const auto destroy_dual_holder =
+        reinterpret_cast<DestroyDualHolderFn>(
+            GetProcAddress(
+                module,
+                "coordinator_fixture_destroy_dual_port_holder"));
+    CHECK(create_session != nullptr && destroy_session != nullptr);
+    CHECK(start_dual_port != nullptr && export_timeline_port != nullptr &&
+          export_settings_port != nullptr && wait_dual_worker != nullptr &&
+          destroy_dual_holder != nullptr);
+
+    void* session = create_session(host.hwnd(), fixture.font_path().c_str());
+    CHECK(session != nullptr);
+    void* holder = nullptr;
+    int started = 0;
+    CHECK(start_dual_port(session, &holder, &started) == 0);
+    CHECK(started == 1);
+    CHECK(holder != nullptr);
+    destroy_session(session);
+    session = nullptr;
+
+    leonidaradio::timeline::TimelineScenePort timeline_source;
+    leonidaradio::settings::HudApplyPort settings_source;
+    CHECK(export_timeline_port(holder, &timeline_source) == 0);
+    CHECK(export_settings_port(holder, &settings_source) == 0);
+    CHECK(!timeline_port_is_empty(timeline_source));
+    CHECK(!hud_apply_port_is_empty(settings_source));
+    const HMODULE timeline_source_pin = timeline_source.module_pin.handle;
+    const HMODULE settings_source_pin = settings_source.module_pin.handle;
+    CHECK(timeline_source_pin != nullptr);
+    CHECK(settings_source_pin != nullptr);
+
+    leonidaradio::timeline::TimelineScenePort timeline_target(timeline_source);
+    leonidaradio::settings::HudApplyPort settings_target(settings_source);
+    CHECK(!timeline_port_is_empty(timeline_target));
+    CHECK(!hud_apply_port_is_empty(settings_target));
+    const HMODULE timeline_target_pin = timeline_target.module_pin.handle;
+    const HMODULE settings_target_pin = settings_target.module_pin.handle;
+    CHECK(timeline_target_pin != nullptr);
+    CHECK(settings_target_pin != nullptr);
+
+    leonidaradio::test::ScopedImportHook hook;
+    CHECK(hook.install(
+        GetModuleHandleW(nullptr),
+        nullptr,
+        "GetModuleHandleExW",
+        reinterpret_cast<void*>(&hooked_pin_retain_get_module_handle_ex)));
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    g_pin_retain_fail_at.store(1, std::memory_order_release);
+    bool timeline_ctor_rejected = false;
+    try {
+        const leonidaradio::timeline::TimelineScenePort rejected(
+            timeline_source);
+        (void)rejected;
+    } catch (const std::runtime_error&) {
+        timeline_ctor_rejected = true;
+    }
+    CHECK(timeline_ctor_rejected);
+    CHECK(g_pin_retain_calls.load(std::memory_order_acquire) == 1);
+    CHECK(timeline_source.module_pin.handle == timeline_source_pin);
+    CHECK(!timeline_port_is_empty(timeline_source));
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    leonidaradio::timeline::TimelineScenePort empty_timeline_target;
+    bool timeline_empty_assignment_rejected = false;
+    try {
+        empty_timeline_target = timeline_source;
+    } catch (const std::runtime_error&) {
+        timeline_empty_assignment_rejected = true;
+    }
+    CHECK(timeline_empty_assignment_rejected);
+    CHECK(g_pin_retain_calls.load(std::memory_order_acquire) == 1);
+    CHECK(timeline_port_is_empty(empty_timeline_target));
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    bool timeline_target_assignment_rejected = false;
+    try {
+        timeline_target = timeline_source;
+    } catch (const std::runtime_error&) {
+        timeline_target_assignment_rejected = true;
+    }
+    CHECK(timeline_target_assignment_rejected);
+    CHECK(g_pin_retain_calls.load(std::memory_order_acquire) == 1);
+    CHECK(timeline_target.module_pin.handle == timeline_target_pin);
+    CHECK(!timeline_port_is_empty(timeline_target));
+    CHECK(timeline_source.module_pin.handle == timeline_source_pin);
+    CHECK(!timeline_port_is_empty(timeline_source));
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    bool settings_ctor_rejected = false;
+    try {
+        const leonidaradio::settings::HudApplyPort rejected(settings_source);
+        (void)rejected;
+    } catch (const std::runtime_error&) {
+        settings_ctor_rejected = true;
+    }
+    CHECK(settings_ctor_rejected);
+    CHECK(g_pin_retain_calls.load(std::memory_order_acquire) == 1);
+    CHECK(settings_source.module_pin.handle == settings_source_pin);
+    CHECK(!hud_apply_port_is_empty(settings_source));
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    leonidaradio::settings::HudApplyPort empty_settings_target;
+    bool settings_empty_assignment_rejected = false;
+    try {
+        empty_settings_target = settings_source;
+    } catch (const std::runtime_error&) {
+        settings_empty_assignment_rejected = true;
+    }
+    CHECK(settings_empty_assignment_rejected);
+    CHECK(g_pin_retain_calls.load(std::memory_order_acquire) == 1);
+    CHECK(hud_apply_port_is_empty(empty_settings_target));
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    bool settings_target_assignment_rejected = false;
+    try {
+        settings_target = settings_source;
+    } catch (const std::runtime_error&) {
+        settings_target_assignment_rejected = true;
+    }
+    CHECK(settings_target_assignment_rejected);
+    CHECK(g_pin_retain_calls.load(std::memory_order_acquire) == 1);
+    CHECK(settings_target.module_pin.handle == settings_target_pin);
+    CHECK(!hud_apply_port_is_empty(settings_target));
+    CHECK(settings_source.module_pin.handle == settings_source_pin);
+    CHECK(!hud_apply_port_is_empty(settings_source));
+
+    g_pin_retain_fail_at.store(0, std::memory_order_release);
+    {
+        leonidaradio::timeline::TimelineScenePort copied(timeline_source);
+        CHECK(!timeline_port_is_empty(copied));
+        leonidaradio::timeline::TimelineScenePort assigned;
+        assigned = timeline_source;
+        CHECK(!timeline_port_is_empty(assigned));
+        timeline_target = timeline_source;
+        CHECK(!timeline_port_is_empty(timeline_target));
+        leonidaradio::timeline::TimelineScenePort moved_constructed(
+            std::move(assigned));
+        CHECK(timeline_port_is_empty(assigned));
+        CHECK(!timeline_port_is_empty(moved_constructed));
+        leonidaradio::timeline::TimelineScenePort move_assigned;
+        move_assigned = std::move(moved_constructed);
+        CHECK(timeline_port_is_empty(moved_constructed));
+        CHECK(!timeline_port_is_empty(move_assigned));
+        move_assigned = {};
+        CHECK(timeline_port_is_empty(move_assigned));
+        copied = {};
+        CHECK(timeline_port_is_empty(copied));
+    }
+    CHECK(GetModuleHandleW(dll_path.c_str()) != nullptr);
+
+    {
+        leonidaradio::settings::HudApplyPort copied(settings_source);
+        CHECK(!hud_apply_port_is_empty(copied));
+        leonidaradio::settings::HudApplyPort assigned;
+        assigned = settings_source;
+        CHECK(!hud_apply_port_is_empty(assigned));
+        settings_target = settings_source;
+        CHECK(!hud_apply_port_is_empty(settings_target));
+        leonidaradio::settings::HudApplyPort moved_constructed(
+            std::move(assigned));
+        CHECK(hud_apply_port_is_empty(assigned));
+        CHECK(!hud_apply_port_is_empty(moved_constructed));
+        leonidaradio::settings::HudApplyPort move_assigned;
+        move_assigned = std::move(moved_constructed);
+        CHECK(hud_apply_port_is_empty(moved_constructed));
+        CHECK(!hud_apply_port_is_empty(move_assigned));
+        move_assigned = {};
+        CHECK(hud_apply_port_is_empty(move_assigned));
+        copied = {};
+        CHECK(hud_apply_port_is_empty(copied));
+    }
+    CHECK(GetModuleHandleW(dll_path.c_str()) != nullptr);
+
+    leonidaradio::settings::SettingsOptions controller_options;
+    controller_options.config_path = fixture.config_path();
+    controller_options.font_path = fixture.font_path();
+    controller_options.owner_window = host.hwnd();
+    controller_options.register_hotkey = false;
+    controller_options.hold_module_reference = false;
+    controller_options.hud_port = settings_source;
+    CHECK(!hud_apply_port_is_empty(controller_options.hud_port));
+    const HMODULE controller_options_pin =
+        controller_options.hud_port.module_pin.handle;
+    CHECK(controller_options_pin != nullptr);
+
+    g_pin_retain_calls.store(0, std::memory_order_release);
+    g_pin_retain_fail_at.store(1, std::memory_order_release);
+    std::unique_ptr<leonidaradio::settings::SettingsController> controller;
+    const bool settings_started =
+        leonidaradio::settings::SettingsController::start(
+            controller_options, controller);
+    const int settings_start_retain_calls =
+        g_pin_retain_calls.load(std::memory_order_acquire);
+    g_pin_retain_fail_at.store(0, std::memory_order_release);
+    hook.restore();
+    if (controller != nullptr) {
+        controller->request_stop();
+        (void)controller->wait_until_exited(5000);
+        controller.reset();
+    }
+    CHECK(settings_start_retain_calls == 1);
+    CHECK(!settings_started);
+    CHECK(controller == nullptr);
+    CHECK(controller_options.hud_port.module_pin.handle ==
+          controller_options_pin);
+    CHECK(!hud_apply_port_is_empty(controller_options.hud_port));
+
+    controller_options.hud_port = {};
+    timeline_target = {};
+    settings_target = {};
+    empty_timeline_target = {};
+    empty_settings_target = {};
+    timeline_source = {};
+    settings_source = {};
+    int exited = 0;
+    CHECK(wait_dual_worker(holder, 5000, &exited) == 0);
+    CHECK(exited == 1);
+    CHECK(destroy_dual_holder(holder) == 0);
+    holder = nullptr;
+    CHECK(FreeLibrary(module) != FALSE);
+    CHECK(GetModuleHandleW(dll_path.c_str()) == nullptr);
+}
+
+void test_port_settings_teardown_unload(const std::string& dll_argument) {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    const fs::path dll_path = dll_argument.empty()
+        ? current_executable().parent_path() / L"leonidaradio_coordinator_fixture.dll"
+        : fs::path(std::wstring(dll_argument.begin(), dll_argument.end()));
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    CHECK(module != nullptr);
+    using CreateSessionFn = void* (*)(HWND, const wchar_t*);
+    using DestroySessionFn = void (*)(void*);
+    using StartDualPortFn = int (*)(void*, void**, int*);
+    using ExportTimelinePortFn = int (*)(
+        void*, leonidaradio::timeline::TimelineScenePort*);
+    using ExportSettingsPortFn = int (*)(
+        void*, leonidaradio::settings::HudApplyPort*);
+    using WaitDualWorkerFn = int (*)(void*, unsigned int, int*);
+    using DestroyDualHolderFn = int (*)(void*);
+    const auto create_session = reinterpret_cast<CreateSessionFn>(
+        GetProcAddress(module, "coordinator_fixture_create_background_session"));
+    const auto destroy_session = reinterpret_cast<DestroySessionFn>(
+        GetProcAddress(module, "coordinator_fixture_destroy_session"));
+    const auto start_dual_port = reinterpret_cast<StartDualPortFn>(
+        GetProcAddress(module, "coordinator_fixture_start_dual_port"));
+    const auto export_timeline_port =
+        reinterpret_cast<ExportTimelinePortFn>(
+            GetProcAddress(
+                module,
+                "coordinator_fixture_export_dual_timeline_port"));
+    const auto export_settings_port = reinterpret_cast<ExportSettingsPortFn>(
+        GetProcAddress(
+            module,
+            "coordinator_fixture_export_dual_settings_port"));
+    const auto wait_dual_worker = reinterpret_cast<WaitDualWorkerFn>(
+        GetProcAddress(module, "coordinator_fixture_wait_dual_port_worker"));
+    const auto destroy_dual_holder =
+        reinterpret_cast<DestroyDualHolderFn>(
+            GetProcAddress(
+                module,
+                "coordinator_fixture_destroy_dual_port_holder"));
+    CHECK(create_session != nullptr && destroy_session != nullptr);
+    CHECK(start_dual_port != nullptr && export_timeline_port != nullptr &&
+          export_settings_port != nullptr && wait_dual_worker != nullptr &&
+          destroy_dual_holder != nullptr);
+
+    void* session = create_session(host.hwnd(), fixture.font_path().c_str());
+    CHECK(session != nullptr);
+    void* holder = nullptr;
+    int started = 0;
+    CHECK(start_dual_port(session, &holder, &started) == 0);
+    CHECK(started == 1);
+    CHECK(holder != nullptr);
+
+    destroy_session(session);
+    session = nullptr;
+
+    leonidaradio::timeline::TimelineScenePort companion_port;
+    leonidaradio::settings::HudApplyPort caller_port;
+    CHECK(export_timeline_port(holder, &companion_port) == 0);
+    CHECK(export_settings_port(holder, &caller_port) == 0);
+    CHECK(!timeline_port_is_empty(companion_port));
+    CHECK(!hud_apply_port_is_empty(caller_port));
+    companion_port = {};
+    CHECK(timeline_port_is_empty(companion_port));
+
+    g_lease_in_notify = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_lease_resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(g_lease_in_notify != nullptr && g_lease_resume != nullptr);
+    leonidaradio::test::ScopedImportHook hook;
+    CHECK(hook.install(
+        module,
+        "KERNEL32.dll",
+        "WakeAllConditionVariable",
+        reinterpret_cast<void*>(&hooked_lease_wake_all)));
+    g_real_wake_all.store(
+        reinterpret_cast<WakeAllConditionVariableFn>(hook.original()),
+        std::memory_order_release);
+
+    DWORD release_tid = 0;
+    HANDLE release_thread = CreateThread(
+        nullptr,
+        0,
+        [](LPVOID raw) -> DWORD {
+            auto* port = static_cast<
+                leonidaradio::settings::HudApplyPort*>(raw);
+            *port = {};
+            return 0;
+        },
+        &caller_port,
+        CREATE_SUSPENDED,
+        &release_tid);
+    CHECK(release_thread != nullptr);
+    g_lease_release_tid.store(release_tid, std::memory_order_release);
+    ResumeThread(release_thread);
+
+    CHECK(WaitForSingleObject(g_lease_in_notify, 5000) == WAIT_OBJECT_0);
+
+    int worker_exited = 0;
+    CHECK(wait_dual_worker(holder, 5000, &worker_exited) == 0);
+    CHECK(worker_exited == 1);
+    CHECK(destroy_dual_holder(holder) == 0);
+    holder = nullptr;
+
+    CHECK(FreeLibrary(module) != FALSE);
+    module = nullptr;
+    const bool mapped_while_port_thread_in_module =
+        GetModuleHandleW(dll_path.c_str()) != nullptr;
+
+    SetEvent(g_lease_resume);
+    const DWORD thread_wait = WaitForSingleObject(release_thread, 5000);
+    DWORD thread_exit = 999;
+    if (thread_wait == WAIT_OBJECT_0) {
+        GetExitCodeThread(release_thread, &thread_exit);
+    }
+    CloseHandle(release_thread);
+    hook.restore();
+    g_real_wake_all.store(nullptr, std::memory_order_release);
+    g_lease_release_tid.store(0, std::memory_order_release);
+    CloseHandle(g_lease_in_notify);
+    CloseHandle(g_lease_resume);
+    g_lease_in_notify = nullptr;
+    g_lease_resume = nullptr;
+    CHECK(thread_wait == WAIT_OBJECT_0);
+    CHECK(thread_exit == 0);
+    CHECK(mapped_while_port_thread_in_module);
+    const ULONGLONG unload_deadline = GetTickCount64() + 5000;
+    bool unloaded = false;
+    while (GetTickCount64() < unload_deadline) {
+        if (GetModuleHandleW(dll_path.c_str()) == nullptr) {
+            unloaded = true;
+            break;
+        }
+        Sleep(10);
+    }
+    CHECK(unloaded);
+}
+
 void test_slow_settings_stop() {
     require_desktop_environment();
     InstalledFixture fixture(-40);
@@ -1029,6 +1456,10 @@ int main(int argc, char** argv) {
             test_late_port_module_pin(dll_argument);
         } else if (scenario == "port-teardown-unload") {
             test_port_teardown_unload(dll_argument);
+        } else if (scenario == "port-settings-teardown-unload") {
+            test_port_settings_teardown_unload(dll_argument);
+        } else if (scenario == "port-copy-pin-retain-failure") {
+            test_port_copy_pin_retain_failure(dll_argument);
         } else if (scenario == "slow-settings-stop") {
             test_slow_settings_stop();
         } else if (scenario == "timeline-runtime-port") {

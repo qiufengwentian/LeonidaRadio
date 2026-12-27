@@ -90,6 +90,12 @@ struct LatePortHolder {
     leonidaradio::timeline::TimelineScenePort port;
 };
 
+struct DualPortHolder {
+    std::unique_ptr<leonidaradio::runtime::HudPresentationCoordinator> coordinator;
+    leonidaradio::timeline::TimelineScenePort timeline_port;
+    leonidaradio::settings::HudApplyPort settings_port;
+};
+
 template <typename Predicate>
 bool wait_until(Predicate&& predicate, std::uint32_t timeout_ms) {
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
@@ -413,5 +419,113 @@ extern "C" __declspec(dllexport) int coordinator_fixture_wait_late_worker(
         return 1;
     }
     *exited_out = holder->coordinator->wait_until_exited(timeout_ms) ? 1 : 0;
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_start_dual_port(
+    void* raw,
+    void** holder_out,
+    int* started_out) {
+    auto* session = static_cast<Session*>(raw);
+    if (session == nullptr || session->overlay == nullptr ||
+        holder_out == nullptr || started_out == nullptr) {
+        return 1;
+    }
+    *holder_out = nullptr;
+    *started_out = 0;
+    try {
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&coordinator_fixture_start_dual_port),
+                &self) ||
+            self == nullptr) {
+            return 2;
+        }
+        auto holder = std::make_unique<DualPortHolder>();
+        holder->coordinator =
+            std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+        if (!holder->coordinator->start(
+                self, session->overlay, nullptr, nullptr)) {
+            return 3;
+        }
+        holder->timeline_port = holder->coordinator->timeline_port();
+        holder->settings_port = holder->coordinator->settings_port();
+        if (!holder->timeline_port.publish || !holder->timeline_port.observe) {
+            holder->coordinator->request_stop();
+            (void)holder->coordinator->wait_until_exited(5000);
+            return 4;
+        }
+        if (!holder->settings_port.apply) {
+            holder->coordinator->request_stop();
+            (void)holder->coordinator->wait_until_exited(5000);
+            return 5;
+        }
+        holder->coordinator->request_stop();
+        *started_out = 1;
+        *holder_out = holder.release();
+        return 0;
+    } catch (...) {
+        return 6;
+    }
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_export_dual_timeline_port(
+    void* raw,
+    leonidaradio::timeline::TimelineScenePort* out_port) {
+    auto* holder = static_cast<DualPortHolder*>(raw);
+    if (holder == nullptr || out_port == nullptr) {
+        return 1;
+    }
+    *out_port = std::move(holder->timeline_port);
+    if (holder->timeline_port.module_pin.handle != nullptr ||
+        holder->timeline_port.publish || holder->timeline_port.observe) {
+        return 2;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_export_dual_settings_port(
+    void* raw,
+    leonidaradio::settings::HudApplyPort* out_port) {
+    auto* holder = static_cast<DualPortHolder*>(raw);
+    if (holder == nullptr || out_port == nullptr) {
+        return 1;
+    }
+    *out_port = std::move(holder->settings_port);
+    if (holder->settings_port.module_pin.handle != nullptr ||
+        holder->settings_port.apply) {
+        return 2;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_wait_dual_port_worker(
+    void* raw,
+    unsigned int timeout_ms,
+    int* exited_out) {
+    auto* holder = static_cast<DualPortHolder*>(raw);
+    if (holder == nullptr || holder->coordinator == nullptr ||
+        exited_out == nullptr) {
+        return 1;
+    }
+    *exited_out = holder->coordinator->wait_until_exited(timeout_ms) ? 1 : 0;
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_destroy_dual_port_holder(
+    void* raw) {
+    auto* holder = static_cast<DualPortHolder*>(raw);
+    if (holder == nullptr) {
+        return 1;
+    }
+    if (holder->timeline_port.module_pin.handle != nullptr ||
+        holder->timeline_port.publish || holder->timeline_port.observe ||
+        holder->settings_port.module_pin.handle != nullptr ||
+        holder->settings_port.apply) {
+        return 2;
+    }
+    delete holder;
     return 0;
 }

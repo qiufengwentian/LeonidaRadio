@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -150,8 +151,12 @@ struct HudApplyPort {
         leonidaradio::hud::HudScene& applied_scene)> apply;
 
     HudApplyPort() = default;
-    HudApplyPort(const HudApplyPort& other)
-        : module_pin(other.module_pin), apply(other.apply) {}
+    HudApplyPort(const HudApplyPort& other) {
+        if (!module_pin.retain_from(other.module_pin)) {
+            throw std::runtime_error("module pin retain failed");
+        }
+        apply = other.apply;
+    }
     HudApplyPort(HudApplyPort&& other) noexcept
         : module_pin(std::move(other.module_pin)), apply(std::move(other.apply)) {}
     HudApplyPort& operator=(const HudApplyPort& other) {
