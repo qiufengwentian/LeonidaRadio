@@ -23,8 +23,8 @@ using namespace leonidaradio::hud;
 int failures = 0;
 
 void check(bool condition, const char* expression, int line) {
-    std::fprintf(stderr, "CHECK failed at line %d: %s\r\n", line, expression);
     if (!condition) {
+        std::fprintf(stderr, "CHECK failed at line %d: %s\r\n", line, expression);
         ++failures;
     }
 }
@@ -353,19 +353,34 @@ void click(HWND window, const RECT& rect) {
 void test_resource_page_rects_and_list_requests() {
     std::mutex picker_mutex;
     std::vector<bool> picker_folders;
+    HWND picker_window = nullptr;
+    bool simulate_picker_focus_loss = true;
     std::vector<std::wstring> picked_paths = {
         L"C:\\custom\\packs",
         L"C:\\offline\\pack.zip",
         L""};
     leonidaradio::settings::detail::configure_ui_test_picker(
         [&](bool folder) -> std::wstring {
-            std::lock_guard lock(picker_mutex);
-            picker_folders.push_back(folder);
-            if (picked_paths.empty()) {
-                return {};
+            std::wstring path;
+            HWND window_to_deactivate = nullptr;
+            {
+                std::lock_guard lock(picker_mutex);
+                picker_folders.push_back(folder);
+                if (!picked_paths.empty()) {
+                    path = picked_paths.front();
+                    picked_paths.erase(picked_paths.begin());
+                }
+                if (folder && simulate_picker_focus_loss) {
+                    simulate_picker_focus_loss = false;
+                    window_to_deactivate = picker_window;
+                }
             }
-            const std::wstring path = picked_paths.front();
-            picked_paths.erase(picked_paths.begin());
+            if (window_to_deactivate != nullptr) {
+                (void)SendMessageW(
+                    window_to_deactivate, WM_ACTIVATE, WA_INACTIVE, 0);
+                (void)SendMessageW(
+                    window_to_deactivate, WM_KILLFOCUS, 0, 0);
+            }
             return path;
         });
     struct PickerGuard {
@@ -426,6 +441,10 @@ void test_resource_page_rects_and_list_requests() {
     CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
     const HWND window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
     CHECK(window != nullptr);
+    {
+        std::lock_guard lock(picker_mutex);
+        picker_window = window;
+    }
     open_settings_window(*controller);
     CHECK(controller->select_page(SettingsPage::resources));
     CHECK(wait_until(1500, [&]() {
@@ -461,6 +480,9 @@ void test_resource_page_rects_and_list_requests() {
                diag.resources.task.accepted_count == 1;
     }));
     const auto ready = controller->diagnostics();
+    CHECK(ready.resources.packs[0].locale == "zh-CN");
+    CHECK(ready.resources.packs[1].locale == "zh-CN");
+    CHECK(ready.resources.packs[0].path != ready.resources.packs[1].path);
     CHECK(ready.resources.packs[1].external_readonly);
     CHECK(!IsRectEmpty(&ready.resource_list_rect));
     {
@@ -487,6 +509,8 @@ void test_resource_page_rects_and_list_requests() {
         std::lock_guard lock(picker_mutex);
         return picker_folders.size() == 1 && picker_folders[0];
     }));
+    CHECK(controller->diagnostics().open);
+    CHECK(IsWindowVisible(window) != FALSE);
     CHECK(wait_for_request(1, ResourceRequestKind::select_directory,
                            L"C:\\custom\\packs", ""));
     click(window, rect_at(ready, 1));
@@ -517,6 +541,8 @@ void test_resource_page_rects_and_list_requests() {
         ready.resource_list_rect.right,
         ready.resource_list_rect.top + 120};
     click(window, second_row);
+    pump_messages(20);
+    click(window, rect_at(ready, 2));
     CHECK(wait_for_request(3, ResourceRequestKind::select_pack,
                            L"D:\\external\\zh-CN-v142", "zh-CN"));
     CHECK(wait_until(2000, [&]() {
@@ -529,11 +555,21 @@ void test_resource_page_rects_and_list_requests() {
         return !controller->diagnostics().resources.task.running;
     }));
     pump_messages(40);
+    const ResourceTaskSnapshot before_cancel =
+        controller->diagnostics().resources.task;
     click(window, rect_at(ready, 0));
     CHECK(wait_until(2000, [&]() {
         std::lock_guard lock(picker_mutex);
         return picker_folders.size() == 3 && picker_folders[2];
     }));
+    pump_messages(60);
+    const ResourceTaskSnapshot after_cancel =
+        controller->diagnostics().resources.task;
+    CHECK(after_cancel.accepted_count == before_cancel.accepted_count);
+    CHECK(after_cancel.completed_count == before_cancel.completed_count);
+    CHECK(after_cancel.duplicate_rejected_count ==
+          before_cancel.duplicate_rejected_count);
+    CHECK(after_cancel.stop_rejected_count == before_cancel.stop_rejected_count);
     {
         std::lock_guard lock(service_mutex);
         CHECK(requests.size() == baseline_requests.size() + 4);

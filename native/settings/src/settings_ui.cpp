@@ -240,35 +240,40 @@ std::wstring pick_windows_path(HWND window, bool folder) {
     const HRESULT com_result = CoInitializeEx(
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const bool owns_com = com_result == S_OK || com_result == S_FALSE;
-    if (!owns_com && com_result != RPC_E_CHANGED_MODE) {
+    if (!owns_com) {
         return {};
     }
     std::wstring selected;
-    ComPtr<IFileDialog> dialog;
-    if (SUCCEEDED(CoCreateInstance(
-            CLSID_FileOpenDialog,
-            nullptr,
-            CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(dialog.GetAddressOf())))) {
-        DWORD options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
-        if (folder) {
-            options |= FOS_PICKFOLDERS;
-        } else {
-            options |= FOS_FILEMUSTEXIST;
-            static constexpr COMDLG_FILTERSPEC filters[1] = {
-                {L"ZIP 压缩包 (*.zip)", L"*.zip"}};
-            (void)dialog->SetFileTypes(1, filters);
-            (void)dialog->SetDefaultExtension(L"zip");
-        }
-        if (SUCCEEDED(dialog->SetOptions(options)) &&
-            SUCCEEDED(dialog->Show(window))) {
-            ComPtr<IShellItem> item;
-            if (SUCCEEDED(dialog->GetResult(item.GetAddressOf()))) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) &&
-                    path != nullptr) {
-                    selected = path;
-                    CoTaskMemFree(path);
+    {
+        ComPtr<IFileDialog> dialog;
+        if (SUCCEEDED(CoCreateInstance(
+                CLSID_FileOpenDialog,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(dialog.GetAddressOf())))) {
+            DWORD options = 0;
+            if (SUCCEEDED(dialog->GetOptions(&options))) {
+                options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+                if (folder) {
+                    options |= FOS_PICKFOLDERS;
+                } else {
+                    options |= FOS_FILEMUSTEXIST;
+                    static constexpr COMDLG_FILTERSPEC filters[1] = {
+                        {L"ZIP 压缩包 (*.zip)", L"*.zip"}};
+                    (void)dialog->SetFileTypes(1, filters);
+                    (void)dialog->SetDefaultExtension(L"zip");
+                }
+                if (SUCCEEDED(dialog->SetOptions(options)) &&
+                    SUCCEEDED(dialog->Show(window))) {
+                    ComPtr<IShellItem> item;
+                    if (SUCCEEDED(dialog->GetResult(item.GetAddressOf()))) {
+                        PWSTR path = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) &&
+                            path != nullptr) {
+                            selected = path;
+                            CoTaskMemFree(path);
+                        }
+                    }
                 }
             }
         }
@@ -1009,6 +1014,20 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 return;
             }
             if (index == 0 || index == 1) {
+                bool previous_suppress_focus_loss = false;
+                {
+                    std::lock_guard lock(control.mutex);
+                    previous_suppress_focus_loss = control.suppress_focus_loss;
+                    control.suppress_focus_loss = true;
+                }
+                struct FocusLossRestore {
+                    SettingsControl& control;
+                    bool previous;
+                    ~FocusLossRestore() {
+                        std::lock_guard lock(control.mutex);
+                        control.suppress_focus_loss = previous;
+                    }
+                } focus_loss_restore{control, previous_suppress_focus_loss};
                 std::function<std::wstring(bool folder)> test_pick_path;
                 {
                     std::lock_guard lock(ui_test_picker_mutex());
