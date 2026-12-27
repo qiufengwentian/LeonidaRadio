@@ -2,6 +2,7 @@
 
 #include "leonidaradio/hud/overlay.hpp"
 #include "leonidaradio/hud/port_module_pin.hpp"
+#include "leonidaradio/settings/resource_service_port.hpp"
 
 #include <windows.h>
 
@@ -116,6 +117,7 @@ struct SettingsDiagnostics {
     std::string last_error;
     std::wstring status_text;
     HudApplyStatus hud_apply_status = HudApplyStatus::not_configured;
+    ResourceSnapshot resources;
     RECT panel_rect{};
     RECT spacing_track_rect{};
     std::array<RECT, 6> nav_rects{};
@@ -133,6 +135,8 @@ struct SettingsDiagnostics {
     RECT preview_meta_rect{};
     RECT preview_dot_rect{};
     RECT language_card_rect{};
+    RECT resource_list_rect{};
+    std::array<RECT, 4> resource_action_rects{};
     SettingsState state;
     leonidaradio::hud::HudScene hud_scene;
     leonidaradio::hud::OverlayError hud_start_error =
@@ -192,6 +196,8 @@ struct SettingsOptions {
     void* exit_observer_context = nullptr;
     // 非空时由现有 HUD 会话负责实际呈现；仅端口为空时控制器才启动独立测试宿主。
     HudApplyPort hud_port;
+    // 非空时由后续资源集成者提供扫描、导入与选择；缺省时资源页诚实提示不可用。
+    ResourceServicePort resource_port;
 };
 
 namespace detail {
@@ -224,6 +230,8 @@ public:
     [[nodiscard]] bool set_bilingual_order(BilingualOrder order) noexcept;
     [[nodiscard]] bool reset_page(SettingsPage page) noexcept;
     [[nodiscard]] bool reset_all() noexcept;
+    [[nodiscard]] bool request_resource(const ResourceRequest& request) noexcept;
+    [[nodiscard]] ResourceSnapshot resource_snapshot() const noexcept;
     void request_stop() noexcept;
     [[nodiscard]] bool wait_until_exited(std::uint32_t timeout_ms) noexcept;
 
