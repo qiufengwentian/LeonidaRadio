@@ -47,17 +47,39 @@ bool is_under_root(const std::filesystem::path& candidate,
     if (candidate.empty() || root.empty()) {
         return false;
     }
-    const std::wstring candidate_key = candidate.wstring();
-    const std::wstring root_key = root.wstring();
-    if (candidate_key.size() <= root_key.size() ||
-        candidate_key.compare(0, root_key.size(), root_key) != 0) {
+    std::error_code error;
+    const std::filesystem::path resolved_candidate =
+        std::filesystem::weakly_canonical(candidate, error);
+    if (error || resolved_candidate.empty()) {
         return false;
     }
-    const wchar_t separator = candidate_key[root_key.size()];
-    return separator == L'\\' || separator == L'/';
+    const std::filesystem::path resolved_root =
+        std::filesystem::weakly_canonical(root, error);
+    if (error || resolved_root.empty()) {
+        return false;
+    }
+    auto candidate_part = resolved_candidate.begin();
+    for (auto root_part = resolved_root.begin();
+         root_part != resolved_root.end(); ++root_part, ++candidate_part) {
+        if (candidate_part == resolved_candidate.end()) {
+            return false;
+        }
+        const std::wstring left = candidate_part->wstring();
+        const std::wstring right = root_part->wstring();
+        if (CompareStringOrdinal(
+                left.c_str(), static_cast<int>(left.size()),
+                right.c_str(), static_cast<int>(right.size()), TRUE) !=
+            CSTR_EQUAL) {
+            return false;
+        }
+    }
+    return candidate_part != resolved_candidate.end();
 }
 
-bool compute_sha256_file(const std::filesystem::path& path, std::string& hex_out) {
+bool compute_sha256_handle(HANDLE file, std::string& hex_out) {
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
     HANDLE algorithm = nullptr;
     if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
         algorithm == nullptr) {
@@ -70,15 +92,7 @@ bool compute_sha256_file(const std::filesystem::path& path, std::string& hex_out
         return false;
     }
 
-    HANDLE file = CreateFileW(
-        path.wstring().c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr);
-    bool ok = file != INVALID_HANDLE_VALUE;
+    bool ok = true;
     std::uint8_t buffer[65536];
     while (ok) {
         DWORD read_bytes = 0;
@@ -92,9 +106,6 @@ bool compute_sha256_file(const std::filesystem::path& path, std::string& hex_out
         if (BCryptHashData(hash, buffer, read_bytes, 0) != 0) {
             ok = false;
         }
-    }
-    if (file != INVALID_HANDLE_VALUE) {
-        CloseHandle(file);
     }
 
     std::uint8_t digest[32];
@@ -675,6 +686,114 @@ OfflinePackImportResult verify_existing_snapshot(
     return verified;
 }
 
+bool rebase_pack_paths(LanguagePackEntry& pack,
+                       const std::filesystem::path& old_language_directory,
+                       const std::filesystem::path& new_language_directory) {
+    for (LanguagePackResource& resource : pack.resources) {
+        const std::filesystem::path relative =
+            resource.path.lexically_relative(old_language_directory);
+        if (relative.empty() || relative.is_absolute() ||
+            relative.has_parent_path()) {
+            return false;
+        }
+        resource.path = new_language_directory / relative;
+    }
+    pack.path = new_language_directory;
+    return true;
+}
+
+bool files_have_equal_content(const std::filesystem::path& left_path,
+                              const std::filesystem::path& right_path) {
+    std::error_code error;
+    const std::uintmax_t left_size = std::filesystem::file_size(left_path, error);
+    if (error) {
+        return false;
+    }
+    const std::uintmax_t right_size =
+        std::filesystem::file_size(right_path, error);
+    if (error || left_size != right_size) {
+        return false;
+    }
+
+    ScopedFileHandle left;
+    ScopedFileHandle right;
+    left.handle = CreateFileW(
+        left_path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    right.handle = CreateFileW(
+        right_path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    std::string left_hash;
+    std::string right_hash;
+    return compute_sha256_handle(left.handle, left_hash) &&
+           compute_sha256_handle(right.handle, right_hash) &&
+           left_hash == right_hash;
+}
+
+struct LanguageFile {
+    std::string name;
+    std::filesystem::path path;
+};
+
+bool list_language_files(const std::filesystem::path& language_directory,
+                         std::vector<LanguageFile>& files,
+                         std::string& detail) {
+    files.clear();
+    std::error_code error;
+    for (std::filesystem::directory_iterator iterator(language_directory, error),
+         end;
+         !error && iterator != end; iterator.increment(error)) {
+        const auto& entry = *iterator;
+        std::error_code entry_error;
+        if (entry.is_symlink(entry_error) || entry_error ||
+            !entry.is_regular_file(entry_error) || entry_error) {
+            detail = "snapshot contains an unexpected or linked entry";
+            return false;
+        }
+        files.push_back(LanguageFile{path_to_utf8(entry.path().filename()),
+                                     entry.path()});
+    }
+    if (error) {
+        detail = "cannot inspect snapshot language directory";
+        return false;
+    }
+    std::sort(files.begin(), files.end(),
+              [](const LanguageFile& left, const LanguageFile& right) {
+                  return left.name < right.name;
+              });
+    return true;
+}
+
+bool snapshot_content_matches(
+    const std::filesystem::path& source_language_directory,
+    const std::filesystem::path& snapshot_language_directory,
+    std::string& detail) {
+    std::vector<LanguageFile> source_files;
+    std::vector<LanguageFile> snapshot_files;
+    if (!list_language_files(source_language_directory, source_files, detail) ||
+        !list_language_files(snapshot_language_directory, snapshot_files, detail)) {
+        return false;
+    }
+    if (source_files.size() != snapshot_files.size()) {
+        detail = "snapshot content disagrees with source ZIP: file set differs";
+        return false;
+    }
+    for (std::size_t index = 0; index < source_files.size(); ++index) {
+        if (source_files[index].name != snapshot_files[index].name) {
+            detail = "snapshot content disagrees with source ZIP at " +
+                     snapshot_files[index].name;
+            return false;
+        }
+        if (!files_have_equal_content(source_files[index].path,
+                                      snapshot_files[index].path)) {
+            detail = "snapshot content disagrees with source ZIP at " +
+                     source_files[index].name;
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& request) {
@@ -695,23 +814,35 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
         return fail(OfflinePackImportError::invalid_input, "ZIP path is not a regular file");
     }
 
-    OfflinePackImportResult result;
-    if (!compute_sha256_file(archive_path, result.archive_sha256)) {
-        return fail(OfflinePackImportError::install_failed, "cannot hash ZIP contents");
-    }
     const std::filesystem::path languages_root = managed_root / "languages";
     const std::filesystem::path snapshots_root = languages_root / "snapshots";
     const std::filesystem::path staging_root = languages_root / ".staging";
-    const std::filesystem::path snapshot_path = snapshots_root / result.archive_sha256;
-
-    const bool snapshot_present = std::filesystem::exists(snapshot_path, error);
-    if (error) {
-        return fail(OfflinePackImportError::install_failed,
-                    "cannot inspect managed snapshot target");
+    if (!is_under_root(languages_root, managed_root) ||
+        !is_under_root(snapshots_root, managed_root) ||
+        !is_under_root(staging_root, managed_root)) {
+        return fail(
+            OfflinePackImportError::invalid_input,
+            "managed resources path crosses a link or reparse point outside managed root");
     }
-    if (snapshot_present) {
-        return verify_existing_snapshot(snapshot_path, result.archive_sha256,
-                                        request.expected_by_resource);
+
+    ScopedFileHandle archive_file;
+    archive_file.handle = CreateFileW(
+        archive_path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (archive_file.handle == INVALID_HANDLE_VALUE) {
+        return fail(OfflinePackImportError::install_failed,
+                    "cannot open ZIP as a stable input");
+    }
+
+    OfflinePackImportResult result;
+    if (!compute_sha256_handle(archive_file.handle, result.archive_sha256)) {
+        return fail(OfflinePackImportError::install_failed, "cannot hash ZIP contents");
+    }
+    const std::filesystem::path snapshot_path = snapshots_root / result.archive_sha256;
+    if (!is_under_root(snapshot_path, managed_root)) {
+        return fail(
+            OfflinePackImportError::invalid_input,
+            "managed snapshot target crosses a link or reparse point outside managed root");
     }
 
     std::filesystem::create_directories(snapshots_root, error);
@@ -723,6 +854,12 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
     if (error) {
         return fail(OfflinePackImportError::install_failed,
                     "cannot create managed staging directory");
+    }
+    if (!is_under_root(snapshots_root, managed_root) ||
+        !is_under_root(staging_root, managed_root)) {
+        return fail(
+            OfflinePackImportError::invalid_input,
+            "managed directories cross a link or reparse point outside managed root");
     }
 
     std::filesystem::path staging_directory;
@@ -779,31 +916,64 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
         return cleanup(verification.error, verification.detail);
     }
 
+    const std::filesystem::path installed_language_directory =
+        snapshot_path / verification.manifest.locale;
+    LanguagePackEntry installed_pack = verification.pack;
+    if (!rebase_pack_paths(installed_pack, verification.pack.path,
+                           installed_language_directory)) {
+        return cleanup(OfflinePackImportError::install_failed,
+                       "cannot map verified resources to final snapshot");
+    }
+
+    const auto finish_with_existing = [&]() {
+        OfflinePackImportResult existing = verify_existing_snapshot(
+            snapshot_path, result.archive_sha256, request.expected_by_resource);
+        if (existing.error == OfflinePackImportError::none) {
+            std::string comparison_detail;
+            if (!snapshot_content_matches(verification.pack.path,
+                                          existing.pack.path,
+                                          comparison_detail)) {
+                existing = fail(
+                    OfflinePackImportError::snapshot_exists,
+                    "target snapshot exists and must not be overwritten or deleted: " +
+                        comparison_detail);
+            }
+        }
+        if (!is_under_root(staging_directory, staging_root) ||
+            !remove_tree(staging_directory)) {
+            return fail(OfflinePackImportError::cleanup_failed,
+                        "staging cleanup failed after verifying existing snapshot");
+        }
+        return existing;
+    };
+
+    std::error_code snapshot_error;
+    const bool snapshot_present =
+        std::filesystem::exists(snapshot_path, snapshot_error);
+    if (snapshot_error) {
+        return cleanup(OfflinePackImportError::install_failed,
+                       "cannot inspect managed snapshot target");
+    }
+    if (snapshot_present) {
+        return finish_with_existing();
+    }
+
     std::filesystem::rename(staging_directory, snapshot_path, error);
     if (error) {
         std::error_code target_error;
         const bool target_exists = std::filesystem::exists(snapshot_path, target_error);
         if (!target_error && target_exists) {
-            if (!is_under_root(staging_directory, staging_root) ||
-                !remove_tree(staging_directory)) {
-                return fail(OfflinePackImportError::cleanup_failed,
-                            "staging cleanup failed after concurrent install");
-            }
-            return verify_existing_snapshot(snapshot_path, result.archive_sha256,
-                                            request.expected_by_resource);
+            return finish_with_existing();
         }
         return cleanup(OfflinePackImportError::install_failed,
                        "atomic snapshot rename failed");
     }
 
-    const std::filesystem::path installed_language_directory =
-        snapshot_path / verification.manifest.locale;
     OfflinePackImportResult verified;
     verified.error = OfflinePackImportError::none;
     verified.archive_sha256 = std::move(result.archive_sha256);
     verified.snapshot_path = installed_language_directory;
-    verified.pack = std::move(verification.pack);
-    verified.pack.path = installed_language_directory;
+    verified.pack = std::move(installed_pack);
     verified.pack.active = false;
     verified.already_installed = false;
     return verified;

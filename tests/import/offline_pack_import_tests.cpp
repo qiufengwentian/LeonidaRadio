@@ -7,10 +7,12 @@
 
 #include <Windows.h>
 #include <bcrypt.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -227,6 +229,100 @@ void write_bytes(const std::filesystem::path& path, const std::string& bytes) {
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     expect(static_cast<bool>(output), "test fixture is written: " + path.string());
 }
+
+bool create_directory_junction(const std::filesystem::path& link,
+                               const std::filesystem::path& target) {
+    std::error_code error;
+    std::filesystem::create_directories(link.parent_path(), error);
+    if (error || !std::filesystem::create_directory(link, error) || error) {
+        return false;
+    }
+    const std::filesystem::path resolved_target =
+        std::filesystem::weakly_canonical(std::filesystem::absolute(target), error);
+    if (error || resolved_target.empty()) {
+        RemoveDirectoryW(link.c_str());
+        return false;
+    }
+
+    HANDLE directory = CreateFileW(
+        link.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) {
+        RemoveDirectoryW(link.c_str());
+        return false;
+    }
+
+    const std::wstring substitute = L"\\??\\" + resolved_target.wstring();
+    const std::wstring print = resolved_target.wstring();
+    const std::uint16_t substitute_length =
+        static_cast<std::uint16_t>(substitute.size() * sizeof(wchar_t));
+    const std::uint16_t print_length =
+        static_cast<std::uint16_t>(print.size() * sizeof(wchar_t));
+    const std::uint16_t print_offset =
+        static_cast<std::uint16_t>(substitute_length + sizeof(wchar_t));
+    const std::uint16_t data_length = static_cast<std::uint16_t>(
+        8 + substitute_length + sizeof(wchar_t) + print_length + sizeof(wchar_t));
+    std::vector<std::uint8_t> buffer(
+        static_cast<std::size_t>(8 + data_length), 0);
+    const auto put_u16 = [&buffer](std::size_t offset, std::uint16_t value) {
+        buffer[offset] = static_cast<std::uint8_t>(value & 0xff);
+        buffer[offset + 1] =
+            static_cast<std::uint8_t>((value >> 8) & 0xff);
+    };
+    const auto put_u32 = [&buffer](std::size_t offset, std::uint32_t value) {
+        for (int index = 0; index < 4; ++index) {
+            buffer[offset + index] =
+                static_cast<std::uint8_t>((value >> (index * 8)) & 0xff);
+        }
+    };
+    put_u32(0, IO_REPARSE_TAG_MOUNT_POINT);
+    put_u16(4, data_length);
+    put_u16(6, 0);
+    put_u16(8, 0);
+    put_u16(10, substitute_length);
+    put_u16(12, print_offset);
+    put_u16(14, print_length);
+    std::memcpy(buffer.data() + 16, substitute.data(), substitute_length);
+    std::memcpy(buffer.data() + 16 + print_offset, print.data(), print_length);
+
+    DWORD returned = 0;
+    const BOOL applied = DeviceIoControl(
+        directory, FSCTL_SET_REPARSE_POINT, buffer.data(),
+        static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
+    CloseHandle(directory);
+    if (applied == FALSE) {
+        RemoveDirectoryW(link.c_str());
+        return false;
+    }
+    return true;
+}
+
+class DirectoryJunctionGuard {
+public:
+    DirectoryJunctionGuard(std::filesystem::path link,
+                           const std::filesystem::path& target)
+        : link_(std::move(link)),
+          created_(create_directory_junction(link_, target)) {}
+
+    ~DirectoryJunctionGuard() {
+        if (created_) {
+            RemoveDirectoryW(link_.c_str());
+        }
+    }
+
+    DirectoryJunctionGuard(const DirectoryJunctionGuard&) = delete;
+    DirectoryJunctionGuard& operator=(const DirectoryJunctionGuard&) = delete;
+
+    [[nodiscard]] bool created() const {
+        return created_;
+    }
+
+private:
+    std::filesystem::path link_;
+    bool created_ = false;
+};
 
 void append_u16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
     bytes.push_back(static_cast<std::uint8_t>(value & 0xff));
@@ -452,6 +548,95 @@ void test_import_real_official_shape_and_query() {
                    query.cue->source_text == "You're listening to the night shift." &&
                    query.cue->translated_text == "Estás escuchando el turno nocturno.",
                "actual SubtitlePack query reads imported official demo translation");
+    }
+}
+
+void test_first_import_returns_final_queryable_resource_paths() {
+    const PackFixture fixture = make_fixture("final-resource-paths");
+    const OfflinePackImportRequest request{
+        fixture.zip_path, fixture.managed_root, demo_expected()};
+    const OfflinePackImportResult first =
+        leonidaradio::resources::import_offline_pack(request);
+    expect(first.error == OfflinePackImportError::none,
+           "first import for resource path test succeeds: " + first.detail);
+    if (first.error != OfflinePackImportError::none) {
+        return;
+    }
+
+    const std::filesystem::path snapshot_root =
+        fixture.managed_root / "languages" / "snapshots" /
+        first.archive_sha256;
+    expect(first.snapshot_path == snapshot_root / "es-419" &&
+               first.pack.path == snapshot_root / "es-419",
+           "first import pack paths point at the final snapshot");
+    expect(first.pack.resources.size() == 2,
+           "first import returns both resource paths");
+
+    const auto expected = demo_expected();
+    for (const auto& resource : first.pack.resources) {
+        const std::filesystem::path expected_path =
+            snapshot_root / "es-419" /
+            (resource.resource_id + ".sqlite");
+        expect(resource.path == expected_path,
+               "first import resource path is final for " +
+                   resource.resource_id + ": " + resource.path.string());
+        expect(std::filesystem::is_regular_file(resource.path),
+               "first import resource path exists for " +
+                   resource.resource_id);
+
+        const auto identity = expected.find(resource.resource_id);
+        expect(identity != expected.end(),
+               "resource identity exists for " + resource.resource_id);
+        if (identity == expected.end()) {
+            continue;
+        }
+        std::optional<SubtitlePack> subtitle;
+        expect(SubtitlePack::open(resource.path, identity->second, subtitle) ==
+                   ResourceError::none &&
+                   subtitle.has_value(),
+               "public SubtitlePack opens returned resource path for " +
+                   resource.resource_id);
+        if (!subtitle.has_value()) {
+            continue;
+        }
+        QueryResult query;
+        if (resource.resource_id == "radio") {
+            expect(subtitle->query_by_cue_id(
+                       "fictional_demo_radio_01", "demo_radio_01_c001",
+                       query) == ResourceError::none &&
+                       query.ok() && !query.cue->translated_text.empty(),
+                   "public query succeeds from returned radio resource path");
+        } else if (resource.resource_id == "music") {
+            expect(subtitle->query_by_cue_id(
+                       "fictional_demo_music_01", "demo_music_01_c001",
+                       query) == ResourceError::none &&
+                       query.ok() && !query.cue->translated_text.empty(),
+                   "public query succeeds from returned music resource path");
+        }
+    }
+
+    const OfflinePackImportResult repeated =
+        leonidaradio::resources::import_offline_pack(request);
+    expect(repeated.error == OfflinePackImportError::none &&
+               repeated.already_installed,
+           "repeated import for resource path test succeeds: " +
+               repeated.detail);
+    expect(repeated.snapshot_path == first.snapshot_path &&
+               repeated.pack.path == first.pack.path,
+           "first and repeated imports return identical pack paths");
+    expect(repeated.pack.resources.size() ==
+               first.pack.resources.size(),
+           "first and repeated imports return the same resource count");
+    for (std::size_t index = 0;
+         index < std::min<std::size_t>(first.pack.resources.size(),
+                                       repeated.pack.resources.size());
+         ++index) {
+        expect(repeated.pack.resources[index].resource_id ==
+                   first.pack.resources[index].resource_id &&
+                   repeated.pack.resources[index].path ==
+                       first.pack.resources[index].path,
+               "first and repeated imports return identical resource path " +
+                   first.pack.resources[index].resource_id);
     }
 }
 
@@ -833,6 +1018,54 @@ void test_existing_bad_snapshots_are_preserved() {
            "snapshot protection checks do not modify source ZIP");
 }
 
+void test_junction_paths_are_rejected_without_touching_outside() {
+    struct JunctionCase {
+        std::string name;
+        std::filesystem::path relative_link;
+    };
+    const std::array<JunctionCase, 3> cases{{
+        {"languages", std::filesystem::path("languages")},
+        {"staging", std::filesystem::path("languages") / ".staging"},
+        {"snapshots", std::filesystem::path("languages") / "snapshots"},
+    }};
+
+    for (const JunctionCase& test_case : cases) {
+        const PackFixture fixture =
+            make_fixture("junction-" + test_case.name);
+        if (test_case.name != "languages") {
+            std::filesystem::create_directories(
+                fixture.managed_root / "languages");
+        }
+        const std::filesystem::path outside = fixture.root / "outside";
+        write_bytes(outside / "unknown.txt", "outside content must survive");
+        const std::filesystem::path link =
+            fixture.managed_root / test_case.relative_link;
+        DirectoryJunctionGuard junction(link, outside);
+        expect(junction.created(),
+               "junction fixture is created for " + test_case.name);
+        if (!junction.created()) {
+            continue;
+        }
+        const TreeSnapshot outside_before = capture_tree(outside);
+
+        const OfflinePackImportResult result =
+            leonidaradio::resources::import_offline_pack(
+                OfflinePackImportRequest{fixture.zip_path,
+                                         fixture.managed_root,
+                                         demo_expected()});
+        expect(result.error == OfflinePackImportError::invalid_input,
+               "junction in managed " + test_case.name +
+                   " path is rejected before writes: " + result.detail);
+        expect(capture_tree(outside) == outside_before,
+               "junction in managed " + test_case.name +
+                   " path leaves outside tree unchanged");
+        expect(read_bytes(outside / "unknown.txt") ==
+                   "outside content must survive",
+               "junction refusal preserves unknown outside content for " +
+                   test_case.name);
+    }
+}
+
 void test_thread_concurrency_converges() {
     constexpr std::size_t kThreads = 8;
     constexpr std::size_t kPaddingBytes = 4 * 1024 * 1024;
@@ -1049,6 +1282,91 @@ void test_process_concurrency_converges() {
            "concurrent process imports leave source ZIP unchanged");
 }
 
+void test_source_replacement_during_import_keeps_digest_and_content_stable() {
+    constexpr std::size_t kPaddingBytes = 32 * 1024 * 1024;
+    const PackFixture fixture =
+        make_fixture("stable-source", "es-419", false, kPaddingBytes);
+    const std::string manifest_a = demo_manifest("es-419");
+    std::string manifest_b = manifest_a;
+    const std::string old_time = "2026-12-27T00:00:00Z";
+    const std::string new_time = "2099-12-31T23:59:59Z";
+    const std::size_t time_position = manifest_b.find(old_time);
+    expect(time_position != std::string::npos,
+           "stable source fixture contains replaceable manifest timestamp");
+    if (time_position == std::string::npos) {
+        return;
+    }
+    manifest_b.replace(time_position, old_time.size(), new_time);
+
+    const std::string zip_a = fixture.build_zip(
+        {{"es-419/pack.json", manifest_a},
+         {"es-419/radio.sqlite", fixture.radio_bytes}},
+        false);
+    const std::string zip_b = fixture.build_zip(
+        {{"es-419/pack.json", manifest_b},
+         {"es-419/radio.sqlite", fixture.radio_bytes}},
+        false);
+    expect(zip_a.size() == zip_b.size() && zip_a != zip_b,
+           "stable source A/B archives have equal size and distinct content");
+
+    write_bytes(fixture.zip_path, zip_a);
+    const std::string hash_a = sha256_file(fixture.zip_path);
+    write_bytes(fixture.zip_path, zip_b);
+    const std::string hash_b = sha256_file(fixture.zip_path);
+    write_bytes(fixture.zip_path, zip_a);
+    const std::filesystem::path replacement_path =
+        fixture.root / "replacement.zip";
+    write_bytes(replacement_path, zip_b);
+    expect(hash_a.size() == 64 && hash_b.size() == 64 &&
+               hash_a != hash_b,
+           "stable source A/B archives have distinct SHA-256 digests");
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> import_done{false};
+    OfflinePackImportResult result;
+    std::thread import_thread([&]() {
+        started.store(true, std::memory_order_release);
+        result = leonidaradio::resources::import_offline_pack(
+            OfflinePackImportRequest{fixture.zip_path,
+                                     fixture.managed_root,
+                                     demo_expected()});
+        import_done.store(true, std::memory_order_release);
+    });
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    Sleep(2);
+
+    bool replaced = false;
+    while (!import_done.load(std::memory_order_acquire)) {
+        if (MoveFileExW(replacement_path.c_str(), fixture.zip_path.c_str(),
+                        MOVEFILE_REPLACE_EXISTING) != FALSE) {
+            replaced = true;
+            break;
+        }
+        SwitchToThread();
+    }
+    import_thread.join();
+
+    expect(result.error == OfflinePackImportError::none,
+           "source replacement test import either completes from one stable "
+           "input: " + result.detail);
+    if (result.error != OfflinePackImportError::none) {
+        return;
+    }
+    expect(result.archive_sha256 == hash_a ||
+               result.archive_sha256 == hash_b,
+           "returned digest belongs to one of the two source candidates");
+    const std::string expected_manifest =
+        result.archive_sha256 == hash_a ? manifest_a : manifest_b;
+    const std::string actual_manifest =
+        read_bytes(result.snapshot_path / "pack.json");
+    expect(actual_manifest == expected_manifest,
+           std::string("snapshot content matches returned source digest "
+                       "(replacement ") +
+               (replaced ? "completed" : "was blocked") + ")");
+}
+
 std::optional<std::string> env_text(const char* name) {
     const char* value = std::getenv(name);
     if (value == nullptr || *value == '\0') {
@@ -1080,6 +1398,81 @@ void test_repeated_import_is_idempotent() {
            "repeated import adds no snapshot and leaves no staging");
     expect(read_bytes(first.snapshot_path / "radio.sqlite") == radio_before,
            "repeated import does not rewrite snapshot bytes");
+}
+
+void test_repeated_import_rejects_changed_snapshot_content() {
+    const PackFixture fixture = make_fixture("tampered-repeat");
+    const OfflinePackImportRequest request{
+        fixture.zip_path, fixture.managed_root, demo_expected()};
+    const OfflinePackImportResult first =
+        leonidaradio::resources::import_offline_pack(request);
+    expect(first.error == OfflinePackImportError::none &&
+               !first.already_installed,
+           "seed import for changed snapshot test succeeds: " + first.detail);
+    if (first.error != OfflinePackImportError::none) {
+        return;
+    }
+    const std::filesystem::path snapshot_root =
+        first.snapshot_path.parent_path();
+    const std::filesystem::path manifest_path =
+        first.snapshot_path / "pack.json";
+    std::string tampered = read_bytes(manifest_path);
+    const std::string old_time = "2026-12-27T00:00:00Z";
+    const std::string new_time = "2099-12-31T23:59:59Z";
+    const std::size_t time_position = tampered.find(old_time);
+    expect(time_position != std::string::npos,
+           "seed manifest contains mutable timestamp fixture");
+    if (time_position != std::string::npos) {
+        tampered.replace(time_position, old_time.size(), new_time);
+    }
+    write_bytes(manifest_path, tampered);
+    const TreeSnapshot tampered_before = capture_tree(snapshot_root);
+
+    const OfflinePackImportResult repeated =
+        leonidaradio::resources::import_offline_pack(request);
+    expect(repeated.error == OfflinePackImportError::snapshot_exists,
+           "existing snapshot with changed valid manifest is rejected: " +
+               repeated.detail);
+    expect(!repeated.already_installed,
+           "changed snapshot is not reported as already installed");
+    expect(repeated.detail.find("pack.json") != std::string::npos,
+           "changed snapshot refusal identifies changed pack.json: " +
+               repeated.detail);
+    expect(capture_tree(snapshot_root) == tampered_before,
+           "changed snapshot content is preserved byte-for-byte");
+    expect(count_snapshots(fixture.managed_root) == 1 &&
+               list_staging(fixture.managed_root).empty(),
+           "changed snapshot refusal creates no replacement or staging");
+
+    const PackFixture unknown_fixture = make_fixture("unknown-repeat");
+    const OfflinePackImportRequest unknown_request{
+        unknown_fixture.zip_path, unknown_fixture.managed_root,
+        demo_expected()};
+    const OfflinePackImportResult unknown_seed =
+        leonidaradio::resources::import_offline_pack(unknown_request);
+    expect(unknown_seed.error == OfflinePackImportError::none,
+           "seed import for unknown snapshot content succeeds: " +
+               unknown_seed.detail);
+    if (unknown_seed.error != OfflinePackImportError::none) {
+        return;
+    }
+    const std::filesystem::path unknown_root =
+        unknown_seed.snapshot_path.parent_path();
+    write_bytes(unknown_seed.snapshot_path / "unknown.bin",
+                "must be preserved");
+    const TreeSnapshot unknown_before = capture_tree(unknown_root);
+    const OfflinePackImportResult unknown_repeated =
+        leonidaradio::resources::import_offline_pack(unknown_request);
+    expect(unknown_repeated.error == OfflinePackImportError::snapshot_exists,
+           "existing snapshot with unknown content is rejected: " +
+               unknown_repeated.detail);
+    expect(unknown_repeated.detail.find("unknown.bin") != std::string::npos,
+           "unknown snapshot refusal identifies unexpected content: " +
+               unknown_repeated.detail);
+    expect(capture_tree(unknown_root) == unknown_before,
+           "unknown snapshot content is preserved byte-for-byte");
+    expect(list_staging(unknown_fixture.managed_root).empty(),
+           "unknown snapshot refusal cleans only its own staging");
 }
 
 bool read_json_file(const std::filesystem::path& path,
@@ -1299,15 +1692,19 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     test_import_real_official_shape_and_query();
+    test_first_import_returns_final_queryable_resource_paths();
     test_repeated_import_is_idempotent();
+    test_repeated_import_rejects_changed_snapshot_content();
     test_partial_import_and_query();
     test_chinese_paths_and_no_cwd_dependency();
     test_failure_cleanup_preserves_other_staging();
     test_manifest_only_pack_is_rejected_before_install();
     test_corrupt_archives_and_databases_fail_without_install();
     test_existing_bad_snapshots_are_preserved();
+    test_junction_paths_are_rejected_without_touching_outside();
     test_thread_concurrency_converges();
     test_process_concurrency_converges();
+    test_source_replacement_during_import_keeps_digest_and_content_stable();
     test_real_upstream_v142_zip_read_only();
     if (failures == 0) {
         if (!remove_owned_run_root()) {
