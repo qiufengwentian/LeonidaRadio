@@ -164,12 +164,29 @@ bool same_settings_state(
            left.bilingual_order == right.bilingual_order;
 }
 
-struct CallbackReleaseSignal {
+// Owns the loader reference that keeps the module mapped while callback
+// copies exist, plus the shared release event. The destructor drops the
+// module pin first and only then sets the event, so any waiter that observes
+// the event can treat the module reference and all callback copies as gone.
+struct CallbackReleaseGate {
     HANDLE released = nullptr;
 
-    ~CallbackReleaseSignal() noexcept {
+    ~CallbackReleaseGate() noexcept {
         if (released != nullptr) {
-            SetEvent(released);
+            CloseHandle(released);
+            released = nullptr;
+        }
+    }
+};
+
+struct CallbackReleaseSignal {
+    std::shared_ptr<CallbackReleaseGate> gate;
+    hud::detail::PortModulePin module_pin;
+
+    ~CallbackReleaseSignal() noexcept {
+        module_pin.release_handle();
+        if (gate != nullptr && gate->released != nullptr) {
+            SetEvent(gate->released);
         }
     }
 };
@@ -212,7 +229,7 @@ struct HudPresentationCoordinator::Impl {
     std::shared_ptr<settings::SettingsController> settings_controller;
     std::shared_ptr<LanguageResourceService> resource_service;
     std::shared_ptr<CallbackReleaseSignal> resource_callback_owner;
-    HANDLE resource_callbacks_released = nullptr;
+    std::shared_ptr<CallbackReleaseGate> callback_gate;
     CoordinatorDiagnostics diagnostics;
     hud::HudScene current_scene;
     hud::HudScene published_scene;
@@ -239,10 +256,6 @@ struct HudPresentationCoordinator::Impl {
             worker_thread.exchange(nullptr, std::memory_order_acq_rel);
         if (thread != nullptr) {
             CloseHandle(thread);
-        }
-        if (resource_callbacks_released != nullptr) {
-            CloseHandle(resource_callbacks_released);
-            resource_callbacks_released = nullptr;
         }
     }
 
@@ -507,11 +520,13 @@ struct HudPresentationCoordinator::Impl {
         std::shared_ptr<settings::SettingsController> settings;
         std::shared_ptr<LanguageResourceService> service;
         std::shared_ptr<CallbackReleaseSignal> callback_owner;
+        std::shared_ptr<CallbackReleaseGate> gate;
         {
             std::lock_guard lock(mutex);
             settings = std::move(settings_controller);
             service = std::move(resource_service);
             callback_owner = std::move(resource_callback_owner);
+            gate = std::move(callback_gate);
             diagnostics.settings_active = false;
         }
         if (settings != nullptr) {
@@ -531,12 +546,13 @@ struct HudPresentationCoordinator::Impl {
         const bool wait_for_callbacks = callback_owner != nullptr;
         settings.reset();
         callback_owner.reset();
-        if (wait_for_callbacks && resource_callbacks_released != nullptr) {
-            // The wrapper signal is released only after every copied
-            // ResourceServicePort function has been destroyed. The module pin
-            // held by those callbacks must not be released before this event.
-            WaitForSingleObject(resource_callbacks_released, INFINITE);
+        if (wait_for_callbacks && gate != nullptr && gate->released != nullptr) {
+            // The shared signal releases the module pin before it sets this
+            // event. Waiting here therefore proves every copied callback is
+            // gone and the DLL reference is already dropped.
+            WaitForSingleObject(gate->released, INFINITE);
         }
+        gate.reset();
         {
             std::lock_guard lock(mutex);
             resource_service.reset();
@@ -574,7 +590,10 @@ struct HudPresentationCoordinator::Impl {
         settings::ResourceServicePort port,
         const std::shared_ptr<CallbackReleaseSignal>& signal) {
         settings::ResourceServicePort guarded;
-        guarded.module_pin = std::move(port.module_pin);
+        // Every callback copy keeps the shared signal alive; the signal in
+        // turn owns the loader pin, so the pin outlives the callbacks and is
+        // released before the release event is signaled.
+        signal->module_pin = std::move(port.module_pin);
         if (port.submit) {
             auto submit = std::move(port.submit);
             guarded.submit = [signal, submit = std::move(submit)](
@@ -638,16 +657,20 @@ struct HudPresentationCoordinator::Impl {
                 return false;
             }
 
-            const HANDLE released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (released == nullptr) {
+            auto gate = std::make_shared<CallbackReleaseGate>();
+            gate->released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (gate->released == nullptr) {
                 record_start_failure("resource callback release event failed");
                 emit_log(
                     "event=settings result=failed reason=start_failed");
                 return false;
             }
-            resource_callbacks_released = released;
+            {
+                std::lock_guard lock(mutex);
+                callback_gate = gate;
+            }
             auto signal = std::make_shared<CallbackReleaseSignal>();
-            signal->released = released;
+            signal->gate = gate;
             settings::ResourceServicePort resource_port;
             try {
                 resource_port = wrap_resource_callbacks(
@@ -963,6 +986,7 @@ bool HudPresentationCoordinator::start(
             impl->production_resources = false;
             impl->resource_service.reset();
             impl->resource_callback_owner.reset();
+            impl->callback_gate.reset();
             impl->timeline_scene = {};
             impl->exited = false;
         }
@@ -1077,6 +1101,7 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->overlay.reset();
             impl->resource_service.reset();
             impl->resource_callback_owner.reset();
+            impl->callback_gate.reset();
             impl->worker_module = nullptr;
             impl->production_resources = false;
             impl->starting = false;
