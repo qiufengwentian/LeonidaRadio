@@ -1,0 +1,81 @@
+cmake_minimum_required(VERSION 3.24)
+
+set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
+
+project(leonidaradio_language_resource_service_tests LANGUAGES C CXX)
+
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+set(SERVICE_WORKTREE_ROOT "${REPO_ROOT}/.worktrees/issue-13-runtime-service")
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
+set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
+set(CMAKE_C_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
+if(MSVC)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /Z7")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Z7")
+endif()
+set(LEONIDARADIO_RESOURCES_INCLUDE "${SERVICE_WORKTREE_ROOT}/native/resources/include")
+
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+add_subdirectory("${SERVICE_WORKTREE_ROOT}/native/resources" leonidaradio_resources)
+target_include_directories(leonidaradio_resources PUBLIC "${LEONIDARADIO_RESOURCES_INCLUDE}")
+
+add_library(leonidaradio_language_resource_service STATIC
+    "${SERVICE_WORKTREE_ROOT}/src/runtime/language_resource_service.cpp"
+)
+target_include_directories(leonidaradio_language_resource_service PUBLIC
+    "${SERVICE_WORKTREE_ROOT}/src"
+    "${SERVICE_WORKTREE_ROOT}/src/runtime"
+    "${REPO_ROOT}/.worktrees/issue-13-settings/native/settings/include"
+    "${SERVICE_WORKTREE_ROOT}/native/hud/include"
+    "${LEONIDARADIO_RESOURCES_INCLUDE}"
+)
+target_compile_features(leonidaradio_language_resource_service PUBLIC cxx_std_20)
+target_compile_definitions(leonidaradio_language_resource_service PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
+)
+target_link_libraries(leonidaradio_language_resource_service PUBLIC
+    leonidaradio_resources
+    bcrypt
+)
+if(MSVC)
+    target_compile_options(leonidaradio_language_resource_service PRIVATE /W4 /WX /utf-8)
+endif()
+
+add_executable(leonidaradio_language_resource_service_tests
+    "${SERVICE_WORKTREE_ROOT}/tests/language_resource_service_tests.cpp"
+)
+add_library(leonidaradio_service_fixture_dll SHARED
+    "${CMAKE_CURRENT_SOURCE_DIR}/service_fixture_dll.cpp"
+)
+set_target_properties(leonidaradio_service_fixture_dll PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixture"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixture/lib"
+)
+target_compile_options(leonidaradio_service_fixture_dll PRIVATE /W4 /WX /utf-8)
+add_dependencies(leonidaradio_language_resource_service_tests leonidaradio_service_fixture_dll)
+set_target_properties(leonidaradio_language_resource_service_tests PROPERTIES
+    OUTPUT_NAME "leonidaradio_language_resource_service_tests"
+)
+target_link_libraries(leonidaradio_language_resource_service_tests PRIVATE
+    leonidaradio_language_resource_service
+)
+target_compile_definitions(leonidaradio_language_resource_service_tests PRIVATE
+    LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR="${SERVICE_WORKTREE_ROOT}"
+    LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT="${REPO_ROOT}"
+    LEONIDARADIO_RUNTIME_SERVICE_WORKTREE_ROOT="${SERVICE_WORKTREE_ROOT}"
+    LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/service-output"
+    LEONIDARADIO_RUNTIME_SERVICE_FIXTURE_DLL="$<TARGET_FILE:leonidaradio_service_fixture_dll>"
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+)
+if(MSVC)
+    target_compile_options(leonidaradio_language_resource_service_tests PRIVATE /W4 /WX /utf-8)
+endif()
+
+enable_testing()
+add_test(NAME leonidaradio_language_resource_service_tests
+         COMMAND leonidaradio_language_resource_service_tests)
+set_tests_properties(leonidaradio_language_resource_service_tests PROPERTIES
+    ENVIRONMENT "LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT=${REPO_ROOT};LEONIDARADIO_RUNTIME_SERVICE_WORKTREE_ROOT=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/service-output")
