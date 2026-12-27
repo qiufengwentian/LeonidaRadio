@@ -79,6 +79,25 @@ std::map<std::string, ExpectedIdentity> valid_expected() {
     };
 }
 
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const std::filesystem::path& directory)
+        : original_(std::filesystem::current_path()) {
+        std::filesystem::current_path(directory);
+    }
+
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+    ~ScopedCurrentPath() {
+        std::error_code error;
+        std::filesystem::current_path(original_, error);
+    }
+
+private:
+    std::filesystem::path original_;
+};
+
 void test_associate_select_and_real_query() {
     const std::filesystem::path companion = test_output() / "slice-companion";
     const std::filesystem::path external = test_output() / "slice-external";
@@ -349,6 +368,176 @@ void test_utf8_paths_round_trip_through_companion_state() {
            "restored UTF-8 path serves real subtitle queries");
 }
 
+void test_relative_paths_survive_cwd_changes_and_restart() {
+    const std::filesystem::path base = test_output() / "relative-path-cwd";
+    const std::filesystem::path work = base / "work";
+    const std::filesystem::path elsewhere = base / "elsewhere" / "nested";
+    const std::filesystem::path pack = work / "pack";
+    const std::filesystem::path second = base / "second-pack";
+    const std::filesystem::path companion = base / "companion";
+    std::filesystem::remove_all(base);
+    prepare_external_directory(pack);
+    prepare_external_directory(second);
+    std::filesystem::create_directories(elsewhere);
+    const std::filesystem::path original_cwd = std::filesystem::current_path();
+
+    {
+        ScopedCurrentPath cwd(work);
+        LanguagePackManager manager("../companion", valid_expected());
+        expect(manager.associate_directory("pack") == ManagerError::none,
+               "relative external directory is associated");
+        const std::string state_before =
+            read_file(companion / "language_pack_state.json");
+        expect(manager.associate_directory("pack") == ManagerError::none &&
+                   manager.snapshot().packs.size() == 1 &&
+                   read_file(companion / "language_pack_state.json") == state_before,
+               "repeated public association is idempotent without rewriting state");
+        expect(manager.select_pack("pack") == ManagerError::none,
+               "relative associated pack can be selected");
+
+        std::filesystem::current_path(elsewhere);
+        expect(manager.associate_directory(second) == ManagerError::none &&
+                   manager.snapshot().packs.size() == 2,
+               "relative companion keeps its construction-time identity after CWD change");
+    }
+    expect(std::filesystem::current_path() == original_cwd,
+           "relative path regression restores the process working directory");
+
+    const std::filesystem::path canonical_pack = std::filesystem::canonical(pack);
+    const std::filesystem::path canonical_second = std::filesystem::canonical(second);
+    LanguagePackManager restored(companion, valid_expected());
+    const ManagerSnapshot view = restored.snapshot();
+    const bool has_pack = std::any_of(
+        view.packs.begin(), view.packs.end(),
+        [&](const auto& entry) { return entry.path == canonical_pack; });
+    const bool has_second = std::any_of(
+        view.packs.begin(), view.packs.end(),
+        [&](const auto& entry) { return entry.path == canonical_second; });
+    expect(view.packs.size() == 2 && has_pack && has_second,
+           "restart after CWD change restores both previously relative associations");
+    expect(view.selected_path.has_value() && *view.selected_path == canonical_pack,
+           "restart after CWD change preserves the selected pack");
+
+    QueryResult result;
+    expect(restored.query_at_time(
+               "radio", "fictional_demo_radio_01", 1.0, result) ==
+               ManagerError::none &&
+               result.ok() &&
+               result.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "pack associated by a relative path remains queryable after restart");
+}
+
+#ifdef _WIN32
+void test_concurrent_case_alias_companion_commit_domain() {
+    const std::filesystem::path root = test_output() / "case-alias-companion";
+    const std::filesystem::path first = root / "first-pack";
+    const std::filesystem::path second = root / "second-pack";
+    std::filesystem::remove_all(root);
+    prepare_external_directory(first);
+    prepare_external_directory(second);
+
+    constexpr std::size_t kAssociationRounds = 40;
+    std::size_t association_failures = 0;
+    for (std::size_t round = 0; round < kAssociationRounds; ++round) {
+        const std::string suffix = std::to_string(round);
+        const std::filesystem::path upper = root / ("CaseCompanion" + suffix);
+        const std::filesystem::path lower = root / ("casecompanion" + suffix);
+        LanguagePackManager upper_manager(upper, valid_expected());
+        LanguagePackManager lower_manager(lower, valid_expected());
+        ManagerError upper_error = ManagerError::none;
+        ManagerError lower_error = ManagerError::none;
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        std::thread upper_thread([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            upper_error = upper_manager.associate_directory(first);
+        });
+        std::thread lower_thread([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            lower_error = lower_manager.associate_directory(second);
+        });
+        while (ready.load(std::memory_order_acquire) != 2) {
+            std::this_thread::yield();
+        }
+        start.store(true, std::memory_order_release);
+        upper_thread.join();
+        lower_thread.join();
+
+        LanguagePackManager restored(upper, valid_expected());
+        const std::size_t restored_packs = restored.snapshot().packs.size();
+        if (upper_error != ManagerError::none ||
+            lower_error != ManagerError::none || restored_packs != 2) {
+            ++association_failures;
+            if (association_failures <= 5) {
+                std::cerr << "CASE ALIAS round=" << round
+                          << " upper_error=" << static_cast<int>(upper_error)
+                          << " lower_error=" << static_cast<int>(lower_error)
+                          << " restored_packs=" << restored_packs << '\n';
+            }
+        }
+    }
+    expect(association_failures == 0,
+           "case-alias companion paths share one commit lock before directory creation");
+
+    if (association_failures == 0) {
+        const std::string suffix = std::to_string(kAssociationRounds - 1);
+        const std::filesystem::path upper = root / ("CaseCompanion" + suffix);
+        const std::filesystem::path lower = root / ("casecompanion" + suffix);
+        LanguagePackManager upper_manager(upper, valid_expected());
+        LanguagePackManager lower_manager(lower, valid_expected());
+        std::size_t selection_failures = 0;
+        for (std::size_t round = 0; round < 40; ++round) {
+            ManagerError upper_error = ManagerError::none;
+            ManagerError lower_error = ManagerError::none;
+            std::atomic<int> ready{0};
+            std::atomic<bool> start{false};
+            const std::filesystem::path& upper_target =
+                round % 2 == 0 ? first : second;
+            const std::filesystem::path& lower_target =
+                round % 2 == 0 ? second : first;
+            std::thread upper_thread([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                upper_error = upper_manager.select_pack(upper_target);
+            });
+            std::thread lower_thread([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                lower_error = lower_manager.select_pack(lower_target);
+            });
+            while (ready.load(std::memory_order_acquire) != 2) {
+                std::this_thread::yield();
+            }
+            start.store(true, std::memory_order_release);
+            upper_thread.join();
+            lower_thread.join();
+            if (upper_error != ManagerError::none ||
+                lower_error != ManagerError::none) {
+                ++selection_failures;
+            }
+        }
+        LanguagePackManager restored(upper, valid_expected());
+        const ManagerSnapshot view = restored.snapshot();
+        expect(selection_failures == 0,
+               "case-alias companion paths share one commit lock after directory creation");
+        expect(view.packs.size() == 2 && view.selected_path.has_value() &&
+                   (*view.selected_path == std::filesystem::canonical(first) ||
+                    *view.selected_path == std::filesystem::canonical(second)),
+               "case-alias concurrent commits retain both packs and one valid selection");
+    }
+}
+#endif
+
 void test_multiple_instances_merge_state_and_concurrent_selection() {
     const std::filesystem::path companion = test_output() / "multi-instance-companion";
     const std::filesystem::path first = test_output() / "multi-instance-first";
@@ -503,6 +692,10 @@ int main() {
     test_unassociate_external_directory_only_writes_companion_state();
     test_partial_pack_selects_existing_resources_and_missing_resource_is_unavailable();
     test_utf8_paths_round_trip_through_companion_state();
+    test_relative_paths_survive_cwd_changes_and_restart();
+#ifdef _WIN32
+    test_concurrent_case_alias_companion_commit_domain();
+#endif
     test_multiple_instances_merge_state_and_concurrent_selection();
     test_concurrent_retry_and_crash_temp_state_never_become_selection();
     if (failures != 0) {

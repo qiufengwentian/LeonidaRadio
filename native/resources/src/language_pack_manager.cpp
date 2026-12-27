@@ -329,15 +329,18 @@ bool commit_state(
 }
 
 std::filesystem::path canonical_key(const std::filesystem::path& path) {
-    std::error_code error;
-    const std::filesystem::path absolute =
-        std::filesystem::absolute(path, error).lexically_normal();
-    if (error) {
-        return absolute;
+    if (path.empty()) {
+        return {};
     }
+    std::error_code error;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, error);
+    if (error) {
+        return path.lexically_normal();
+    }
+    const std::filesystem::path normalized_absolute = absolute.lexically_normal();
     const std::filesystem::path canonical =
-        std::filesystem::weakly_canonical(absolute, error).lexically_normal();
-    return error ? absolute.lexically_normal() : canonical;
+        std::filesystem::weakly_canonical(normalized_absolute, error);
+    return error ? normalized_absolute : canonical.lexically_normal();
 }
 
 bool same_path_component(
@@ -383,11 +386,36 @@ bool is_inside(const std::filesystem::path& path, const std::filesystem::path& r
     return candidate_part != candidate.end();
 }
 
+#ifdef _WIN32
+std::wstring fold_windows_path_case(std::wstring_view text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int source_length = static_cast<int>(text.size());
+    const int required = LCMapStringEx(
+        LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.data(), source_length,
+        nullptr, 0, nullptr, nullptr, 0);
+    if (required <= 0) {
+        return std::wstring(text);
+    }
+    std::wstring folded(static_cast<std::size_t>(required), L'\0');
+    const int mapped = LCMapStringEx(
+        LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.data(), source_length,
+        folded.data(), required, nullptr, nullptr, 0);
+    if (mapped <= 0) {
+        return std::wstring(text);
+    }
+    folded.resize(static_cast<std::size_t>(mapped));
+    return folded;
+}
+#endif
+
 class CompanionCommitLock {
 public:
     explicit CompanionCommitLock(const std::filesystem::path& companion_directory) {
 #ifdef _WIN32
-        const std::wstring key = canonical_key(companion_directory).native();
+        const std::wstring key =
+            fold_windows_path_case(canonical_key(companion_directory).native());
         std::uint64_t hash = 14695981039346656037ULL;
         for (const wchar_t character : key) {
             hash ^= static_cast<std::uint16_t>(character);
@@ -494,6 +522,12 @@ struct LanguagePackManager::Impl {
         std::string text;
         if (read_text_file(companion_directory / kStateFileName, text) &&
             parse_state(text, loaded)) {
+            for (auto& path : loaded.associated_paths) {
+                path = canonical_key(path);
+            }
+            if (loaded.selected_path.has_value()) {
+                *loaded.selected_path = canonical_key(*loaded.selected_path);
+            }
             state = std::move(loaded);
         } else {
             state = PersistedState{};
@@ -695,7 +729,7 @@ struct LanguagePackManager::Impl {
 LanguagePackManager::LanguagePackManager(
     std::filesystem::path companion_directory,
     std::map<std::string, ExpectedIdentity> expected_by_resource)
-    : impl_(std::make_unique<Impl>(std::move(companion_directory),
+    : impl_(std::make_unique<Impl>(canonical_key(companion_directory),
                                    std::move(expected_by_resource))) {}
 
 LanguagePackManager::LanguagePackManager(LanguagePackManager&&) noexcept = default;
@@ -703,15 +737,15 @@ LanguagePackManager& LanguagePackManager::operator=(LanguagePackManager&&) noexc
 LanguagePackManager::~LanguagePackManager() = default;
 
 ManagerError LanguagePackManager::associate_directory(const std::filesystem::path& directory) {
-    return impl_->associate(directory);
+    return impl_->associate(canonical_key(directory));
 }
 
 ManagerError LanguagePackManager::unassociate_directory(const std::filesystem::path& directory) {
-    return impl_->unassociate(directory);
+    return impl_->unassociate(canonical_key(directory));
 }
 
 ManagerError LanguagePackManager::select_pack(const std::filesystem::path& directory) {
-    return impl_->select(directory);
+    return impl_->select(canonical_key(directory));
 }
 
 ManagerError LanguagePackManager::query_at_time(
