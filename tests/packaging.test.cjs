@@ -464,19 +464,20 @@ test('miniz license source check accepts LF and CRLF checkouts and rejects alter
     assertMinizLicenseBytes(bytes, name);
     assert.equal(normalizeLf(bytes), sourceText, `${name} preserves the exact license text`);
   }
-  const tamperedEnd = {
-    LF: Buffer.from(`${sourceText}altered\n`, 'utf8'),
-    CRLF: Buffer.from(`${sourceText}altered\r\n`, 'utf8'),
-  };
-  const tamperedGrant = {
-    LF: Buffer.from(sourceText.replace(
-      'Permission is hereby granted, free of charge',
-      'Permission is hereby denied, free of charge',
-    ), 'utf8'),
-  };
-  tamperedGrant.CRLF = Buffer.from(normalizeLf(tamperedGrant.LF).replaceAll('\n', '\r\n'), 'utf8');
-  for (const [name, bytes] of Object.entries({ ...tamperedEnd, ...tamperedGrant })) {
-    assert.throws(() => assertMinizLicenseBytes(bytes, name), /miniz 3.1.2 MIT license text/, `${name} altered text must fail`);
+  const alteredGrantText = sourceText.replace(
+    'Permission is hereby granted, free of charge',
+    'Permission is hereby denied, free of charge',
+  );
+  const mutations = [
+    { name: 'append LF', bytes: Buffer.from(`${sourceText}altered\n`, 'utf8') },
+    { name: 'append CRLF', bytes: Buffer.from(`${sourceText}altered\r\n`, 'utf8') },
+    { name: 'replace grant LF', bytes: Buffer.from(alteredGrantText, 'utf8') },
+    { name: 'replace grant CRLF', bytes: Buffer.from(alteredGrantText.replaceAll('\n', '\r\n'), 'utf8') },
+  ];
+  for (const { name, bytes } of mutations) {
+    const normal = normalizeLf(bytes);
+    assert.equal(normal !== sourceText, true, `${name} changes the license text`);
+    assert.throws(() => assertMinizLicenseBytes(bytes, name), /miniz 3.1.2 MIT license text/, `${name} must fail`);
   }
 });
 
