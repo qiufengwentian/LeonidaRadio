@@ -58,6 +58,11 @@ struct SettingsControl {
     UiResourcesHandle ui;
 };
 
+struct SettingsUiThreadStart {
+    std::shared_ptr<SettingsControl> control;
+    HMODULE module = nullptr;
+};
+
 constexpr UINT kHotkeyId = 0x4C52;
 constexpr wchar_t kWindowClass[] = L"LeonidaRadioNativeSettings";
 constexpr UINT kMessageOpen = WM_APP + 0x510;

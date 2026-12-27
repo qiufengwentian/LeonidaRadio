@@ -541,16 +541,39 @@ bool SettingsController::start(
             detail::stop_owned_overlay(control->hud);
             return false;
         }
-        auto* thread_reference = new std::shared_ptr<detail::SettingsControl>(control);
+        auto* thread_start = new (std::nothrow) detail::SettingsUiThreadStart;
+        if (thread_start == nullptr) {
+            std::lock_guard lock(control->mutex);
+            detail::stop_owned_overlay(control->hud);
+            return false;
+        }
+        thread_start->control = control;
+        if (options.hold_module_reference) {
+            HMODULE module = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    reinterpret_cast<LPCWSTR>(&detail::settings_ui_thread),
+                    &module) == FALSE ||
+                module == nullptr) {
+                delete thread_start;
+                std::lock_guard lock(control->mutex);
+                detail::stop_owned_overlay(control->hud);
+                return false;
+            }
+            thread_start->module = module;
+        }
         control->ui_thread = CreateThread(
             nullptr,
             0,
             &detail::settings_ui_thread,
-            thread_reference,
+            thread_start,
             0,
             nullptr);
         if (control->ui_thread == nullptr) {
-            delete thread_reference;
+            if (thread_start->module != nullptr) {
+                FreeLibrary(thread_start->module);
+            }
+            delete thread_start;
             std::lock_guard lock(control->mutex);
             detail::stop_owned_overlay(control->hud);
             return false;

@@ -1604,6 +1604,8 @@ void test_startup_timeout_cancels_late_settings_window() {
     options.config_path = test_config(L"startup-timeout");
     options.font_path = font_path();
     options.register_hotkey = false;
+    // 外部端口模式也必须由设置 UI 线程自身持模块引用直到线程真实退出。
+    options.hold_module_reference = true;
     // 用外部 HUD 端口排除自有 HUD 的工作线程，确保夹具挂起的是设置 UI 线程。
     options.hud_port.apply =
         [](const SettingsState&, leonidaradio::hud::HudScene& scene) {

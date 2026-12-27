@@ -626,7 +626,7 @@ HWND valid_target(HWND target, HWND overlay) noexcept {
 
 struct HudOverlayControl {
     std::atomic<std::uint32_t> references{1};
-    std::mutex snapshot_mutex;
+    mutable std::mutex snapshot_mutex;
     HudScene pending_scene;
     std::uint64_t pending_revision = 0;
     std::atomic<bool> stop_requested{false};
@@ -1292,6 +1292,18 @@ HudOverlayDiagnostics HudOverlay::diagnostics() const noexcept {
         return control_->diagnostics;
     } catch (...) {
         return {};
+    }
+}
+
+std::uint64_t HudOverlay::pending_scene_revision() const noexcept {
+    if (control_ == nullptr) {
+        return 0;
+    }
+    try {
+        std::lock_guard lock(control_->snapshot_mutex);
+        return control_->pending_revision;
+    } catch (...) {
+        return 0;
     }
 }
 
