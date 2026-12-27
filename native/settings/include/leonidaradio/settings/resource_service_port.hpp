@@ -1,0 +1,115 @@
+#pragma once
+
+#include "leonidaradio/hud/port_module_pin.hpp"
+
+#include <windows.h>
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace leonidaradio::settings {
+
+enum class ResourceServiceAvailability : std::uint8_t {
+    unavailable = 0,
+    failed = 1,
+    ready = 2,
+};
+
+struct ResourcePackSnapshot {
+    std::string locale;
+    std::string version;
+    std::wstring path;
+    std::uint64_t size_bytes = 0;
+    std::wstring updated_at;
+    std::wstring coverage;
+    bool external_readonly = false;
+    bool selected = false;
+};
+
+struct ResourceTaskSnapshot {
+    bool running = false;
+    std::uint64_t accepted_count = 0;
+    std::uint64_t completed_count = 0;
+    std::uint64_t failed_count = 0;
+    std::uint64_t duplicate_rejected_count = 0;
+    std::uint64_t stop_rejected_count = 0;
+    std::wstring last_action;
+    std::wstring last_error;
+};
+
+struct ResourceSnapshot {
+    ResourceServiceAvailability availability = ResourceServiceAvailability::unavailable;
+    std::vector<ResourcePackSnapshot> packs;
+    std::optional<std::string> selected_locale;
+    std::wstring status_message;
+    ResourceTaskSnapshot task;
+};
+
+enum class ResourceRequestKind : std::uint8_t {
+    refresh = 0,
+    select_directory = 1,
+    import_archive = 2,
+    select_pack = 3,
+    unlink_external = 4,
+};
+
+struct ResourceRequest {
+    ResourceRequestKind kind = ResourceRequestKind::refresh;
+    // 仅用于自动回归与无弹窗调用；生产 UI 为空时走 Windows 标准对话框。
+    std::wstring request_path;
+    std::string locale;
+};
+
+struct ResourceServicePort {
+    hud::detail::PortModulePin module_pin;
+    std::function<void(const ResourceRequest&)> submit;
+    std::function<ResourceSnapshot()> snapshot;
+
+    ResourceServicePort() = default;
+    ResourceServicePort(const ResourceServicePort& other) {
+        if (!module_pin.retain_from(other.module_pin)) {
+            throw std::runtime_error("resource service module pin retain failed");
+        }
+        submit = other.submit;
+        snapshot = other.snapshot;
+    }
+    ResourceServicePort(ResourceServicePort&& other) noexcept
+        : module_pin(std::move(other.module_pin)),
+          submit(std::move(other.submit)),
+          snapshot(std::move(other.snapshot)) {}
+    ResourceServicePort& operator=(const ResourceServicePort& other) {
+        if (this != &other) {
+            ResourceServicePort temp(other);
+            swap(temp);
+        }
+        return *this;
+    }
+    ResourceServicePort& operator=(ResourceServicePort&& other) noexcept {
+        if (this != &other) {
+            submit = {};
+            snapshot = {};
+            module_pin.release_handle();
+            module_pin = std::move(other.module_pin);
+            submit = std::move(other.submit);
+            snapshot = std::move(other.snapshot);
+        }
+        return *this;
+    }
+    void swap(ResourceServicePort& other) noexcept {
+        std::swap(module_pin.handle, other.module_pin.handle);
+        submit.swap(other.submit);
+        snapshot.swap(other.snapshot);
+    }
+    ~ResourceServicePort() {
+        submit = {};
+        snapshot = {};
+        module_pin.release_handle();
+    }
+};
+
+}  // namespace leonidaradio::settings
