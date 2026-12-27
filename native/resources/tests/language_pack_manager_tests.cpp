@@ -1,0 +1,707 @@
+#include "leonidaradio/resources/language_pack_manager.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using leonidaradio::resources::ExpectedIdentity;
+using leonidaradio::resources::LanguagePackManager;
+using leonidaradio::resources::ManagerError;
+using leonidaradio::resources::ManagerSnapshot;
+using leonidaradio::resources::QueryResult;
+using leonidaradio::resources::ResourceError;
+
+int failures = 0;
+
+void expect(bool condition, const std::string& message) {
+    if (!condition) {
+        ++failures;
+        std::cerr << "FAIL: " << message << '\n';
+    }
+}
+
+std::filesystem::path source_root() {
+    return std::filesystem::canonical(std::filesystem::path(LEONIDARADIO_REPO_ROOT_DIR));
+}
+
+std::filesystem::path test_output() {
+    return std::filesystem::path(LEONIDARADIO_TEST_OUTPUT_DIR);
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+void write_file(const std::filesystem::path& path, const std::string& text) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(text.data(), static_cast<std::streamsize>(text.size()));
+    expect(static_cast<bool>(output), "test fixture is written");
+}
+
+std::filesystem::path prepare_external_directory(const std::filesystem::path& directory) {
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path fixture_root =
+        source_root() / "native" / "resources" / "tests" / "fixtures";
+    std::filesystem::copy_file(
+        fixture_root / "official_demo_native_identity.sqlite",
+        directory / "radio.sqlite",
+        std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(
+        fixture_root / "official_demo_music_identity.sqlite",
+        directory / "music.sqlite",
+        std::filesystem::copy_options::overwrite_existing);
+    write_file(
+        directory / "pack.json",
+        "{\"schema_version\":1,\"locale\":\"es-419\",\"native_name\":\"Espa" "\xC3\xB1" "ol\","
+        "\"pack_tier\":\"approved\",\"subtitle_revision\":\"1.4.2\","
+        "\"updated_at\":\"2026-12-27T00:00:00Z\"}\n");
+    return directory;
+}
+
+std::map<std::string, ExpectedIdentity> valid_expected() {
+    return {
+        {"radio", ExpectedIdentity{"radio", "demo-audio-rev-v1"}},
+        {"music", ExpectedIdentity{"music", "demo-audio-rev-v1"}},
+    };
+}
+
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const std::filesystem::path& directory)
+        : original_(std::filesystem::current_path()) {
+        std::filesystem::current_path(directory);
+    }
+
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+    ~ScopedCurrentPath() {
+        std::error_code error;
+        std::filesystem::current_path(original_, error);
+    }
+
+private:
+    std::filesystem::path original_;
+};
+
+void test_associate_select_and_real_query() {
+    const std::filesystem::path companion = test_output() / "slice-companion";
+    const std::filesystem::path external = test_output() / "slice-external";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(external);
+    const std::string radio_before = read_file(external / "radio.sqlite");
+    const std::string manifest_before = read_file(external / "pack.json");
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(external) == ManagerError::none,
+           "valid external language directory is associated");
+    expect(manager.select_pack(external) == ManagerError::none,
+           "complete verified language pack is selected");
+
+    QueryResult by_time;
+    expect(manager.query_at_time("radio", "fictional_demo_radio_01", 1.0, by_time) ==
+               ManagerError::none,
+           "selected pack serves time query through real SubtitlePack");
+    expect(by_time.error == ResourceError::none && by_time.ok() &&
+               by_time.cue->cue_id == "demo_radio_01_c001" &&
+               by_time.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "time query returns the published translation of the selected pack");
+
+    QueryResult by_cue;
+    expect(manager.query_by_cue_id("radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                                   by_cue) == ManagerError::none,
+           "selected pack serves cue_id query through real SubtitlePack");
+    expect(by_cue.error == ResourceError::none && by_cue.ok() &&
+               by_cue.cue->source_text == "You're listening to the night shift." &&
+               by_cue.cue->translated_text == by_time.cue->translated_text,
+           "cue_id and time queries agree on the selected pack");
+
+    const ManagerSnapshot current = manager.snapshot();
+    expect(current.packs.size() == 1 && current.packs.front().locale == "es-419" &&
+               current.packs.front().subtitle_revision == "1.4.2" &&
+               current.packs.front().external && current.packs.front().selectable,
+           "associated pack is listed with version, path and external flag");
+    expect(current.selected_path.has_value() && *current.selected_path == external,
+           "snapshot reports the selected external directory");
+    expect(read_file(external / "radio.sqlite") == radio_before &&
+               read_file(external / "pack.json") == manifest_before,
+           "external directory remains byte-for-byte read-only");
+
+    const std::filesystem::path managed = companion / "resources" / "managed-pack";
+    prepare_external_directory(managed);
+    expect(manager.associate_directory(managed) == ManagerError::none,
+           "pack stored under the companion directory is associated");
+    const ManagerSnapshot with_managed = manager.snapshot();
+    const auto managed_pack = std::find_if(
+        with_managed.packs.begin(), with_managed.packs.end(),
+        [&](const auto& pack) { return pack.path == managed; });
+    expect(managed_pack != with_managed.packs.end() &&
+               !managed_pack->external && managed_pack->selectable,
+           "companion-managed pack is distinguished from an external library");
+}
+
+void test_restart_restores_same_selection_and_idempotent_association() {
+    const std::filesystem::path companion = test_output() / "restart-companion";
+    const std::filesystem::path external = test_output() / "restart-external";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(external);
+
+    {
+        LanguagePackManager manager(companion, valid_expected());
+        expect(manager.associate_directory(external) == ManagerError::none,
+               "first association succeeds");
+        expect(manager.associate_directory(external) == ManagerError::none,
+               "repeated association is idempotent");
+        expect(manager.select_pack(external) == ManagerError::none,
+               "selection succeeds before restart");
+    }
+
+    const std::string state_before = read_file(companion / "language_pack_state.json");
+    {
+        LanguagePackManager restored(companion, valid_expected());
+        const ManagerSnapshot view = restored.snapshot();
+        expect(view.packs.size() == 1 && view.packs.front().path == external,
+               "restart restores the single associated language pack");
+        expect(view.selected_path.has_value() && *view.selected_path == external,
+               "restart restores the same selected pack from companion state");
+        QueryResult by_time;
+        expect(restored.query_at_time("radio", "fictional_demo_radio_01", 1.0, by_time) ==
+                   ManagerError::none &&
+                   by_time.ok() &&
+                   by_time.cue->translated_text == "Estás escuchando el turno nocturno.",
+               "restored selection still serves real pack queries");
+    }
+    expect(read_file(companion / "language_pack_state.json") == state_before,
+           "read-only restart does not rewrite companion state");
+}
+
+void test_corrupt_pack_and_persistence_failure_keep_old_selection() {
+    const std::filesystem::path companion = test_output() / "rollback-companion";
+    const std::filesystem::path first = test_output() / "rollback-first";
+    const std::filesystem::path second = test_output() / "rollback-second";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(first);
+    prepare_external_directory(second);
+
+    {
+        LanguagePackManager manager(companion, valid_expected());
+        expect(manager.associate_directory(first) == ManagerError::none &&
+                   manager.select_pack(first) == ManagerError::none,
+               "first pack is associated and selected");
+        expect(manager.associate_directory(second) == ManagerError::none,
+               "second pack is associated");
+        const std::string state_before = read_file(companion / "language_pack_state.json");
+
+        write_file(second / "radio.sqlite", "not a sqlite database");
+        expect(manager.select_pack(second) == ManagerError::pack_incomplete,
+               "corrupt pack cannot be selected");
+        expect(manager.snapshot().selected_path.has_value() &&
+                   *manager.snapshot().selected_path == first,
+               "corrupt selection keeps the previous selection");
+        expect(read_file(companion / "language_pack_state.json") == state_before,
+               "corrupt selection does not rewrite state");
+        QueryResult after_corrupt;
+        expect(manager.query_at_time("radio", "fictional_demo_radio_01", 1.0, after_corrupt) ==
+                   ManagerError::none &&
+                   after_corrupt.ok() &&
+                   after_corrupt.cue->translated_text == "Estás escuchando el turno nocturno.",
+               "queries still read the previously selected pack");
+    }
+
+    prepare_external_directory(second);
+    const std::filesystem::path state_path = companion / "language_pack_state.json";
+    const std::string committed_state = read_file(state_path);
+    LanguagePackManager persisted_failure_manager(companion, valid_expected());
+    expect(persisted_failure_manager.snapshot().selected_path.has_value() &&
+               *persisted_failure_manager.snapshot().selected_path == first,
+           "committed state restores the original selection before a blocked commit");
+    const std::filesystem::path blocked_temp =
+        companion / ".language_pack_state.json.tmp";
+    std::filesystem::create_directories(blocked_temp);
+    expect(persisted_failure_manager.select_pack(second) == ManagerError::persistence_failed,
+           "state commit failure is reported when the temp target is blocked");
+    expect(persisted_failure_manager.snapshot().selected_path.has_value() &&
+               *persisted_failure_manager.snapshot().selected_path == first,
+           "persistence failure keeps the previous selection in memory");
+    expect(read_file(state_path) == committed_state,
+           "persistence failure leaves the committed state byte-for-byte unchanged");
+    expect(std::filesystem::is_directory(blocked_temp),
+           "a blocked temp target directory is not removed by the commit");
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(blocked_temp, cleanup_error);
+}
+
+void test_state_target_directory_blocks_commit() {
+    const std::filesystem::path companion = test_output() / "state-target-companion";
+    const std::filesystem::path external = test_output() / "state-target-external";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(external);
+    const std::filesystem::path state_path = companion / "language_pack_state.json";
+    std::filesystem::create_directories(state_path);
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(external) == ManagerError::persistence_failed,
+           "a directory at the real state target blocks association");
+    expect(manager.snapshot().packs.empty(),
+           "failed initial state commit does not expose an unpersisted pack");
+    expect(std::filesystem::is_directory(state_path),
+           "the real state target directory remains intact");
+    expect(!std::filesystem::exists(companion / ".language_pack_state.json.tmp"),
+           "failed commit leaves no temporary file behind");
+}
+
+void test_unassociate_external_directory_only_writes_companion_state() {
+    const std::filesystem::path companion = test_output() / "unassociate-companion";
+    const std::filesystem::path external = test_output() / "unassociate-external";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(external);
+    const std::string radio_before = read_file(external / "radio.sqlite");
+    const std::string manifest_before = read_file(external / "pack.json");
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(external) == ManagerError::none &&
+               manager.select_pack(external) == ManagerError::none,
+           "external pack is associated and selected");
+    expect(manager.unassociate_directory(external) == ManagerError::none,
+           "external pack is unassociated");
+    const ManagerSnapshot view = manager.snapshot();
+    expect(view.packs.empty() && !view.selected_path.has_value(),
+           "unassociation removes the external pack and clears selection");
+    QueryResult result;
+    expect(manager.query_at_time("radio", "fictional_demo_radio_01", 1.0, result) ==
+               ManagerError::pack_not_found,
+           "unassociated pack is no longer queried");
+    expect(read_file(external / "radio.sqlite") == radio_before &&
+               read_file(external / "pack.json") == manifest_before,
+           "unassociation leaves external files byte-for-byte unchanged");
+}
+
+void test_partial_pack_selects_existing_resources_and_missing_resource_is_unavailable() {
+    const std::filesystem::path companion = test_output() / "partial-companion";
+    const std::filesystem::path partial = test_output() / "partial-external";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(partial);
+    std::filesystem::remove(partial / "music.sqlite");
+    const std::string radio_before = read_file(partial / "radio.sqlite");
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(partial) == ManagerError::none,
+           "legal partial language pack is associated");
+    expect(manager.select_pack(partial) == ManagerError::none,
+           "legal partial language pack is selected");
+    const ManagerSnapshot view = manager.snapshot();
+    expect(view.packs.size() == 1 && view.packs.front().selectable &&
+               view.packs.front().resources.size() == 1 &&
+               view.packs.front().resources.front().resource_id == "radio" &&
+               view.packs.front().total_cues == 5 &&
+               view.packs.front().translated_cues == 4 &&
+               view.packs.front().untranslated_cues == 1,
+           "partial pack lists only actual resources and their coverage");
+    expect(view.selected_path.has_value() && *view.selected_path == partial,
+           "partial pack selection is persisted in snapshot");
+
+    QueryResult radio_cue;
+    expect(manager.query_by_cue_id("radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                                   radio_cue) == ManagerError::none &&
+               radio_cue.ok() &&
+               radio_cue.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "present resource in partial pack is queryable by cue_id");
+    QueryResult radio_time;
+    expect(manager.query_at_time("radio", "fictional_demo_radio_01", 1.0, radio_time) ==
+               ManagerError::none &&
+               radio_time.ok() &&
+               radio_time.cue->translated_text == radio_cue.cue->translated_text,
+           "present resource in partial pack is queryable by time");
+    QueryResult missing_music;
+    expect(manager.query_at_time("music", "fictional_demo_music_01", 1.0, missing_music) ==
+               ManagerError::pack_incomplete && !missing_music.cue.has_value(),
+           "missing resource is explicitly unavailable");
+    expect(read_file(partial / "radio.sqlite") == radio_before,
+           "partial external pack remains read-only");
+}
+
+void test_utf8_paths_round_trip_through_companion_state() {
+    const std::filesystem::path base = test_output() / L"中文路径";
+    const std::filesystem::path companion = base / L"伴随目录";
+    const std::filesystem::path external = base / L"外部语言包";
+    std::filesystem::remove_all(base);
+    prepare_external_directory(external);
+
+    {
+        LanguagePackManager manager(companion, valid_expected());
+        expect(manager.associate_directory(external) == ManagerError::none,
+               "UTF-8 external path is associated");
+        expect(manager.select_pack(external) == ManagerError::none,
+               "UTF-8 external path is selected");
+    }
+
+    const std::filesystem::path state_path = companion / "language_pack_state.json";
+    const std::string state = read_file(state_path);
+    expect(state.find("中文路径") != std::string::npos,
+           "companion state serializes non-ASCII paths as UTF-8");
+
+    LanguagePackManager restored(companion, valid_expected());
+    const ManagerSnapshot view = restored.snapshot();
+    expect(view.packs.size() == 1 && view.packs.front().path == external &&
+               view.selected_path.has_value() && *view.selected_path == external,
+           "restart restores a selected pack from a UTF-8 state file");
+    QueryResult result;
+    expect(restored.query_by_cue_id(
+               "radio", "fictional_demo_radio_01", "demo_radio_01_c001", result) ==
+               ManagerError::none &&
+               result.ok() &&
+               result.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "restored UTF-8 path serves real subtitle queries");
+}
+
+void test_relative_paths_survive_cwd_changes_and_restart() {
+    const std::filesystem::path base = test_output() / "relative-path-cwd";
+    const std::filesystem::path work = base / "work";
+    const std::filesystem::path elsewhere = base / "elsewhere" / "nested";
+    const std::filesystem::path pack = work / "pack";
+    const std::filesystem::path second = base / "second-pack";
+    const std::filesystem::path companion = base / "companion";
+    std::filesystem::remove_all(base);
+    prepare_external_directory(pack);
+    prepare_external_directory(second);
+    std::filesystem::create_directories(elsewhere);
+    const std::filesystem::path original_cwd = std::filesystem::current_path();
+
+    {
+        ScopedCurrentPath cwd(work);
+        LanguagePackManager manager("../companion", valid_expected());
+        expect(manager.associate_directory("pack") == ManagerError::none,
+               "relative external directory is associated");
+        const std::string state_before =
+            read_file(companion / "language_pack_state.json");
+        expect(manager.associate_directory("pack") == ManagerError::none &&
+                   manager.snapshot().packs.size() == 1 &&
+                   read_file(companion / "language_pack_state.json") == state_before,
+               "repeated public association is idempotent without rewriting state");
+        expect(manager.select_pack("pack") == ManagerError::none,
+               "relative associated pack can be selected");
+
+        std::filesystem::current_path(elsewhere);
+        expect(manager.associate_directory(second) == ManagerError::none &&
+                   manager.snapshot().packs.size() == 2,
+               "relative companion keeps its construction-time identity after CWD change");
+    }
+    expect(std::filesystem::current_path() == original_cwd,
+           "relative path regression restores the process working directory");
+
+    const std::filesystem::path canonical_pack = std::filesystem::canonical(pack);
+    const std::filesystem::path canonical_second = std::filesystem::canonical(second);
+    LanguagePackManager restored(companion, valid_expected());
+    const ManagerSnapshot view = restored.snapshot();
+    const bool has_pack = std::any_of(
+        view.packs.begin(), view.packs.end(),
+        [&](const auto& entry) { return entry.path == canonical_pack; });
+    const bool has_second = std::any_of(
+        view.packs.begin(), view.packs.end(),
+        [&](const auto& entry) { return entry.path == canonical_second; });
+    expect(view.packs.size() == 2 && has_pack && has_second,
+           "restart after CWD change restores both previously relative associations");
+    expect(view.selected_path.has_value() && *view.selected_path == canonical_pack,
+           "restart after CWD change preserves the selected pack");
+
+    QueryResult result;
+    expect(restored.query_at_time(
+               "radio", "fictional_demo_radio_01", 1.0, result) ==
+               ManagerError::none &&
+               result.ok() &&
+               result.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "pack associated by a relative path remains queryable after restart");
+}
+
+#ifdef _WIN32
+void test_concurrent_case_alias_companion_commit_domain() {
+    const std::filesystem::path root = test_output() / "case-alias-companion";
+    const std::filesystem::path first = root / "first-pack";
+    const std::filesystem::path second = root / "second-pack";
+    std::filesystem::remove_all(root);
+    prepare_external_directory(first);
+    prepare_external_directory(second);
+
+    constexpr std::size_t kAssociationRounds = 40;
+    std::size_t association_failures = 0;
+    for (std::size_t round = 0; round < kAssociationRounds; ++round) {
+        const std::string suffix = std::to_string(round);
+        const std::filesystem::path upper = root / ("CaseCompanion" + suffix);
+        const std::filesystem::path lower = root / ("casecompanion" + suffix);
+        LanguagePackManager upper_manager(upper, valid_expected());
+        LanguagePackManager lower_manager(lower, valid_expected());
+        ManagerError upper_error = ManagerError::none;
+        ManagerError lower_error = ManagerError::none;
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        std::thread upper_thread([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            upper_error = upper_manager.associate_directory(first);
+        });
+        std::thread lower_thread([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            lower_error = lower_manager.associate_directory(second);
+        });
+        while (ready.load(std::memory_order_acquire) != 2) {
+            std::this_thread::yield();
+        }
+        start.store(true, std::memory_order_release);
+        upper_thread.join();
+        lower_thread.join();
+
+        LanguagePackManager restored(upper, valid_expected());
+        const std::size_t restored_packs = restored.snapshot().packs.size();
+        if (upper_error != ManagerError::none ||
+            lower_error != ManagerError::none || restored_packs != 2) {
+            ++association_failures;
+            if (association_failures <= 5) {
+                std::cerr << "CASE ALIAS round=" << round
+                          << " upper_error=" << static_cast<int>(upper_error)
+                          << " lower_error=" << static_cast<int>(lower_error)
+                          << " restored_packs=" << restored_packs << '\n';
+            }
+        }
+    }
+    expect(association_failures == 0,
+           "case-alias companion paths share one commit lock before directory creation");
+
+    if (association_failures == 0) {
+        const std::string suffix = std::to_string(kAssociationRounds - 1);
+        const std::filesystem::path upper = root / ("CaseCompanion" + suffix);
+        const std::filesystem::path lower = root / ("casecompanion" + suffix);
+        LanguagePackManager upper_manager(upper, valid_expected());
+        LanguagePackManager lower_manager(lower, valid_expected());
+        std::size_t selection_failures = 0;
+        for (std::size_t round = 0; round < 40; ++round) {
+            ManagerError upper_error = ManagerError::none;
+            ManagerError lower_error = ManagerError::none;
+            std::atomic<int> ready{0};
+            std::atomic<bool> start{false};
+            const std::filesystem::path& upper_target =
+                round % 2 == 0 ? first : second;
+            const std::filesystem::path& lower_target =
+                round % 2 == 0 ? second : first;
+            std::thread upper_thread([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                upper_error = upper_manager.select_pack(upper_target);
+            });
+            std::thread lower_thread([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                lower_error = lower_manager.select_pack(lower_target);
+            });
+            while (ready.load(std::memory_order_acquire) != 2) {
+                std::this_thread::yield();
+            }
+            start.store(true, std::memory_order_release);
+            upper_thread.join();
+            lower_thread.join();
+            if (upper_error != ManagerError::none ||
+                lower_error != ManagerError::none) {
+                ++selection_failures;
+            }
+        }
+        LanguagePackManager restored(upper, valid_expected());
+        const ManagerSnapshot view = restored.snapshot();
+        expect(selection_failures == 0,
+               "case-alias companion paths share one commit lock after directory creation");
+        expect(view.packs.size() == 2 && view.selected_path.has_value() &&
+                   (*view.selected_path == std::filesystem::canonical(first) ||
+                    *view.selected_path == std::filesystem::canonical(second)),
+               "case-alias concurrent commits retain both packs and one valid selection");
+    }
+}
+#endif
+
+void test_multiple_instances_merge_state_and_concurrent_selection() {
+    const std::filesystem::path companion = test_output() / "multi-instance-companion";
+    const std::filesystem::path first = test_output() / "multi-instance-first";
+    const std::filesystem::path second = test_output() / "multi-instance-second";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(first);
+    prepare_external_directory(second);
+
+    LanguagePackManager first_instance(companion, valid_expected());
+    LanguagePackManager second_instance(companion, valid_expected());
+    expect(first_instance.associate_directory(first) == ManagerError::none,
+           "first manager persists its association");
+    expect(second_instance.associate_directory(second) == ManagerError::none,
+           "second manager persists its association without clobbering the first");
+
+    {
+        LanguagePackManager restored(companion, valid_expected());
+        const ManagerSnapshot view = restored.snapshot();
+        const bool has_first = std::any_of(
+            view.packs.begin(), view.packs.end(),
+            [&](const auto& pack) { return pack.path == first; });
+        const bool has_second = std::any_of(
+            view.packs.begin(), view.packs.end(),
+            [&](const auto& pack) { return pack.path == second; });
+        expect(view.packs.size() == 2 && has_first && has_second,
+               "associations from separate manager instances are both retained");
+    }
+
+    constexpr std::size_t kWorkerCount = 8;
+    constexpr std::size_t kRounds = 16;
+    std::vector<std::unique_ptr<LanguagePackManager>> managers;
+    managers.reserve(kWorkerCount);
+    for (std::size_t index = 0; index < kWorkerCount; ++index) {
+        managers.push_back(
+            std::make_unique<LanguagePackManager>(companion, valid_expected()));
+    }
+    std::vector<ManagerError> errors(kWorkerCount * kRounds, ManagerError::invalid_state);
+    std::atomic<std::size_t> ready{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkerCount);
+    for (std::size_t worker = 0; worker < kWorkerCount; ++worker) {
+        workers.emplace_back([&, worker] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (std::size_t round = 0; round < kRounds; ++round) {
+                const std::filesystem::path& target =
+                    (worker + round) % 2 == 0 ? second : first;
+                errors[worker * kRounds + round] =
+                    managers[worker]->select_pack(target);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != kWorkerCount) {
+        std::this_thread::yield();
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    expect(std::all_of(errors.begin(), errors.end(),
+                       [](ManagerError error) { return error == ManagerError::none; }),
+           "concurrent selections from separate instances all commit successfully");
+
+    LanguagePackManager restored(companion, valid_expected());
+    const ManagerSnapshot view = restored.snapshot();
+    expect(view.packs.size() == 2 && view.selected_path.has_value() &&
+               (*view.selected_path == first || *view.selected_path == second),
+           "restart sees both packs and one valid converged selection");
+    QueryResult result;
+    expect(restored.query_at_time(
+               "radio", "fictional_demo_radio_01", 1.0, result) ==
+               ManagerError::none &&
+               result.ok() &&
+               result.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "converged multi-instance state still serves real queries");
+}
+
+void test_concurrent_retry_and_crash_temp_state_never_become_selection() {
+    const std::filesystem::path companion = test_output() / "concurrency-companion";
+    const std::filesystem::path first = test_output() / "concurrency-first";
+    const std::filesystem::path second = test_output() / "concurrency-second";
+    std::filesystem::remove_all(companion);
+    prepare_external_directory(first);
+    prepare_external_directory(second);
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(first) == ManagerError::none &&
+               manager.select_pack(first) == ManagerError::none &&
+               manager.associate_directory(second) == ManagerError::none,
+           "both packs are associated before retries");
+
+    std::vector<ManagerError> errors(8);
+    std::vector<std::thread> workers;
+    for (std::size_t index = 0; index < errors.size(); ++index) {
+        workers.emplace_back([&manager, &errors, index, first, second] {
+            errors[index] = manager.select_pack(index % 2 == 0 ? second : first);
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    expect(std::all_of(errors.begin(), errors.end(),
+                       [](ManagerError error) { return error == ManagerError::none; }),
+           "concurrent selection retries succeed within one service");
+    const ManagerSnapshot converged = manager.snapshot();
+    expect(converged.selected_path.has_value() &&
+               (*converged.selected_path == first || *converged.selected_path == second),
+           "concurrent retries converge on one valid associated pack");
+    QueryResult consistent;
+    expect(manager.query_at_time("radio", "fictional_demo_radio_01", 1.0, consistent) ==
+               ManagerError::none && consistent.ok() &&
+               consistent.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "queries stay consistent after concurrent retries");
+
+    const std::filesystem::path temp_state =
+        companion / ".language_pack_state.json.tmp";
+    write_file(temp_state,
+               "{\"schema_version\":1,\"associated_paths\":[],\"selected_path\":null}\n");
+    const std::string committed_state = read_file(companion / "language_pack_state.json");
+    {
+        LanguagePackManager restored(companion, valid_expected());
+        expect(restored.snapshot().selected_path.has_value() &&
+                   *restored.snapshot().selected_path == *converged.selected_path,
+               "crash leftover temp state never becomes the valid selection");
+    }
+    expect(read_file(temp_state) ==
+               "{\"schema_version\":1,\"associated_paths\":[],\"selected_path\":null}\n",
+           "restart leaves crash temp state unrelated to committed state");
+    expect(read_file(companion / "language_pack_state.json") == committed_state,
+           "committed state survives crash temp state");
+
+    LanguagePackManager retry(companion, valid_expected());
+    expect(retry.select_pack(second) == ManagerError::none,
+           "the next commit clears a crash-left regular temp file");
+    expect(!std::filesystem::exists(temp_state),
+           "successful atomic commit consumes the fixed temp target");
+    expect(retry.snapshot().selected_path.has_value() &&
+               *retry.snapshot().selected_path == second,
+           "recovered commit persists the requested selection");
+}
+
+}  // namespace
+
+int main() {
+    test_associate_select_and_real_query();
+    test_restart_restores_same_selection_and_idempotent_association();
+    test_corrupt_pack_and_persistence_failure_keep_old_selection();
+    test_state_target_directory_blocks_commit();
+    test_unassociate_external_directory_only_writes_companion_state();
+    test_partial_pack_selects_existing_resources_and_missing_resource_is_unavailable();
+    test_utf8_paths_round_trip_through_companion_state();
+    test_relative_paths_survive_cwd_changes_and_restart();
+#ifdef _WIN32
+    test_concurrent_case_alias_companion_commit_domain();
+#endif
+    test_multiple_instances_merge_state_and_concurrent_selection();
+    test_concurrent_retry_and_crash_temp_state_never_become_selection();
+    if (failures != 0) {
+        std::cerr << failures << " language pack manager assertion(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "all language pack manager tests passed\n";
+    return EXIT_SUCCESS;
+}

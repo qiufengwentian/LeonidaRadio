@@ -62,7 +62,7 @@ node --test tests/packaging.test.cjs
 
 - `packaging/manifest.json` 是版本、归档文件名、资源映射、空目录与许可引用的单一来源。`docs/installation.md` 原样安装为 `LeonidaRadio/README.md`。
 - `packaging/locales/{zh-CN,zh-TW,en}.json` 是随包正式插件词典，保留 89 项相同稳定键和正式产品文案，去掉离线 Demo、模拟资源、模拟警情等文案。每份词典固定 UTF-8 无 BOM、LF 换行的原始 SHA-256；安装和归档原字节复用。契约详情见 `packaging/locales/README.md`。原生加载、系统语言检测、回退、保存和即时切换由 `#17` 实现；`#50` 只发布实际可用资源，不宣称完成原生 i18n 运行时或人为依赖 `#17`。
-- `demos/hud/Maple.ttf`、`demos/hud/LICENSE.txt` 原字节复用，另附项目 `LICENSE` 全文。没有新增第三方包或下载依赖。
+- `demos/hud/Maple.ttf`、`demos/hud/LICENSE.txt` 原字节复用，另附项目 `LICENSE` 全文与 `native/resources/third_party/miniz/LICENSE` 原字节。除 ZIP 依赖合入的 vendored miniz 3.1.2 许可资产外，没有新增第三方包或下载依赖。
 - 可重复性锁定范围：ZIP 归档器固定 Python 3.14.6、zlib 1.3.2、deflate 9 级、ZIP 时间 1980-01-01 00:00:00、条目排序、POSIX 权限、文件名编码与创建版本，不读取当前时间或本地时区；清单与三份词典固定原字节，字体与许可原字节取自仓库。生产 ASI 的可重复范围是同一 MSVC 工具集、同一 CMake 生成器与 SDK 输入、同一源码及固定的 Release `/O2 /Ob2 /DNDEBUG`、关闭增量链接 `/INCREMENTAL:NO` 与编译/链接 `/Brepro`，比较两次干净构建的 ASI 与 ZIP 摘要。不同 MSVC、SDK、CMake 或生成器版本之间不承诺相同 ASI 字节；本票不声称跨平台复现。
 - 第三方 API 仅采用已有工具链能力：CMake `string(JSON)`、安装与测试环境属性，Python 标准库 `zipfile`。已通过 Context7 查阅 CMake 与 Python 官方文档，并用 GitHub MCP 读取公开 Kitware/CMake 文档核对对象遍历、`ENVIRONMENT_MODIFICATION` 与 `ZipInfo` 用法。没有新增运行库、依赖包、测试 ASI 或虚构资源。
 
