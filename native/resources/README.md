@@ -12,9 +12,14 @@ locale 聚合为语言包条目：读取 `pack.json` 的 `locale`、`subtitle_re
 `ExpectedIdentity` 逐个核对 `meta.resource_id` 与 `meta.audio_revision`。
 数据库 `meta.language`、`meta.subtitle_revision` 必须与 `pack.json` 一致。
 展示字段包括版本、路径、SQLite 总大小、更新时间和逐资源的实际覆盖计数；
-外部目录只读。合法部分资源包保持 `listed` 但 `active=false`；损坏、身份
-不一致或 locale/修订不匹配的资源进入 `rejected_resources` 并使整包
-`rejected`；同一目录在同一个 catalog 中重复出现会被拒绝。
+外部目录只读。资源数量不要求覆盖 `expected_by_resource` 全部身份，
+有效部分资源包（例如 `ko` 缺 `music`）可用于实际含有的资源。
+缺少 `pack.json` 的旧外部目录可只读复用，其 `locale` 与
+`subtitle_revision` 由各库 `meta` 汇总，实际缺失的展示字段保持未知；
+现存但损坏的 `pack.json`、资源元数据互相矛盾或资源损坏仍整包拒绝，
+不按缺文件处理。损坏、身份不一致或 locale/修订不匹配的资源进入
+`rejected_resources` 并使整包 `rejected`；无资源空目录拒绝且不产生
+可激活条目；同一目录在同一个 catalog 中重复出现会被拒绝。
 
 ## 支持的身份来源
 

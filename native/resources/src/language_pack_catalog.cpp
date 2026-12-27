@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -44,8 +45,12 @@ bool parse_pack_manifest(
     std::string& locale,
     std::string& subtitle_revision,
     std::string& updated_at) {
+    const std::filesystem::path manifest_path = directory / "pack.json";
+    if (!std::filesystem::exists(manifest_path)) {
+        return false;
+    }
     std::string text;
-    if (!read_text_file(directory / "pack.json", text)) {
+    if (!read_text_file(manifest_path, text)) {
         return false;
     }
     JsonValue root;
@@ -61,7 +66,9 @@ bool parse_pack_manifest(
         subtitle_revision.empty()) {
         return false;
     }
-    parse_string_field(root, "updated_at", updated_at);
+    if (!parse_string_field(root, "updated_at", updated_at)) {
+        updated_at.clear();
+    }
     return true;
 }
 
@@ -79,15 +86,6 @@ std::string timestamp_of(const std::filesystem::file_time_type& time) {
     std::ostringstream formatted;
     formatted << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
     return formatted.str();
-}
-
-std::string file_timestamp(const std::filesystem::path& path) {
-    std::error_code error;
-    const auto time = std::filesystem::last_write_time(path, error);
-    if (error) {
-        return {};
-    }
-    return timestamp_of(time);
 }
 
 std::string path_to_utf8(const std::filesystem::path& path) {
@@ -119,6 +117,12 @@ struct ResourceCoverage {
     std::uint64_t untranslated_cues = 0;
 };
 
+struct ResourceMetadata {
+    std::string language;
+    std::string subtitle_revision;
+    std::string updated_at;
+};
+
 std::string read_meta_value(sqlite3* database, const char* key) {
     sqlite3_stmt* statement = nullptr;
     std::string value;
@@ -139,7 +143,7 @@ std::string read_meta_value(sqlite3* database, const char* key) {
     return value;
 }
 
-std::optional<std::pair<std::string, std::string>> read_pack_metadata(
+std::optional<ResourceMetadata> read_pack_metadata(
     const std::filesystem::path& path) {
     const std::string utf8_path = path_to_utf8(std::filesystem::absolute(path));
     if (utf8_path.empty()) {
@@ -154,14 +158,15 @@ std::optional<std::pair<std::string, std::string>> read_pack_metadata(
         }
         return std::nullopt;
     }
-    const std::string language = read_meta_value(database, "language");
-    const std::string revision =
-        read_meta_value(database, "subtitle_revision");
+    const ResourceMetadata metadata{
+        read_meta_value(database, "language"),
+        read_meta_value(database, "subtitle_revision"),
+        read_meta_value(database, "updated_at")};
     sqlite3_close_v2(database);
-    if (language.empty() || revision.empty()) {
+    if (metadata.language.empty() || metadata.subtitle_revision.empty()) {
         return std::nullopt;
     }
-    return std::make_pair(language, revision);
+    return metadata;
 }
 
 std::optional<ResourceCoverage> read_coverage(const std::filesystem::path& path) {
@@ -218,19 +223,37 @@ LanguagePackStatus list_language_pack_directory(
     LanguagePackEntry entry;
     entry.path = directory;
     entry.expected_by_resource = expected_by_resource;
+    const std::string directory_key = directory.generic_string();
+    for (const LanguagePackEntry& existing : out.packs) {
+        if (existing.path.generic_string() == directory_key) {
+            out.rejected_paths.push_back(directory_key);
+            return LanguagePackStatus::rejected;
+        }
+    }
 
     std::string locale;
     std::string subtitle_revision;
     std::string manifest_updated_at;
+    const bool manifest_present = std::filesystem::exists(directory / "pack.json");
     const bool manifest_ok =
+        manifest_present &&
         parse_pack_manifest(directory, locale, subtitle_revision,
                             manifest_updated_at);
+    if (manifest_present) {
+        entry.rejected_resources.push_back("pack.json");
+    }
     if (manifest_ok) {
         entry.locale = locale;
         entry.subtitle_revision = subtitle_revision;
+        entry.updated_at = manifest_updated_at;
     }
 
+    int sqlite_files = 0;
     std::set<std::string> seen_resources;
+    std::set<std::string> aggregated_locales;
+    std::set<std::string> aggregated_revisions;
+    std::string legacy_updated_at;
+    bool has_legacy_updated_at = false;
     std::filesystem::file_time_type latest_resource_time{};
     bool has_resource_time = false;
     for (const auto& item : std::filesystem::directory_iterator(directory)) {
@@ -241,6 +264,7 @@ LanguagePackStatus list_language_pack_directory(
         if (item.path().extension() != ".sqlite") {
             continue;
         }
+        ++sqlite_files;
         const std::string resource_id = item.path().stem().generic_string();
         if (!seen_resources.insert(resource_id).second) {
             entry.rejected_resources.push_back(resource_id);
@@ -257,10 +281,23 @@ LanguagePackStatus list_language_pack_directory(
             entry.rejected_resources.push_back(resource_id);
             continue;
         }
-        const std::optional<std::pair<std::string, std::string>> metadata =
+        const std::optional<ResourceMetadata> metadata =
             read_pack_metadata(item.path());
-        if (!metadata.has_value() || metadata->first != entry.locale ||
-            metadata->second != entry.subtitle_revision) {
+        if (!metadata.has_value()) {
+            entry.rejected_resources.push_back(resource_id);
+            continue;
+        }
+        aggregated_locales.insert(metadata->language);
+        aggregated_revisions.insert(metadata->subtitle_revision);
+        if (!metadata->updated_at.empty()) {
+            if (!has_legacy_updated_at || metadata->updated_at > legacy_updated_at) {
+                legacy_updated_at = metadata->updated_at;
+            }
+            has_legacy_updated_at = true;
+        }
+        if (manifest_ok &&
+            (metadata->language != entry.locale ||
+             metadata->subtitle_revision != entry.subtitle_revision)) {
             entry.rejected_resources.push_back(resource_id);
             continue;
         }
@@ -299,35 +336,40 @@ LanguagePackStatus list_language_pack_directory(
         entry.resources.push_back(std::move(resource));
     }
 
-    entry.updated_at = !manifest_updated_at.empty()
-                           ? manifest_updated_at
-                           : (has_resource_time ? timestamp_of(latest_resource_time)
-                                                : std::string{});
-    if (!manifest_ok) {
-        entry.rejected_resources.push_back("pack.json");
+    if (manifest_ok) {
+        entry.rejected_resources.erase(
+            std::remove(entry.rejected_resources.begin(),
+                        entry.rejected_resources.end(), "pack.json"),
+            entry.rejected_resources.end());
     }
-    entry.active =
-        manifest_ok && entry.rejected_resources.empty() &&
-        entry.resources.size() == expected_by_resource.size();
-    if (!manifest_ok) {
-        out.packs.push_back(std::move(entry));
-        out.rejected_paths.push_back(directory.generic_string());
-        return LanguagePackStatus::rejected;
+    const bool inconsistent_metadata =
+        aggregated_locales.size() > 1 || aggregated_revisions.size() > 1;
+    if (!manifest_ok && !inconsistent_metadata && aggregated_locales.size() == 1 &&
+        aggregated_revisions.size() == 1) {
+        entry.locale = *aggregated_locales.begin();
+        entry.subtitle_revision = *aggregated_revisions.begin();
     }
-    std::string directory_key = directory.generic_string();
-    for (const LanguagePackEntry& existing : out.packs) {
-        if (existing.path.generic_string() == directory_key) {
-            out.rejected_paths.push_back(directory_key);
-            return LanguagePackStatus::rejected;
+    if (entry.updated_at.empty()) {
+        if (manifest_ok) {
+            entry.updated_at = has_resource_time
+                                   ? timestamp_of(latest_resource_time)
+                                   : std::string{};
+        } else {
+            entry.updated_at = legacy_updated_at;
         }
     }
-    if (!entry.active) {
-        const LanguagePackStatus result =
-            entry.rejected_resources.empty() ? LanguagePackStatus::listed
-                                             : LanguagePackStatus::rejected;
+    entry.active =
+        entry.rejected_resources.empty() && sqlite_files > 0 &&
+        !entry.locale.empty() && !entry.subtitle_revision.empty();
+    const bool rejected =
+        inconsistent_metadata || (manifest_present && !manifest_ok) ||
+        !entry.rejected_resources.empty() || sqlite_files == 0;
+    if (rejected) {
+        if (sqlite_files > 0 || manifest_present) {
+            out.packs.push_back(std::move(entry));
+        }
         out.rejected_paths.push_back(directory.generic_string());
-        out.packs.push_back(std::move(entry));
-        return result;
+        return LanguagePackStatus::rejected;
     }
     out.packs.push_back(std::move(entry));
     return LanguagePackStatus::listed;

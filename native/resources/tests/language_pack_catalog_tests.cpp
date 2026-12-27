@@ -5,6 +5,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <string>
 
 namespace {
@@ -149,7 +150,7 @@ void test_rejects_corrupt_pack_without_writing_external_files() {
            "external pack.json bytes remain unchanged");
 }
 
-void test_lists_partial_pack_as_inactive_with_actual_query() {
+void test_lists_partial_pack_as_active_with_actual_query() {
     const std::filesystem::path directory = prepare_external_directory();
     std::filesystem::remove(directory / "music.sqlite");
 
@@ -158,16 +159,31 @@ void test_lists_partial_pack_as_inactive_with_actual_query() {
         list_language_pack_directory(directory, valid_expected(), catalog);
 
     expect(status == LanguagePackStatus::listed, "partial pack is still listed");
+    expect(catalog.rejected_paths.empty(), "partial pack is not in rejected_paths");
     expect(catalog.packs.size() == 1, "partial pack appears in the catalog");
     if (catalog.packs.size() == 1) {
         const auto& pack = catalog.packs.front();
         expect(pack.resources.size() == 1 && pack.resources.front().resource_id == "radio",
                "partial pack lists only the present resource");
         expect(pack.rejected_resources.empty(), "missing optional resource is not a rejected file");
-        expect(!pack.active, "partial pack is not active");
+        expect(pack.active, "partial pack with valid present resources is active");
         expect(pack.total_cues == 5 && pack.translated_cues == 4 &&
                    pack.untranslated_cues == 1,
                "partial pack coverage reflects actual rows");
+        std::optional<leonidaradio::resources::SubtitlePack> subtitle_pack;
+        expect(leonidaradio::resources::SubtitlePack::open(
+                   pack.resources.front().path,
+                   pack.expected_by_resource.at("radio"),
+                   subtitle_pack) == leonidaradio::resources::ResourceError::none,
+               "partial pack exposes its present resource for actual subtitle queries");
+        if (subtitle_pack.has_value()) {
+            leonidaradio::resources::QueryResult result;
+            expect(subtitle_pack->query_at_time("fictional_demo_radio_01", 1.0, result) ==
+                       leonidaradio::resources::ResourceError::none &&
+                       result.ok() && !result.cue->translated_text.empty() &&
+                       result.cue->source_text == "You're listening to the night shift.",
+                   "partial pack returns the actual translated cue");
+        }
     }
 }
 
@@ -217,14 +233,95 @@ void test_manifest_metadata_must_match_resource_databases() {
            "locale mismatch keeps the pack inactive");
 }
 
+void test_reuses_legacy_directory_without_pack_json() {
+    const std::filesystem::path directory = prepare_external_directory();
+    std::filesystem::remove(directory / "pack.json");
+    const std::filesystem::path radio = directory / "radio.sqlite";
+    const std::string radio_before = read_file(radio);
+
+    LanguagePackCatalog catalog;
+    const LanguagePackStatus status =
+        list_language_pack_directory(directory, valid_expected(), catalog);
+
+    expect(status == LanguagePackStatus::listed, "legacy directory without pack.json is listed");
+    expect(catalog.rejected_paths.empty(), "legacy directory without pack.json is not rejected");
+    expect(catalog.packs.size() == 1, "legacy directory appears in the catalog");
+    if (catalog.packs.size() == 1) {
+        const auto& pack = catalog.packs.front();
+        expect(pack.locale == "es-419", "legacy directory aggregates locale from resource meta");
+        expect(pack.subtitle_revision == "1.4.2",
+               "legacy directory aggregates subtitle_revision from resource meta");
+        expect(pack.resources.size() == 2 && pack.rejected_resources.empty(),
+               "legacy directory lists all valid resources");
+        expect(pack.active, "legacy directory with consistent resources is active");
+        expect(pack.total_cues == 10 && pack.translated_cues == 8 &&
+                   pack.untranslated_cues == 2,
+               "legacy directory reports actual coverage");
+    }
+    expect(read_file(radio) == radio_before, "legacy database bytes remain unchanged");
+}
+
+void test_rejects_corrupt_or_inconsistent_manifest() {
+    const std::filesystem::path directory = prepare_external_directory();
+    write_file(directory / "pack.json", "{not valid json");
+
+    LanguagePackCatalog catalog;
+    const LanguagePackStatus corrupt_status =
+        list_language_pack_directory(directory, valid_expected(), catalog);
+    expect(corrupt_status == LanguagePackStatus::rejected,
+           "corrupt pack.json is rejected as a bad manifest");
+    expect(catalog.packs.size() == 1 && !catalog.packs.front().active &&
+               catalog.packs.front().rejected_resources.size() == 1 &&
+               catalog.packs.front().rejected_resources.front() == "pack.json",
+           "corrupt pack.json is reported as rejected resource");
+    expect(catalog.rejected_paths.size() == 1,
+           "corrupt pack.json rejects the directory path");
+
+    std::filesystem::remove(directory / "pack.json");
+    write_file(directory / "radio.sqlite", "not a sqlite database");
+    catalog = LanguagePackCatalog{};
+    const LanguagePackStatus inconsistent_status =
+        list_language_pack_directory(directory, valid_expected(), catalog);
+    expect(inconsistent_status == LanguagePackStatus::rejected,
+           "inconsistent legacy resources without pack.json remain rejected");
+    expect(catalog.packs.size() == 1 && !catalog.packs.front().active &&
+               !catalog.packs.front().rejected_resources.empty(),
+           "damaged legacy resource is reported as rejected");
+}
+
+void test_rejects_empty_directory_and_accepts_legacy_partial_pack() {
+    const std::filesystem::path directory = test_output() / "empty-language-pack";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+
+    LanguagePackCatalog catalog;
+    const LanguagePackStatus status =
+        list_language_pack_directory(directory, valid_expected(), catalog);
+    expect(status == LanguagePackStatus::rejected, "empty directory is rejected");
+    expect(catalog.packs.empty(), "empty directory is not exposed as an activatable pack");
+    expect(catalog.rejected_paths.size() == 1, "empty directory path is rejected");
+
+    const std::filesystem::path partial = prepare_external_directory();
+    std::filesystem::remove(partial / "pack.json");
+    catalog = LanguagePackCatalog{};
+    const LanguagePackStatus partial_status =
+        list_language_pack_directory(partial, valid_expected(), catalog);
+    expect(partial_status == LanguagePackStatus::listed &&
+               catalog.packs.size() == 1 && catalog.packs.front().active,
+           "legacy directory with partial resource coverage stays active");
+}
+
 }  // namespace
 
 int main() {
     test_lists_valid_external_pack_read_only();
     test_rejects_corrupt_pack_without_writing_external_files();
-    test_lists_partial_pack_as_inactive_with_actual_query();
+    test_lists_partial_pack_as_active_with_actual_query();
     test_rejects_wrong_identity_and_duplicate_paths();
     test_manifest_metadata_must_match_resource_databases();
+    test_reuses_legacy_directory_without_pack_json();
+    test_rejects_corrupt_or_inconsistent_manifest();
+    test_rejects_empty_directory_and_accepts_legacy_partial_pack();
     if (failures != 0) {
         std::cerr << failures << " language pack catalog assertion(s) failed\n";
         return EXIT_FAILURE;
