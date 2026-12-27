@@ -15,6 +15,7 @@ LeonidaRadio 是面向 Larp 的本地字幕测试插件。玩家需预先安装 
 - 语言资源契约以随包文件为准。原生运行时如何选择系统语言、回退英语、即时切换和保存玩家选择由 #17 实现；本包发布可供该运行时读取的正式词典，不表示当前 ASI 已完成原生界面接线。
 - `fonts/Maple.ttf`：原样随包附带 Maple Mono CN Regular。`fonts/LICENSE.txt` 为其 SIL OFL 1.1 许可全文与版权声明。
 - `licenses/LeonidaRadio-GPL-3.0.txt`：LeonidaRadio 自身 GPL 3.0 许可全文。
+- `licenses/miniz-MIT.txt`：随包静态链接的 miniz 3.1.2 MIT 许可全文与版权声明。
 
 ## 依赖与可选内容
 

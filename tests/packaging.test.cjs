@@ -35,6 +35,11 @@ const localeBytes = {
   'zh-TW': 'fdde542d914f8363b1cc5d23fe77ea3ecef4fd592fd53c611c7a8755d0089006',
   en: 'f3bcd4881555bed1cf2ae03656ab692d37619b74dfed1620bf76075a410256ca',
 };
+const licenseBytes = {
+  'fonts/LICENSE.txt': 'demos/hud/LICENSE.txt',
+  'licenses/LeonidaRadio-GPL-3.0.txt': 'LICENSE',
+  'licenses/miniz-MIT.txt': 'native/resources/third_party/miniz/LICENSE',
+};
 const prebuiltRealAsi = process.env.LEONIDARADIO_PREBUILT_ASI
   ? path.resolve(root, process.env.LEONIDARADIO_PREBUILT_ASI)
   : null;
@@ -259,6 +264,7 @@ const relativeInstallCheck = `const fs = require("node:fs");
 const crypto = require("node:crypto");
 const titles = { "zh-CN": "叠加层设置", "zh-TW": "疊加層設定", en: "Overlay settings" };
 const localeBytes = ${JSON.stringify(localeBytes)};
+const licenseBytes = ${JSON.stringify(licenseBytes)};
 for (const locale of Object.keys(titles)) {
   const bytes = fs.readFileSync("./LeonidaRadio/locales/" + locale + ".json");
   const hash = crypto.createHash("sha256").update(bytes).digest("hex");
@@ -271,6 +277,11 @@ if (fs.statSync("./LeonidaRadio/fonts/Maple.ttf").size !== 18594640) process.exi
 if (!fs.readFileSync("./LeonidaRadio/fonts/LICENSE.txt", "utf8").includes("SIL OPEN FONT LICENSE Version 1.1")) process.exit(4);
 if (!fs.readFileSync("./LeonidaRadio/licenses/LeonidaRadio-GPL-3.0.txt", "utf8").includes("GNU GENERAL PUBLIC LICENSE")) process.exit(5);
 if (!fs.readFileSync("./LeonidaRadio/README.md", "utf8").includes("ViceHook")) process.exit(6);
+if (!fs.readFileSync("./LeonidaRadio/licenses/miniz-MIT.txt", "utf8").includes("Permission is hereby granted, free of charge")) process.exit(7);
+for (const [installed, source] of Object.entries(licenseBytes)) {
+  if (crypto.createHash("sha256").update(fs.readFileSync("./LeonidaRadio/" + installed)).digest("hex") !==
+      crypto.createHash("sha256").update(fs.readFileSync("../../" + source)).digest("hex")) process.exit(8);
+}
 console.log("relative-install-ok");`;
 
 function configureAndPackage(target) {
@@ -377,7 +388,7 @@ test('packaged interface dictionaries are complete plugin vocabulary with indepe
   ]) assert.ok(contract.includes(phrase), phrase);
 });
 
-test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and real locale resources', () => {
+test('manifest binds one ASI to the exact font, OFL, GPL, miniz MIT, installation guide and real locale resources', () => {
   assert.equal(manifest.schema_version, 2);
   assert.equal(manifest.executable, 'LeonidaRadio.asi');
   assert.equal(manifest.companion, 'LeonidaRadio');
@@ -394,6 +405,7 @@ test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and
     'fonts/Maple.ttf': 'demos/hud/Maple.ttf',
     'fonts/LICENSE.txt': 'demos/hud/LICENSE.txt',
     'licenses/LeonidaRadio-GPL-3.0.txt': 'LICENSE',
+    'licenses/miniz-MIT.txt': 'native/resources/third_party/miniz/LICENSE',
   });
   for (const source of Object.values(manifest.files)) {
     assert.ok(read(source).length > 0, source);
@@ -402,7 +414,7 @@ test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and
     assert.ok(manifest.directories.includes(required), required);
   }
   assert.deepEqual(manifest.licenses.map(item => [item.component, item.identifier]), [
-    ['Maple Mono CN Regular', 'OFL-1.1'], ['LeonidaRadio', 'GPL-3.0-only'],
+    ['Maple Mono CN Regular', 'OFL-1.1'], ['LeonidaRadio', 'GPL-3.0-only'], ['miniz', 'MIT'],
   ]);
   for (const license of manifest.licenses) {
     assert.deepEqual(Object.keys(license).sort(), ['asset', 'component', 'identifier']);
@@ -410,8 +422,21 @@ test('manifest binds one ASI to the exact font, OFL, GPL, installation guide and
   }
   assert.equal(manifest.files[manifest.licenses[0].asset], 'demos/hud/LICENSE.txt');
   assert.equal(manifest.files[manifest.licenses[1].asset], 'LICENSE');
+  assert.equal(manifest.files[manifest.licenses[2].asset], 'native/resources/third_party/miniz/LICENSE');
+  const minizSource = read('native/resources/third_party/miniz/README.lock.md').toString('utf8');
+  assert.ok(minizSource.includes('miniz 3.1.2') && minizSource.includes('77d0dce8627735138c51770d1799a1ef48f2117d'));
+  const minizLicense = read(manifest.files[manifest.licenses[2].asset]);
+  const minizLicenseText = minizLicense.toString('utf8');
+  assert.equal(minizLicense.length, 1184, 'vendored miniz MIT source bytes on CRLF checkout');
+  assert.equal(crypto.createHash('sha256').update(minizLicense).digest('hex'),
+    '0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3');
+  assert.equal(minizLicense.includes(0x0d), Boolean(process.platform === 'win32' && /true/i.test(
+    cp.execFileSync('git', ['config', '--get', 'core.autocrlf'], { encoding: 'utf8', cwd: root }).trim())),
+    'miniz MIT source bytes follow the checkout line endings');
+  assert.match(minizLicenseText, /Copyright 2013-2014 RAD Game Tools and Valve Software/);
+  assert.match(minizLicenseText, /Permission is hereby granted, free of charge/);
   const guide = read('docs/installation.md').toString('utf8');
-  for (const phrase of ['ViceHook', 'LeonidaRadio.asi', 'LeonidaRadio/', 'locales', 'OFL 1.1', 'GPL 3.0', 'M8 · 待实测']) {
+  for (const phrase of ['ViceHook', 'LeonidaRadio.asi', 'LeonidaRadio/', 'locales', 'OFL 1.1', 'GPL 3.0', 'miniz', 'MIT', 'M8 · 待实测']) {
     assert.ok(guide.includes(phrase), phrase);
   }
   assert.ok(read('packaging/README.md').toString('utf8').includes('M8 · 待实测'));
