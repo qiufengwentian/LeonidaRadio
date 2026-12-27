@@ -39,6 +39,18 @@ if(BUILD_TESTING)
     set_tests_properties("LeonidaRadio.Settings.UiFeedbackAndPreview" PROPERTIES
         ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../..;LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/settings-ui-output"
         TIMEOUT 120)
+    add_executable(leonidaradio_settings_resource_tests
+        tests/settings_resource_tests.cpp)
+    target_link_libraries(leonidaradio_settings_resource_tests PRIVATE
+        leonidaradio_settings leonidaradio_hud)
+    target_compile_definitions(leonidaradio_settings_resource_tests PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(leonidaradio_settings_resource_tests PRIVATE /W4 /WX /utf-8)
+    add_test(NAME "LeonidaRadio.Settings.ResourceService"
+        COMMAND leonidaradio_settings_resource_tests)
+    set_tests_properties("LeonidaRadio.Settings.ResourceService" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../..;LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/settings-resource-output"
+        TIMEOUT 120)
     set(LEONIDARADIO_SETTINGS_SCENARIOS
         defaults
         persistence

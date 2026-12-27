@@ -883,6 +883,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 DestroyWindow(window);
                 PostQuitMessage(0);
                 return 0;
+            case kMessageResourceUpdate:
+            {
+                bool pending = false;
+                {
+                    std::lock_guard lock(control->mutex);
+                    pending = control->resource_update_pending;
+                    control->resource_update_pending = false;
+                }
+                if (pending) {
+                    InvalidateRect(window, nullptr, FALSE);
+                }
+                return 0;
+            }
             case WM_HOTKEY:
                 if (wparam == kHotkeyId) {
                     bool open = false;
