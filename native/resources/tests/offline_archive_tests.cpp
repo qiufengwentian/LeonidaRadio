@@ -418,5 +418,43 @@ int main() {
         expect(!std::filesystem::exists(staging_path), "mixed language cleans staging");
     }
 
+    {
+        TempDirectory staging;
+        const std::filesystem::path parent_file = staging.path() / "regular-file";
+        {
+            std::ofstream stream(parent_file, std::ios::binary | std::ios::trunc);
+            stream << "existing";
+        }
+        const std::filesystem::path archive = staging.path() / "pack.zip";
+        write_zip(archive, valid_members);
+        OfflineArchiveResult result;
+        const OfflineArchiveError error = leonidaradio::resources::extract_official_pack(
+            archive, parent_file / "staging", result);
+        expect(error == OfflineArchiveError::output_create_failed,
+            "regular file as staging parent returns a public error");
+        expect(result.error == error, "regular file failure sets result.error consistently");
+        expect(!std::filesystem::exists(parent_file / "staging"),
+            "regular file staging failure leaves no staging path");
+        expect(read_text(parent_file) == "existing", "regular file parent is preserved");
+    }
+
+    {
+        TempDirectory staging;
+        const std::filesystem::path parent = staging.path() / "parent";
+        std::filesystem::create_directories(parent);
+        const std::filesystem::path archive = staging.path() / "pack.zip";
+        write_zip(archive, valid_members);
+        for (int index = 0; index < 12; ++index) {
+            const std::filesystem::path staging_path = parent / ("staging-" + std::to_string(index));
+            OfflineArchiveResult result;
+            const OfflineArchiveError error =
+                leonidaradio::resources::extract_official_pack(archive, staging_path, result);
+            expect(error == OfflineArchiveError::none, "repeated extraction succeeds");
+            expect(result.error == OfflineArchiveError::none, "successful result carries no error");
+            std::error_code ignored;
+            std::filesystem::remove_all(staging_path, ignored);
+        }
+    }
+
     return failures == 0 ? 0 : 1;
 }

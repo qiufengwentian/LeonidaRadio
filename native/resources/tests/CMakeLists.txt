@@ -40,7 +40,6 @@ target_link_libraries(leonidaradio_offline_archive_tests PRIVATE
 )
 
 target_compile_definitions(leonidaradio_offline_archive_tests PRIVATE
-    LEONIDARADIO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output"
 )
 

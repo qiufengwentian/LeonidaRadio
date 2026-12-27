@@ -32,6 +32,30 @@ struct ArchiveFile {
     }
 };
 
+struct ZipReader {
+    mz_zip_archive archive{};
+    bool active = false;
+
+    ZipReader() {
+        mz_zip_zero_struct(&archive);
+    }
+
+    ~ZipReader() {
+        if (active) {
+            mz_zip_reader_end(&archive);
+        }
+    }
+
+    bool init_cfile(std::FILE* stream) {
+        std::rewind(stream);
+        if (!mz_zip_reader_init_cfile(&archive, stream, 0, 0)) {
+            return false;
+        }
+        active = true;
+        return true;
+    }
+};
+
 struct ExtractionContext {
     HANDLE file = INVALID_HANDLE_VALUE;
 };
@@ -39,7 +63,6 @@ struct ExtractionContext {
 struct MemberPlan {
     std::string name;
     bool is_directory = false;
-    bool is_pack_json = false;
 };
 
 std::string normalize_member_name(const char* raw_name, bool is_directory) {
@@ -171,26 +194,28 @@ OfflineArchiveError extract_official_pack(
     const std::filesystem::path& archive_path,
     const std::filesystem::path& staging_directory,
     OfflineArchiveResult& result) {
+    const auto finish = [&](OfflineArchiveError error) {
+        result.error = error;
+        return error;
+    };
     result = OfflineArchiveResult{};
     if (archive_path.empty() || staging_directory.empty()) {
-        return OfflineArchiveError::archive_open_failed;
+        return finish(OfflineArchiveError::archive_open_failed);
     }
 
     std::error_code exists_error;
     if (std::filesystem::exists(staging_directory, exists_error) || exists_error) {
-        return OfflineArchiveError::staging_exists;
+        return finish(OfflineArchiveError::staging_exists);
     }
 
     ArchiveFile archive;
     if (!open_archive_file(archive_path, archive)) {
-        return OfflineArchiveError::archive_open_failed;
+        return finish(OfflineArchiveError::archive_open_failed);
     }
 
-    mz_zip_archive zip{};
-    mz_zip_zero_struct(&zip);
-    std::rewind(archive.stream);
-    if (!mz_zip_reader_init_cfile(&zip, archive.stream, 0, 0)) {
-        return OfflineArchiveError::archive_open_failed;
+    ZipReader validation_reader;
+    if (!validation_reader.init_cfile(archive.stream)) {
+        return finish(OfflineArchiveError::archive_open_failed);
     }
 
     std::vector<MemberPlan> member_plans;
@@ -199,56 +224,47 @@ OfflineArchiveError extract_official_pack(
     bool has_pack_json = false;
     std::vector<std::string> resource_ids;
 
-    const mz_uint count = mz_zip_reader_get_num_files(&zip);
-    const auto finish_without_cleanup = [&](OfflineArchiveError error) {
-        mz_zip_reader_end(&zip);
-        return error;
-    };
-
-    for (mz_uint index = 0; index < count; ++index) {
+    for (mz_uint index = 0; index < mz_zip_reader_get_num_files(&validation_reader.archive); ++index) {
         mz_zip_archive_file_stat stat{};
-        if (!mz_zip_reader_file_stat(&zip, index, &stat)) {
-            return finish_without_cleanup(OfflineArchiveError::entry_read_failed);
+        if (!mz_zip_reader_file_stat(&validation_reader.archive, index, &stat)) {
+            return finish(OfflineArchiveError::entry_read_failed);
         }
         const std::string name = normalize_member_name(stat.m_filename, stat.m_is_directory != 0);
         if (name.empty() || !is_allowed_member(name)) {
-            return finish_without_cleanup(OfflineArchiveError::invalid_entry_name);
+            return finish(OfflineArchiveError::invalid_entry_name);
         }
         if (!member_names.insert(name).second) {
-            return finish_without_cleanup(OfflineArchiveError::duplicate_entry_name);
+            return finish(OfflineArchiveError::duplicate_entry_name);
         }
         if (stat.m_is_encrypted || !stat.m_is_supported || is_symlink_entry(stat)) {
-            return finish_without_cleanup(OfflineArchiveError::unsupported_entry);
+            return finish(OfflineArchiveError::unsupported_entry);
         }
         if (stat.m_uncomp_size > kMaxEntrySize) {
-            return finish_without_cleanup(OfflineArchiveError::unsupported_entry);
+            return finish(OfflineArchiveError::unsupported_entry);
         }
         const std::size_t first_separator = name.find('/');
         if (first_separator == std::string::npos && stat.m_is_directory == 0) {
-            return finish_without_cleanup(OfflineArchiveError::unexpected_locale);
+            return finish(OfflineArchiveError::unexpected_locale);
         }
         const std::string member_language = first_separator == std::string::npos
             ? name
             : name.substr(0, first_separator);
         if (!is_allowed_language(member_language)) {
-            return finish_without_cleanup(OfflineArchiveError::unexpected_locale);
+            return finish(OfflineArchiveError::unexpected_locale);
         }
         if (language.has_value() && *language != member_language) {
-            return finish_without_cleanup(OfflineArchiveError::unexpected_locale);
+            return finish(OfflineArchiveError::unexpected_locale);
         }
         language = member_language;
 
-        MemberPlan plan;
-        plan.name = name;
-        plan.is_directory = stat.m_is_directory != 0;
-        plan.is_pack_json = !plan.is_directory && name.size() > first_separator + 1 &&
-            name.substr(first_separator + 1) == "pack.json";
-        if (plan.is_pack_json) {
+        MemberPlan plan{name, stat.m_is_directory != 0};
+        if (!plan.is_directory && name.size() > first_separator + 1 &&
+            name.substr(first_separator + 1) == "pack.json") {
             has_pack_json = true;
         } else if (!plan.is_directory) {
             const std::optional<std::string> resource_id = member_resource_id(name);
             if (!resource_id.has_value()) {
-                return finish_without_cleanup(OfflineArchiveError::unexpected_locale);
+                return finish(OfflineArchiveError::unexpected_locale);
             }
             resource_ids.push_back(*resource_id);
         }
@@ -256,18 +272,18 @@ OfflineArchiveError extract_official_pack(
     }
 
     if (!language.has_value() || !has_pack_json) {
-        return finish_without_cleanup(OfflineArchiveError::missing_pack_json);
+        return finish(OfflineArchiveError::missing_pack_json);
     }
 
-    mz_zip_reader_end(&zip);
-
-    if (!std::filesystem::create_directories(staging_directory)) {
-        return OfflineArchiveError::staging_exists;
+    std::error_code staging_error;
+    const bool created_staging = std::filesystem::create_directories(staging_directory, staging_error);
+    if (staging_error || !created_staging) {
+        return finish(OfflineArchiveError::output_create_failed);
     }
 
     const auto finish_with_cleanup = [&](OfflineArchiveError error) {
         const OfflineArchiveError cleanup_error = remove_staging(staging_directory);
-        return cleanup_error == OfflineArchiveError::none ? error : cleanup_error;
+        return finish(cleanup_error == OfflineArchiveError::none ? error : cleanup_error);
     };
 
     for (const MemberPlan& plan : member_plans) {
@@ -281,13 +297,12 @@ OfflineArchiveError extract_official_pack(
         }
     }
 
-    std::rewind(archive.stream);
-    mz_zip_zero_struct(&zip);
-    if (!mz_zip_reader_init_cfile(&zip, archive.stream, 0, 0)) {
+    ZipReader extraction_reader;
+    if (!extraction_reader.init_cfile(archive.stream)) {
         return finish_with_cleanup(OfflineArchiveError::archive_open_failed);
     }
 
-    const auto extract_member = [&zip](
+    const auto extract_member = [&extraction_reader](
         mz_uint member_index,
         const std::filesystem::path& destination,
         const mz_zip_archive_file_stat& stat) -> OfflineArchiveError {
@@ -309,7 +324,8 @@ OfflineArchiveError extract_official_pack(
         }
         ExtractionContext context;
         context.file = reinterpret_cast<HANDLE>(output_handle);
-        if (!mz_zip_reader_extract_to_callback(&zip, member_index, write_extracted, &context, 0)) {
+        if (!mz_zip_reader_extract_to_callback(
+                &extraction_reader.archive, member_index, write_extracted, &context, 0)) {
             return OfflineArchiveError::entry_read_failed;
         }
         const HANDLE output_handle_value = reinterpret_cast<HANDLE>(output_handle);
@@ -327,7 +343,8 @@ OfflineArchiveError extract_official_pack(
     for (std::size_t plan_index = 0; plan_index < member_plans.size(); ++plan_index) {
         const MemberPlan& plan = member_plans[plan_index];
         mz_zip_archive_file_stat stat{};
-        if (!mz_zip_reader_file_stat(&zip, static_cast<mz_uint>(plan_index), &stat)) {
+        if (!mz_zip_reader_file_stat(
+                &extraction_reader.archive, static_cast<mz_uint>(plan_index), &stat)) {
             return finish_with_cleanup(OfflineArchiveError::entry_read_failed);
         }
         if (plan.is_directory) {
