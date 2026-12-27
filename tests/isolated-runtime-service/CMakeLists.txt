@@ -4,8 +4,19 @@ set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
 
 project(leonidaradio_language_resource_service_tests LANGUAGES C CXX)
 
-get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 get_filename_component(SERVICE_WORKTREE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(_runtime_service_repo_root_default "${SERVICE_WORKTREE_ROOT}")
+if(NOT EXISTS "${_runtime_service_repo_root_default}/.tmp/upstream-v1.4.2-check/index.json")
+    get_filename_component(_nested_repo_root "${SERVICE_WORKTREE_ROOT}/../.." ABSOLUTE)
+    if(EXISTS "${_nested_repo_root}/.tmp/upstream-v1.4.2-check/index.json")
+        set(_runtime_service_repo_root_default "${_nested_repo_root}")
+    endif()
+endif()
+set(LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT
+    "${_runtime_service_repo_root_default}"
+    CACHE PATH
+    "含 .tmp 官方输入的主仓库根；自动识别主根与 .worktrees 布局，也可显式覆盖")
+get_filename_component(REPO_ROOT "${LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT}" ABSOLUTE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
