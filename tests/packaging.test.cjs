@@ -40,6 +40,7 @@ const licenseBytes = {
   'licenses/LeonidaRadio-GPL-3.0.txt': 'LICENSE',
   'licenses/miniz-MIT.txt': 'native/resources/third_party/miniz/LICENSE',
 };
+const minizLicenseHashLf = '6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d';
 const prebuiltRealAsi = process.env.LEONIDARADIO_PREBUILT_ASI
   ? path.resolve(root, process.env.LEONIDARADIO_PREBUILT_ASI)
   : null;
@@ -260,6 +261,22 @@ function checksums(directory) {
   return result;
 }
 
+function normalizeLf(bytes) {
+  return bytes.toString('utf8').replaceAll('\r\n', '\n');
+}
+
+function sha256Lf(bytes) {
+  return crypto.createHash('sha256').update(normalizeLf(bytes), 'utf8').digest('hex');
+}
+
+function assertMinizLicenseBytes(bytes, context) {
+  assert.equal(bytes.length > 0, true, context);
+  const text = normalizeLf(bytes);
+  assert.equal(sha256Lf(bytes), minizLicenseHashLf, `miniz 3.1.2 MIT license text (${context})`);
+  assert.match(text, /Copyright 2013-2014 RAD Game Tools and Valve Software/, context);
+  assert.match(text, /Permission is hereby granted, free of charge/, context);
+}
+
 const relativeInstallCheck = `const fs = require("node:fs");
 const crypto = require("node:crypto");
 const titles = { "zh-CN": "叠加层设置", "zh-TW": "疊加層設定", en: "Overlay settings" };
@@ -425,16 +442,7 @@ test('manifest binds one ASI to the exact font, OFL, GPL, miniz MIT, installatio
   assert.equal(manifest.files[manifest.licenses[2].asset], 'native/resources/third_party/miniz/LICENSE');
   const minizSource = read('native/resources/third_party/miniz/README.lock.md').toString('utf8');
   assert.ok(minizSource.includes('miniz 3.1.2') && minizSource.includes('77d0dce8627735138c51770d1799a1ef48f2117d'));
-  const minizLicense = read(manifest.files[manifest.licenses[2].asset]);
-  const minizLicenseText = minizLicense.toString('utf8');
-  assert.equal(minizLicense.length, 1184, 'vendored miniz MIT source bytes on CRLF checkout');
-  assert.equal(crypto.createHash('sha256').update(minizLicense).digest('hex'),
-    '0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3');
-  assert.equal(minizLicense.includes(0x0d), Boolean(process.platform === 'win32' && /true/i.test(
-    cp.execFileSync('git', ['config', '--get', 'core.autocrlf'], { encoding: 'utf8', cwd: root }).trim())),
-    'miniz MIT source bytes follow the checkout line endings');
-  assert.match(minizLicenseText, /Copyright 2013-2014 RAD Game Tools and Valve Software/);
-  assert.match(minizLicenseText, /Permission is hereby granted, free of charge/);
+  assertMinizLicenseBytes(read(manifest.files[manifest.licenses[2].asset]), 'vendored miniz MIT text');
   const guide = read('docs/installation.md').toString('utf8');
   for (const phrase of ['ViceHook', 'LeonidaRadio.asi', 'LeonidaRadio/', 'locales', 'OFL 1.1', 'GPL 3.0', 'miniz', 'MIT', 'M8 · 待实测']) {
     assert.ok(guide.includes(phrase), phrase);
@@ -443,6 +451,32 @@ test('manifest binds one ASI to the exact font, OFL, GPL, miniz MIT, installatio
   const packagingGuide = read('packaging/README.md').toString('utf8');
   for (const phrase of ['LEONIDARADIO_PACKAGE_CMAKE', 'LEONIDARADIO_PACKAGE_SDK', 'schema_version: 2', 'Python 3.14.6', 'zlib 1.3.2', '/INCREMENTAL:NO /Brepro']) {
     assert.ok(packagingGuide.includes(phrase), phrase);
+  }
+});
+
+test('miniz license source check accepts LF and CRLF checkouts and rejects altered text', () => {
+  const sourceText = normalizeLf(read('native/resources/third_party/miniz/LICENSE'));
+  const lineEndings = {
+    LF: Buffer.from(sourceText, 'utf8'),
+    CRLF: Buffer.from(sourceText.replaceAll('\n', '\r\n'), 'utf8'),
+  };
+  for (const [name, bytes] of Object.entries(lineEndings)) {
+    assertMinizLicenseBytes(bytes, name);
+    assert.equal(normalizeLf(bytes), sourceText, `${name} preserves the exact license text`);
+  }
+  const tamperedEnd = {
+    LF: Buffer.from(`${sourceText}altered\n`, 'utf8'),
+    CRLF: Buffer.from(`${sourceText}altered\r\n`, 'utf8'),
+  };
+  const tamperedGrant = {
+    LF: Buffer.from(sourceText.replace(
+      'Permission is hereby granted, free of charge',
+      'Permission is hereby denied, free of charge',
+    ), 'utf8'),
+  };
+  tamperedGrant.CRLF = Buffer.from(normalizeLf(tamperedGrant.LF).replaceAll('\n', '\r\n'), 'utf8');
+  for (const [name, bytes] of Object.entries({ ...tamperedEnd, ...tamperedGrant })) {
+    assert.throws(() => assertMinizLicenseBytes(bytes, name), /miniz 3.1.2 MIT license text/, `${name} altered text must fail`);
   }
 });
 
