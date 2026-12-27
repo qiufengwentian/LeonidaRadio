@@ -337,18 +337,6 @@ const ResourcePackSnapshot* find_selected_pack(
     return nullptr;
 }
 
-bool staging_has_entries(const fs::path& staging_root) noexcept {
-    std::error_code error;
-    if (!fs::is_directory(staging_root, error) || error) {
-        return false;
-    }
-    fs::directory_iterator iterator(staging_root, error);
-    if (error) {
-        return false;
-    }
-    return iterator != fs::directory_iterator();
-}
-
 std::unique_ptr<HudPresentationCoordinator> start_production_coordinator(
     RealProductionNode& node,
     const std::shared_ptr<leonidaradio::hud::HudOverlay>& overlay,
@@ -819,17 +807,24 @@ void test_nonblocking_stop_and_unload(const fs::path& dll_path) {
         return;
     }
 
-    const fs::path staging_root =
-        node.companion / L"resources" / L"languages" / L".staging";
+    ResourceSnapshot pending;
     CHECK(wait_until(30000, [&]() {
-        return staging_has_entries(staging_root);
+        pending = coordinator->resource_snapshot();
+        return pending.task.running &&
+               pending.task.accepted_count == 1 &&
+               pending.task.completed_count == 0;
     }));
+    CHECK(pending.task.running);
+    CHECK(pending.task.accepted_count == 1);
+    CHECK(pending.task.completed_count == 0);
+    // running 表示请求已被接受且尚未完成，不能证明实际 ZIP IO 已开始。
+    // 有效早停可能迅速完成导入，因此不强求停止后仍阻塞 200 ms；
+    // 在途阻塞期间的确定性停止与模块 pin 由 Coordinator 公开端口测试覆盖。
 
     const ULONGLONG stop_started = GetTickCount64();
     coordinator->request_stop();
     const ULONGLONG stop_elapsed = GetTickCount64() - stop_started;
     CHECK(stop_elapsed < 200);
-    CHECK(!coordinator->wait_until_exited(200));
     CHECK(coordinator->wait_until_exited(150000));
     CHECK(captured_contains(
         logs, "event=presentation result=ok state=exited"));
