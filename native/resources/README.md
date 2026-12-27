@@ -96,6 +96,10 @@ UTF-8 JSON 本地覆盖译文。文件随后只读使用，不会因加载、官
 ## 依赖与许可
 
 Windows 上直接使用系统自带的 `winsqlite3`（SQLite 3.53.x，Windows SDK
-`winsqlite3.h` 与 `winsqlite3.lib`），没有引入额外第三方库或下载依赖。SQLite
-为公有领域软件，详见 https://www.sqlite.org/copyright.html 。非 Windows
-构建通过 CMake `find_package(SQLite3 REQUIRED)` 使用系统 SQLite3。
+`winsqlite3.h` 与 `winsqlite3.lib`），SQLite 为公有领域软件，详见
+https://www.sqlite.org/copyright.html 。非 Windows 构建通过 CMake
+`find_package(SQLite3 REQUIRED)` 使用系统 SQLite3。
+
+官方语言包 ZIP 解压另使用固定 vendored 静态依赖 miniz 3.1.2（commit
+`77d0dce8627735138c51770d1799a1ef48f2117d`），MIT 许可，源码与许可见
+`native/resources/third_party/miniz/`，构建目标为 `miniz`，不下载依赖。
