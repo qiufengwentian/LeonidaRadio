@@ -10,6 +10,7 @@
 #include <miniz.h>
 
 #include <windows.h>
+#include <bcrypt.h>
 
 #include <atomic>
 #include <chrono>
@@ -110,6 +111,49 @@ std::string read_file(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(input),
                        std::istreambuf_iterator<char>());
+}
+
+std::string sha256_file_hex(const std::filesystem::path& path) {
+    HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0;
+    if (ok) {
+        ok = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) == 0;
+    }
+    std::vector<unsigned char> buffer(65536);
+    DWORD read_bytes = 0;
+    while (ok && ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()),
+                          &read_bytes, nullptr) != 0 &&
+           read_bytes > 0) {
+        ok = BCryptHashData(hash, buffer.data(), read_bytes, 0) == 0;
+    }
+    unsigned char digest[32]{};
+    if (ok) {
+        ok = BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    }
+    if (hash != nullptr) {
+        BCryptDestroyHash(hash);
+    }
+    if (algorithm != nullptr) {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+    CloseHandle(file);
+    if (!ok) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(sizeof(digest) * 2);
+    for (const unsigned char byte : digest) {
+        hex.push_back(kHex[byte >> 4]);
+        hex.push_back(kHex[byte & 0x0f]);
+    }
+    return hex;
 }
 
 void write_file(const std::filesystem::path& path, const std::string& text) {
@@ -422,7 +466,7 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(unlinked.task.last_action == L"unlink_external");
         CHECK(unlinked.task.failed_count == 0);
         leonidaradio::resources::QueryResult after_unlink;
-        CHECK(service.query_selected_at_time(
+        CHECK(restored.query_selected_at_time(
                   "radio", "fictional_demo_radio_01", 1.0, after_unlink) ==
               ManagerError::pack_not_found);
     }
@@ -462,6 +506,7 @@ void test_official_v142_external_and_offline_zip_import() {
     const std::filesystem::path companion = companion_directory("official-v142");
     const std::filesystem::path external = v142_external_directory();
     const std::map<std::string, ExpectedIdentity> expected = expected_from_official_index();
+    std::filesystem::remove_all(companion);
     CHECK(std::filesystem::is_directory(external));
     if (!std::filesystem::is_directory(external)) {
         return;
@@ -475,6 +520,24 @@ void test_official_v142_external_and_offline_zip_import() {
     if (!std::filesystem::is_regular_file(zip_source)) {
         return;
     }
+    const std::string archive_sha256 = sha256_file_hex(zip_source);
+    CHECK(archive_sha256 ==
+          "01bf60dc66a1b78335cf7f2ce26a161d2141403252ea1d03ee1e20b107c2ca58");
+    const std::filesystem::path snapshot_language_directory =
+        companion / "resources" / "languages" / "snapshots" / archive_sha256 / "zh-Hans";
+    std::size_t longest_target_length = 0;
+    for (const wchar_t* name : {L"pack.json", L"music.sqlite", L"npc.sqlite",
+                                L"police_unified.sqlite", L"radio.sqlite"}) {
+        const std::wstring candidate = (snapshot_language_directory / name).wstring();
+        if (candidate.size() > longest_target_length) {
+            longest_target_length = candidate.size();
+        }
+    }
+#ifdef _WIN32
+    // Win32 常规路径上限 MAX_PATH 为 260（含终止符）。若测试输出根过长，
+    // 先把真实目标长度暴露出来，避免误归因为产品快照校验。
+    CHECK(longest_target_length < 260);
+#endif
 
     std::filesystem::path imported_path;
     {
@@ -509,6 +572,21 @@ void test_official_v142_external_and_offline_zip_import() {
                   "radio_audio_1141c7000_00000000_007e6f88_c0001",
                   manager_query) == ManagerError::none);
         CHECK(manager_query.ok() && !manager_query.cue->translated_text.empty());
+        leonidaradio::resources::QueryResult service_external_query;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "audio_1141c7000_00000000_007e6f88",
+                  "radio_audio_1141c7000_00000000_007e6f88_c0001",
+                  service_external_query) == ManagerError::none);
+        CHECK(service_external_query.ok() &&
+              !service_external_query.cue->translated_text.empty());
+        leonidaradio::resources::QueryResult service_external_time;
+        const double external_midpoint =
+            (service_external_query.cue->start_seconds + service_external_query.cue->end_seconds) /
+            2.0;
+        CHECK(service.query_selected_at_time(
+                  "radio", "audio_1141c7000_00000000_007e6f88",
+                  external_midpoint, service_external_time) == ManagerError::none);
+        CHECK(service_external_time.ok());
 
         port.submit({ResourceRequestKind::import_archive, zip_source.wstring(), "zh-Hans"});
         const ResourceSnapshot imported_view = port.snapshot();
@@ -530,6 +608,13 @@ void test_official_v142_external_and_offline_zip_import() {
         CHECK(!imported_path.empty());
         CHECK(imported_view.selected_locale.has_value() &&
               *imported_view.selected_locale == "zh-Hans");
+        leonidaradio::resources::QueryResult service_imported_query;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "audio_1141c7000_00000000_007e6f88",
+                  "radio_audio_1141c7000_00000000_007e6f88_c0001",
+                  service_imported_query) == ManagerError::none);
+        CHECK(service_imported_query.ok() &&
+              !service_imported_query.cue->translated_text.empty());
 
         port.submit({ResourceRequestKind::import_archive, zip_source.wstring(), "zh-Hans"});
         CHECK(port.snapshot().packs.size() == 2);
@@ -591,6 +676,12 @@ void test_invalid_corrupt_and_partial_packages_preserve_selection() {
     port.submit({ResourceRequestKind::select_directory, good.wstring(), "es-419"});
     CHECK(port.snapshot().selected_locale.has_value() && *port.snapshot().selected_locale == "es-419");
     const std::filesystem::path selected = std::filesystem::path(port.snapshot().packs.front().path);
+    leonidaradio::resources::QueryResult retained_query;
+    CHECK(service.query_selected_by_cue_id(
+              "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+              retained_query) == ManagerError::none);
+    CHECK(retained_query.ok() &&
+          retained_query.cue->translated_text == "Estás escuchando el turno nocturno.");
 
     port.submit({ResourceRequestKind::select_directory, corrupt.wstring(), "es-419"});
     CHECK(port.snapshot().packs.size() == 1);
@@ -636,6 +727,18 @@ void test_invalid_corrupt_and_partial_packages_preserve_selection() {
         CHECK(manager.query_by_cue_id("music", "fictional_demo_music_01",
                                       "demo_music_01_c001", music_query) ==
               ManagerError::pack_incomplete);
+        leonidaradio::resources::QueryResult service_radio_query;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  service_radio_query) == ManagerError::none);
+        CHECK(service_radio_query.ok() &&
+              service_radio_query.cue->translated_text ==
+                  "Estás escuchando el turno nocturno.");
+        leonidaradio::resources::QueryResult service_missing_query;
+        CHECK(service.query_selected_by_cue_id(
+                  "music", "fictional_demo_music_01", "demo_music_01_c001",
+                  service_missing_query) == ManagerError::pack_incomplete);
+        CHECK(!service_missing_query.ok());
     }
 
     port.submit({ResourceRequestKind::import_archive, good_zip.wstring(), "es-419"});
@@ -748,6 +851,11 @@ void test_stop_nonblocking_rejects_new_tasks_and_port_lifetime() {
         std::chrono::steady_clock::now() - start);
     CHECK(elapsed.count() < 1000);
     CHECK(service->stopped());
+    leonidaradio::resources::QueryResult stopped_query;
+    CHECK(service->query_selected_at_time(
+              "radio", "fictional_demo_radio_01", 1.0, stopped_query) ==
+          ManagerError::invalid_state);
+    CHECK(!stopped_query.ok());
     service.reset();
     caller.join();
     CHECK(submitted.load());
@@ -765,9 +873,21 @@ void test_stop_nonblocking_rejects_new_tasks_and_port_lifetime() {
 }
 
 void test_port_module_pin_keeps_dll_loaded_until_callbacks_destroyed() {
-    const std::filesystem::path dll = fixture_dll_path();
-    CHECK(std::filesystem::is_regular_file(dll));
-    if (!std::filesystem::is_regular_file(dll)) {
+    const std::filesystem::path built_dll = fixture_dll_path();
+    CHECK(std::filesystem::is_regular_file(built_dll));
+    if (!std::filesystem::is_regular_file(built_dll)) {
+        return;
+    }
+    const std::filesystem::path dll_root = output_root() / "module-pin";
+    std::filesystem::remove_all(dll_root);
+    std::filesystem::create_directories(dll_root);
+    const std::filesystem::path dll = dll_root / built_dll.filename();
+    std::error_code copy_error;
+    std::filesystem::copy_file(built_dll, dll,
+                               std::filesystem::copy_options::overwrite_existing,
+                               copy_error);
+    CHECK(!copy_error && std::filesystem::is_regular_file(dll));
+    if (copy_error || !std::filesystem::is_regular_file(dll)) {
         return;
     }
     HMODULE loaded = LoadLibraryW(dll.wstring().c_str());
@@ -819,7 +939,6 @@ void test_port_module_pin_keeps_dll_loaded_until_callbacks_destroyed() {
                                  reinterpret_cast<LPCWSTR>(module_address),
                                  &loaded) != FALSE);
     }
-    CHECK(FreeLibrary(module_address) != 0);
     port.submit = {};
     port.snapshot = {};
     port.module_pin.release_handle();
@@ -839,6 +958,8 @@ int main(int argc, char** argv) {
             test_first_slice_create_port_and_snapshot();
         } else if (scenario == "directory") {
             test_directory_association_selection_unlink_and_persistence();
+        } else if (scenario == "companion-path") {
+            test_relative_and_empty_companion_directory_rejected_without_cwd_writes();
         } else if (scenario == "missing-identity") {
             test_missing_identity_diagnoses_without_self_fill();
         } else if (scenario == "official-v142") {
@@ -856,6 +977,7 @@ int main(int argc, char** argv) {
     } else {
         test_first_slice_create_port_and_snapshot();
         test_directory_association_selection_unlink_and_persistence();
+        test_relative_and_empty_companion_directory_rejected_without_cwd_writes();
         test_missing_identity_diagnoses_without_self_fill();
         test_official_v142_external_and_offline_zip_import();
         test_invalid_corrupt_and_partial_packages_preserve_selection();
