@@ -1,19 +1,26 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(leonidaradio_resources LANGUAGES CXX)
+project(leonidaradio_resources LANGUAGES C CXX)
 
 add_library(leonidaradio_resources STATIC
     src/subtitle_pack.cpp
     src/language_pack_catalog.cpp
+    src/offline_archive.cpp
 )
+
+add_subdirectory(third_party/miniz miniz)
 
 target_include_directories(leonidaradio_resources
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_compile_features(leonidaradio_resources PUBLIC cxx_std_20)
 target_compile_options(leonidaradio_resources PRIVATE /utf-8)
+target_compile_definitions(leonidaradio_resources PRIVATE NOMINMAX)
+target_link_libraries(leonidaradio_resources PUBLIC miniz)
 
 if(WIN32)
     target_link_libraries(leonidaradio_resources PUBLIC winsqlite3)
@@ -47,4 +54,17 @@ if(BUILD_TESTING)
     target_compile_options(leonidaradio_language_pack_catalog_tests PRIVATE /utf-8)
     add_test(NAME leonidaradio_language_pack_catalog_tests
              COMMAND leonidaradio_language_pack_catalog_tests)
+
+    add_executable(leonidaradio_offline_archive_tests
+        tests/offline_archive_tests.cpp
+    )
+    target_link_libraries(leonidaradio_offline_archive_tests PRIVATE
+        leonidaradio_resources
+    )
+    target_compile_definitions(leonidaradio_offline_archive_tests PRIVATE
+        LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output-archive"
+    )
+    target_compile_options(leonidaradio_offline_archive_tests PRIVATE /utf-8)
+    add_test(NAME leonidaradio_offline_archive_tests
+             COMMAND leonidaradio_offline_archive_tests)
 endif()
