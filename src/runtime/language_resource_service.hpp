@@ -37,6 +37,19 @@ public:
     [[nodiscard]] settings::ResourceServicePort create_port(HMODULE module);
     [[nodiscard]] settings::ResourceSnapshot snapshot() const;
 
+    // 查询始终使用本服务实例内部同一个 LanguagePackManager 的当前选中包。
+    // 不额外创建管理器，不读取待验证数据库来推断独立 ExpectedIdentity。
+    [[nodiscard]] resources::ManagerError query_selected_at_time(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_selected_by_cue_id(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        resources::QueryResult& result) const noexcept;
+
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
