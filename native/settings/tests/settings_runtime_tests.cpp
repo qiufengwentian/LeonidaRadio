@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -25,6 +26,28 @@ std::atomic<bool> g_inject_controller_allocation_failure{false};
 std::atomic<DWORD> g_controller_allocation_thread{0};
 std::atomic<int> g_injected_controller_allocations{0};
 
+BOOL CALLBACK find_own_settings_window(HWND window, LPARAM context) {
+    DWORD process_id = 0;
+    GetWindowThreadProcessId(window, &process_id);
+    if (process_id != GetCurrentProcessId()) {
+        return TRUE;
+    }
+    wchar_t class_name[128]{};
+    if (GetClassNameW(window, class_name, 128) == 0 ||
+        std::wcscmp(class_name, L"LeonidaRadioNativeSettings") != 0) {
+        return TRUE;
+    }
+    *reinterpret_cast<HWND*>(context) = window;
+    return FALSE;
+}
+
+HWND own_settings_window() noexcept {
+    HWND window = nullptr;
+    (void)EnumWindows(
+        &find_own_settings_window, reinterpret_cast<LPARAM>(&window));
+    return window;
+}
+
 }  // namespace
 
 // 标准 C++ 失败注入边界：只在设置窗口已经发布后让下一次 nothrow 控制器分配失败。
@@ -32,7 +55,7 @@ void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
     if (g_inject_controller_allocation_failure.load(std::memory_order_acquire) &&
         GetCurrentThreadId() ==
             g_controller_allocation_thread.load(std::memory_order_relaxed) &&
-        FindWindowW(L"LeonidaRadioNativeSettings", nullptr) != nullptr) {
+        own_settings_window() != nullptr) {
         if (g_inject_controller_allocation_failure.exchange(
                 false, std::memory_order_acq_rel)) {
             g_injected_controller_allocations.fetch_add(1, std::memory_order_relaxed);
@@ -610,7 +633,7 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
     }
     const auto settings_window = [&]() -> HWND {
         SettingsDiagnostics state = controller->diagnostics();
-        return state.running ? FindWindowW(L"LeonidaRadioNativeSettings", nullptr) : nullptr;
+        return state.running ? own_settings_window() : nullptr;
     };
     CHECK(wait_until(3000, [&]() { return controller->diagnostics().running; }));
     SettingsDiagnostics initial = controller->diagnostics();
@@ -651,8 +674,7 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         if (current.hotkey_registered) {
             send_key('0', true, true);
         } else {
-            const HWND window =
-                FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+            const HWND window = own_settings_window();
             if (window == nullptr) {
                 return;
             }
@@ -775,7 +797,7 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         const auto restarted_window = [&]() -> HWND {
             SettingsDiagnostics state = restarted->diagnostics();
             return state.running
-                ? FindWindowW(L"LeonidaRadioNativeSettings", nullptr)
+                ? own_settings_window()
                 : nullptr;
         };
         CHECK(wait_until(3000, [&]() {
@@ -793,8 +815,7 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         const bool restarted_exited = restarted->wait_until_exited(3000);
         if (!restarted_exited) {
             const SettingsDiagnostics stalled = restarted->diagnostics();
-            const HWND window =
-                FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+            const HWND window = own_settings_window();
             std::fprintf(
                 stderr,
                 "STOPDBG running=%d open=%d hud_running=%d hud_exited=%d "
@@ -1000,7 +1021,7 @@ void test_external_hud_port_applies_settings_without_owning_overlay() {
         CHECK(session.scenes.empty());
     }
     // 端口是应用入口：无外部窗口也能启动设置宿主，修改时驱动已有 HUD。
-    const HWND settings_window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    const HWND settings_window = own_settings_window();
     CHECK(settings_window != nullptr);
     CHECK(controller->set_open(true));
     CHECK(wait_until(1200, [&]() { return controller->diagnostics().open; }));
@@ -1057,7 +1078,7 @@ void test_external_hud_port_applies_settings_without_owning_overlay() {
     CHECK(controller->wait_until_exited(3000));
     // 退出设置宿主不会停止或清理现有 HUD 会话。
     pump_messages(80);
-    CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+    CHECK(own_settings_window() == nullptr);
 
     // 外部会话拒绝时，不把失败应用计为成功，也不覆盖控制器上次已接受场景。
     FakeExistingHudSession rejecting;
@@ -1141,7 +1162,7 @@ void test_focus_loss_and_escape_release_the_window() {
     CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
     CHECK(controller->set_open(true));
     CHECK(wait_until(1500, [&]() { return controller->diagnostics().open; }));
-    HWND window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    HWND window = own_settings_window();
     CHECK(window != nullptr);
     if (window != nullptr) {
         // 打开即应取得键盘焦点，无需先点击窗口；Tab/Esc 直接送到焦点窗口。
@@ -1216,7 +1237,7 @@ void test_focus_loss_and_escape_release_the_window() {
         controller->request_stop();
         CHECK(controller->wait_until_exited(3000));
         pump_messages(80);
-        CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+        CHECK(own_settings_window() == nullptr);
     }
 }
 
@@ -1340,7 +1361,7 @@ void test_controller_destruction_releases_owned_resources() {
         controller.reset();
         CHECK(watch.expired());
         pump_messages(80);
-        CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+        CHECK(own_settings_window() == nullptr);
     } else {
         token.reset();
     }
@@ -1380,7 +1401,7 @@ void test_settings_window_does_not_use_constant_alpha_layer() {
         return;
     }
     CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
-    const HWND window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    const HWND window = own_settings_window();
     CHECK(window != nullptr);
     if (window != nullptr) {
         const LONG_PTR extended_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -1625,7 +1646,7 @@ void test_startup_timeout_cancels_late_settings_window() {
     // 窗口发布与取消息都发生在恢复后的晚到 UI 线程；必须等它真正退出，
     // 不能只看恢复瞬间尚不存在的窗口而假通过。
     CHECK(paused_thread.wait_exited(3000) == WAIT_OBJECT_0);
-    HWND leftover = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    HWND leftover = own_settings_window();
     CHECK(leftover == nullptr);
     if (leftover != nullptr) {
         // 只用于让旧实现失败后退出消息循环，避免夹具本身遗留进程。
@@ -1633,7 +1654,7 @@ void test_startup_timeout_cancels_late_settings_window() {
         CHECK(paused_thread.wait_exited(3000) == WAIT_OBJECT_0);
     }
     pump_messages(60);
-    CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+    CHECK(own_settings_window() == nullptr);
 }
 
 // 启动末段控制器分配失败不能遗留已发布的窗口、线程或自有 HUD。
@@ -1661,12 +1682,12 @@ void test_controller_allocation_failure_releases_started_host() {
     // 先证明夹具确实在窗口发布后拦到一次真实控制器分配，再看清理结果。
     CHECK(g_injected_controller_allocations.load(std::memory_order_acquire) == 1);
     const bool host_closed_before_return =
-        FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr;
+        own_settings_window() == nullptr;
     const bool hud_stopped_before_return =
         hud_exit_observations.load(std::memory_order_acquire) == 1;
     CHECK(host_closed_before_return);
     CHECK(hud_stopped_before_return);
-    if (HWND leftover = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    if (HWND leftover = own_settings_window();
         leftover != nullptr) {
         // 只清理旧实现遗留窗口，使其持有对象随 UI 线程退出后析构。
         PostMessageW(leftover, 0x8000u + 0x512u, 0, 0);
@@ -1676,7 +1697,7 @@ void test_controller_allocation_failure_releases_started_host() {
     }
     pump_messages(60);
     if (host_closed_before_return) {
-        CHECK(FindWindowW(L"LeonidaRadioNativeSettings", nullptr) == nullptr);
+        CHECK(own_settings_window() == nullptr);
     }
 }
 
