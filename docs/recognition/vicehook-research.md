@@ -55,3 +55,24 @@
 - [GameSub Overlay 自测](https://github.com/jimokulou2-ops/gamesub-overlay#performance-and-testing) 在 9700X 上四库持续搜索约占 2.6 至 2.8 个逻辑核、3.1 GB 内存。评估时应分别测量识别和绘制开销。
 - [翻译项目](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations) 独立发布字幕包，共用声纹库由 Veyra-LocalizationPlus 提供。[v1.3.0](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.3.0) 的简繁中文均覆盖四类资源。
 - 按[数据契约](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/blob/HEAD/SPEC.md)，先核对 resource_id 和 audio_revision，再按 audio_id 选轨、cue_id 关联译文。源时间以毫秒计，运行库的 a、b 以秒计。游戏内录音标识与 audio_id 的映射仍待验证。
+ 按[数据契约](https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/blob/HEAD/SPEC.md)，先核对 resource_id 和 audio_revision，再按 audio_id 选轨、cue_id 关联译文。源时间以毫秒计，运行库的 a、b 以秒计。游戏内录音标识与 audio_id 的映射仍待验证。
+
+## 2026-12-27 最新核对（v0.35.0）
+
+本节是 2026-12-27 对官方最新发布的静态核对。上方 0.32.0 段落与 0.31.0 记录保留为 2026-12-25 的历史快照；本节更新的是公开版本与命名线索，不推翻此前实机边界。官方最新发布为 `v0.35.0`，`published_at` 为 `2026-12-26T18:21:40Z`，即北京时间 2026-12-27 02:21:40，对应 commit `875d5718aafa2d4f8e121aac78c51dc12f002965`。本轮仅查官方发布页、固定 commit 的 SDK 头文件与 `natives.html` 缓存，未下载发行 zip，未修改 SDK 依赖或游戏目录，也未重做全部 Native 覆盖率统计。[v0.35.0 发布页](https://github.com/0x000NULL/vicehook/releases/tag/v0.35.0) · [固定 commit main.h](https://github.com/0x000NULL/vicehook/blob/875d5718aafa2d4f8e121aac78c51dc12f002965/sdk/inc/main.h) · [固定 commit natives.h](https://github.com/0x000NULL/vicehook/blob/875d5718aafa2d4f8e121aac78c51dc12f002965/sdk/inc/natives.h) · [natives.html](https://github.com/0x000NULL/vicehook/blob/875d5718aafa2d4f8e121aac78c51dc12f002965/docs/wiki/natives.html)
+
+将本地 0.33 的 `main.h` 与固定 0.35 的 `main.h` 去注释、归一化后比较，双方均为 351 条 `VH_API` 声明且集合相同，因此 0.35 在本项目已核对范围内没有新增导出。0.34 与 0.35 的变化集中在 `natives.h` 与 `natives.html` 的大量 Native 命名和类型修正，以及每次 Native 内存检查开销的降低；降低开销一项标注为上游仅在游戏外测，本项目尚未实测帧耗时。这属于公开静态核对结论，不代替目标游戏构建上的运行验证。
+
+`natives.html` 与固定 SDK 的关键候选如下，均为 `inferred-descriptive, not checked in game`。旧 `_0x` 同 hash 条目在本地 0.33 `natives.h` 中已存在，新增命名只改善可读性与线索，不代表新增游戏能力，也不证明这些 hash 在目标构建可用。
+
+| 候选命名 | hash | 缓存页面给出的线索 |
+| --- | --- | --- |
+| `VI_GET_PED_CURRENT_SPEECH_HASH` | `0x56C92433B5671DD7` | 从 ped 语音数据读取当前对白名称 hash，无语音时为 0；脚本常与 `IS_ANY_SPEECH_PLAYING` 并用并比对固定 hash |
+| `VI_GET_CONVERSATION_LINE_TIME_LEFT` | `0x2B5C25E06CA24269` | 按 conversation 与行号给出该行剩余毫秒数，与 `VI_GET_SCRIPTED_CONVERSATION_TIME_LEFT` 同一实现、行数替换为指定行 |
+| `VI_GET_SCRIPTED_CONVERSATION_TIME_LEFT` | `0xE70B727DD6A7A614` | 给出脚本化会话剩余毫秒数，未播放时为 0，按最后一行结束时间减已播放时间 |
+| `VI_IS_POLICE_REPORT_PLAYING` | `0x3228AB1245B77A2D` | 警频通报正在播放或排队等待时为 true，判定依据是通报系统空闲标记关闭 |
+| `VI_GET_RADIO_STATION_INFO` | `0x677FF584DDFB6EF5` | 按电台名称 hash 填充记录，含名称 hash、第二 hash、文本标签与数值 |
+
+实体电台开关与切台回调同样为 `inferred-descriptive, not checked in game`：`VI_ADD_ENTITY_RADIO_ON_OFF_CALLBACK`（`0x162F83ECA6218A46`，`entity, any`，返回回调 id，收到开关布尔值）、`VI_ADD_ENTITY_RADIO_STATION_CALLBACK`（`0x0EBE4BD680AD8903`，`entity, any`，收到新台名称 hash 或 `"off"` hash）、`VI_ADD_PLAYER_RADIO_STATION_CALLBACK`（`0x091882DE52B6EA54`，`any`）以及 `VI_REMOVE_RADIO_CALLBACK`（`0xFDCAF8B7B65A82CA`，`int`）。页面说明 `any` 参数是脚本函数，回调列表由电台管理器维护。
+
+这些命名线索仍不构成四路完整录音到 `audio_id`/clip 位置的实测证明；`radioStationNow` 在关机时保留选台、`audioState` 仅统计插件自己经 `audioPlay`/`audioPlayAt` 播放的音频这两项边界维持不变。按初版 Larp 范围，继续不改游戏目录、不下载或生成音乐。需在人工辅助实机测试中确认四项：语音 hash 到字幕条目及变体的映射、剩余时间在暂停与打断语境中的单位与语义、`VI_IS_POLICE_REPORT_PLAYING` 是否只在警频实际已播出时为真、电台开关与切台回调的参数及所有权契约。本节仅覆盖公开静态核对；上述四项与识别率、同步误差及帧耗时均属实机边界。
