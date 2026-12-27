@@ -298,7 +298,8 @@ if(BUILD_TESTING)
       partial-coverage
       import-failure-keeps-old
       nonblocking-stop
-      real-seam)
+      real-seam
+      port-fail-closed)
     add_test(
       NAME "LeonidaRadio.ProductionResourceWiring.${production_scenario}"
       COMMAND "$<TARGET_FILE:leonidaradio_production_resource_wiring_tests>"
