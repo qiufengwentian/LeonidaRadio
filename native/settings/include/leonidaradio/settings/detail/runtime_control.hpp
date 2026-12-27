@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -28,13 +29,20 @@ enum class PreviewChannel : std::uint8_t {
 };
 
 struct SettingsControl {
-    ~SettingsControl();
+    ~SettingsControl() noexcept;
 
     std::atomic<HWND> window{nullptr};
     HANDLE ui_thread = nullptr;
     HANDLE ready_event = nullptr;
     mutable std::mutex mutex;
     std::mutex lifecycle_mutex;
+    std::condition_variable resource_changed;
+    bool resource_worker_active = false;
+    bool resource_stopped = false;
+    bool resource_task_running = false;
+    bool resource_update_pending = false;
+    ResourceRequest pending_resource_request;
+    ResourceSnapshot resource_snapshot_value;
 
     SettingsOptions options;
     std::unique_ptr<leonidaradio::hud::MapleFont> font;
@@ -68,6 +76,7 @@ constexpr wchar_t kWindowClass[] = L"LeonidaRadioNativeSettings";
 constexpr UINT kMessageOpen = WM_APP + 0x510;
 constexpr UINT kMessageClose = WM_APP + 0x511;
 constexpr UINT kMessageStop = WM_APP + 0x512;
+constexpr UINT kMessageResourceUpdate = WM_APP + 0x513;
 
 [[nodiscard]] bool same_state(
     const SettingsState& left,
@@ -97,8 +106,16 @@ void reset_page_state(SettingsControl& control, SettingsPage page) noexcept;
 [[nodiscard]] bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept;
 void reset_all_state(SettingsControl& control) noexcept;
 [[nodiscard]] bool try_reset_all_state(SettingsControl& control) noexcept;
+void post_resource_update(SettingsControl& control) noexcept;
+[[nodiscard]] bool try_request_resource(
+    SettingsControl& control,
+    const ResourceRequest& request) noexcept;
+DWORD WINAPI resource_worker_entry(void* parameter) noexcept;
+void stop_resource_worker(SettingsControl& control) noexcept;
 void post_stop_message_locked(SettingsControl& control) noexcept;
 void layout_rects(SettingsControl& control) noexcept;
+void configure_ui_test_picker(
+    std::function<std::wstring(bool folder)> handler) noexcept;
 
 bool create_settings_window(SettingsControl& control);
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept;

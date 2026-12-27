@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -279,9 +280,225 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.focused = control.focused;
     diag.capture_active = control.capture_active;
     diag.state = control.state_snapshot;
+    diag.resources = control.resource_snapshot_value;
     if (control.shutting_down) {
         post_stop_message_locked(control);
     }
+}
+
+void post_resource_update(SettingsControl& control) noexcept {
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        (void)PostMessageW(window, kMessageResourceUpdate, 0, 0);
+    }
+}
+
+namespace {
+
+const wchar_t* action_name(ResourceRequestKind kind) noexcept {
+    switch (kind) {
+        case ResourceRequestKind::refresh:
+            return L"refresh";
+        case ResourceRequestKind::select_directory:
+            return L"select_directory";
+        case ResourceRequestKind::import_archive:
+            return L"import_archive";
+        case ResourceRequestKind::select_pack:
+            return L"select_pack";
+        case ResourceRequestKind::unlink_external:
+            return L"unlink_external";
+    }
+    return L"unknown";
+}
+
+bool valid_request(const ResourceRequest& request) noexcept {
+    switch (request.kind) {
+        case ResourceRequestKind::refresh:
+        case ResourceRequestKind::unlink_external:
+            return true;
+        case ResourceRequestKind::select_directory:
+        case ResourceRequestKind::import_archive:
+            return !request.request_path.empty();
+        case ResourceRequestKind::select_pack:
+            return !request.locale.empty();
+    }
+    return false;
+}
+
+struct ResourceWorkerContext {
+    std::shared_ptr<SettingsControl> control;
+    ResourceServicePort resource_port;
+};
+
+const wchar_t* resource_failure_message() noexcept {
+    return L"资源服务请求失败，已保留当前选择。";
+}
+
+void resource_worker(ResourceWorkerContext& context) noexcept {
+    SettingsControl& control = *context.control;
+    ResourceServicePort& port = context.resource_port;
+    for (;;) {
+        ResourceRequest request;
+        {
+            std::unique_lock lock(control.mutex);
+            control.resource_changed.wait(lock, [&]() {
+                return control.resource_stopped ||
+                       control.resource_task_running;
+            });
+            if (control.resource_stopped) {
+                break;
+            }
+            request = control.pending_resource_request;
+            control.pending_resource_request = {};
+        }
+
+        ResourceSnapshot result;
+        bool submitted = false;
+        try {
+            if (port.submit && port.snapshot) {
+                port.submit(request);
+                result = port.snapshot();
+                submitted = true;
+            }
+        } catch (...) {
+            submitted = false;
+            result = {};
+        }
+        const bool failed =
+            !submitted ||
+            result.availability != ResourceServiceAvailability::ready;
+        if (failed) {
+            result.availability = ResourceServiceAvailability::failed;
+            if (result.status_message.empty()) {
+                result.status_message = resource_failure_message();
+            }
+        }
+
+        bool stopped = false;
+        {
+            std::lock_guard lock(control.mutex);
+            stopped = control.resource_stopped;
+            ResourceTaskSnapshot task = control.resource_snapshot_value.task;
+            task.running = false;
+            task.completed_count += 1;
+            if (failed) {
+                task.failed_count += 1;
+            }
+            task.last_action = action_name(request.kind);
+            if (stopped) {
+                if (failed) {
+                    task.last_error = result.status_message;
+                } else {
+                    task.last_error.clear();
+                }
+                control.resource_snapshot_value.task = std::move(task);
+                control.resource_task_running = false;
+                control.resource_update_pending = false;
+                publish_locked(control);
+            } else {
+                const ResourceSnapshot previous =
+                    control.resource_snapshot_value;
+                if (failed) {
+                    result.packs = previous.packs;
+                    result.selected_locale = previous.selected_locale;
+                    task.last_error = result.status_message;
+                } else {
+                    task.last_error.clear();
+                }
+                result.task = std::move(task);
+                control.resource_snapshot_value = std::move(result);
+                control.resource_task_running = false;
+                control.resource_update_pending = true;
+                publish_locked(control);
+            }
+        }
+        control.resource_changed.notify_all();
+        if (stopped) {
+            break;
+        }
+        post_resource_update(control);
+    }
+
+    {
+        std::lock_guard lock(control.mutex);
+        control.resource_worker_active = false;
+        control.resource_update_pending = false;
+        control.resource_snapshot_value.task.running = false;
+        if (control.resource_task_running) {
+            control.resource_task_running = false;
+            control.pending_resource_request = {};
+            publish_locked(control);
+        }
+    }
+    control.resource_changed.notify_all();
+}
+
+}  // namespace
+
+bool try_request_resource(
+    SettingsControl& control,
+    const ResourceRequest& request) noexcept {
+    if (!valid_request(request)) {
+        return false;
+    }
+    bool update = false;
+    bool accepted = false;
+    {
+        std::lock_guard lock(control.mutex);
+        if (!control.options.resource_port.submit ||
+            !control.options.resource_port.snapshot) {
+            return false;
+        }
+        if (control.shutting_down ||
+            control.resource_stopped ||
+            !control.resource_worker_active) {
+            control.resource_snapshot_value.task.stop_rejected_count += 1;
+            control.resource_update_pending = true;
+            publish_locked(control);
+            update = true;
+        } else if (control.resource_task_running) {
+            control.resource_snapshot_value.task.duplicate_rejected_count += 1;
+            control.resource_update_pending = true;
+            publish_locked(control);
+            update = true;
+        } else {
+            control.resource_task_running = true;
+            control.pending_resource_request = request;
+            control.resource_snapshot_value.task.running = true;
+            control.resource_snapshot_value.task.accepted_count += 1;
+            control.resource_snapshot_value.task.last_action =
+                action_name(request.kind);
+            control.resource_snapshot_value.task.last_error.clear();
+            control.resource_update_pending = true;
+            publish_locked(control);
+            accepted = true;
+            update = true;
+        }
+    }
+    if (accepted) {
+        control.resource_changed.notify_one();
+    }
+    if (update) {
+        post_resource_update(control);
+    }
+    return accepted;
+}
+
+void stop_resource_worker(SettingsControl& control) noexcept {
+    {
+        std::lock_guard lock(control.mutex);
+        control.resource_stopped = true;
+    }
+    control.resource_changed.notify_all();
+}
+
+DWORD WINAPI resource_worker_entry(void* parameter) noexcept {
+    std::unique_ptr<ResourceWorkerContext> context(
+        static_cast<ResourceWorkerContext*>(parameter));
+    if (context != nullptr) {
+        resource_worker(*context);
+    }
+    return 0;
 }
 
 void refresh_preview(SettingsControl& control) {
@@ -444,6 +661,10 @@ void reset_all_state(SettingsControl& control) noexcept {
     (void)try_reset_all_state(control);
 }
 
+const wchar_t* unavailable_message() noexcept {
+    return L"资源服务尚未接入，请在资源管理后续接线完成后使用。";
+}
+
 }  // namespace detail
 
 using namespace leonidaradio::hud;
@@ -471,7 +692,7 @@ SettingsController::SettingsController(
 SettingsController::~SettingsController() {
     request_stop();
     (void)wait_until_exited(5000);
-    // 有界等待超时时控制块由 UI 线程最后释放；线程已退出时在此同步释放全部资源。
+    // UI 或资源线程仍持有控制块时，由最后退出的线程释放。
     control_.reset();
 }
 
@@ -482,8 +703,9 @@ bool SettingsController::start(
     if (options.config_path.empty() || options.font_path.empty()) {
         return false;
     }
+    std::shared_ptr<detail::SettingsControl> control;
     try {
-        auto control = std::make_shared<detail::SettingsControl>();
+        control = std::make_shared<detail::SettingsControl>();
         control->options = options;
         control->diagnostics.load_status =
             load_settings_file(options.config_path, control->state_snapshot);
@@ -503,6 +725,41 @@ bool SettingsController::start(
 
         control->diagnostics.hud_scene = detail::make_hud_scene(
             control->state_snapshot, options.font_path);
+        if (options.resource_port.submit && options.resource_port.snapshot) {
+            try {
+                control->resource_snapshot_value =
+                    control->options.resource_port.snapshot();
+            } catch (...) {
+                control->resource_snapshot_value = {};
+                control->resource_snapshot_value.availability =
+                    ResourceServiceAvailability::failed;
+                control->resource_snapshot_value.status_message =
+                    L"资源快照读取失败。";
+            }
+            control->resource_snapshot_value.task.running = false;
+            auto worker_context =
+                std::make_unique<detail::ResourceWorkerContext>();
+            worker_context->control = control;
+            worker_context->resource_port =
+                control->options.resource_port;
+            control->resource_worker_active = true;
+            HANDLE worker_thread = CreateThread(
+                nullptr,
+                0,
+                &detail::resource_worker_entry,
+                worker_context.get(),
+                0,
+                nullptr);
+            if (worker_thread == nullptr) {
+                control->resource_worker_active = false;
+                return false;
+            }
+            worker_context.release();
+            CloseHandle(worker_thread);
+        } else {
+            control->resource_snapshot_value.status_message =
+                detail::unavailable_message();
+        }
         if (!detail::has_external_hud(*control)) {
             HudOverlayOptions hud_options;
             hud_options.target_window = options.owner_window;
@@ -535,14 +792,19 @@ bool SettingsController::start(
             detail::refresh_preview(*control);
             detail::publish_locked(*control);
         }
+
         control->ready_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (control->ready_event == nullptr) {
+            (void)detail::shutdown_ui_thread(*control, 5000);
+            detail::stop_resource_worker(*control);
             std::lock_guard lock(control->mutex);
             detail::stop_owned_overlay(control->hud);
             return false;
         }
         auto* thread_start = new (std::nothrow) detail::SettingsUiThreadStart;
         if (thread_start == nullptr) {
+            (void)detail::shutdown_ui_thread(*control, 5000);
+            detail::stop_resource_worker(*control);
             std::lock_guard lock(control->mutex);
             detail::stop_owned_overlay(control->hud);
             return false;
@@ -556,6 +818,8 @@ bool SettingsController::start(
                     &module) == FALSE ||
                 module == nullptr) {
                 delete thread_start;
+                (void)detail::shutdown_ui_thread(*control, 5000);
+                detail::stop_resource_worker(*control);
                 std::lock_guard lock(control->mutex);
                 detail::stop_owned_overlay(control->hud);
                 return false;
@@ -574,6 +838,8 @@ bool SettingsController::start(
                 FreeLibrary(thread_start->module);
             }
             delete thread_start;
+            (void)detail::shutdown_ui_thread(*control, 5000);
+            detail::stop_resource_worker(*control);
             std::lock_guard lock(control->mutex);
             detail::stop_owned_overlay(control->hud);
             return false;
@@ -587,6 +853,7 @@ bool SettingsController::start(
         }
         if (wait != WAIT_OBJECT_0 || !window_ready) {
             (void)detail::shutdown_ui_thread(*control, 5000);
+            detail::stop_resource_worker(*control);
             std::lock_guard lock(control->mutex);
             detail::stop_owned_overlay(control->hud);
             return false;
@@ -598,12 +865,16 @@ bool SettingsController::start(
         out.reset(new (std::nothrow) SettingsController(control));
         if (out == nullptr) {
             (void)detail::shutdown_ui_thread(*control, 5000);
+            detail::stop_resource_worker(*control);
             std::lock_guard lock(control->mutex);
             detail::stop_owned_overlay(control->hud);
             return false;
         }
         return true;
     } catch (...) {
+        if (control != nullptr) {
+            detail::stop_resource_worker(*control);
+        }
         out.reset();
         return false;
     }
@@ -615,6 +886,22 @@ SettingsState SettingsController::state() const noexcept {
     }
     std::lock_guard lock(control_->mutex);
     return control_->state_snapshot;
+}
+
+bool SettingsController::request_resource(
+    const ResourceRequest& request) noexcept {
+    if (control_ == nullptr) {
+        return false;
+    }
+    return detail::try_request_resource(*control_, request);
+}
+
+ResourceSnapshot SettingsController::resource_snapshot() const noexcept {
+    if (control_ == nullptr) {
+        return {};
+    }
+    std::lock_guard lock(control_->mutex);
+    return control_->diagnostics.resources;
 }
 
 SettingsDiagnostics SettingsController::diagnostics() const noexcept {
@@ -770,8 +1057,10 @@ void SettingsController::request_stop() noexcept {
     {
         std::lock_guard lock(control_->mutex);
         control_->shutting_down = true;
+        control_->resource_stopped = true;
         detail::post_stop_message_locked(*control_);
     }
+    control_->resource_changed.notify_all();
 }
 
 bool SettingsController::wait_until_exited(
@@ -787,11 +1076,14 @@ bool SettingsController::wait_until_exited(
     {
         std::lock_guard lock(control_->mutex);
         control_->shutting_down = true;
+        control_->resource_stopped = true;
+        detail::post_stop_message_locked(*control_);
         if (!detail::has_external_hud(*control_)) {
             // 在锁内摘除所有权：诊断读取与自有 HUD 的停止/释放不会再指向同一对象。
             owned_overlay = std::move(control_->hud);
         }
     }
+    control_->resource_changed.notify_all();
     return detail::stop_owned_overlay(owned_overlay);
 }
 
