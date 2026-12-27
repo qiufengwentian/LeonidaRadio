@@ -1,0 +1,738 @@
+#include "leonidaradio/resources/language_pack_manager.hpp"
+
+#include "json.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace leonidaradio::resources {
+
+namespace {
+
+constexpr std::string_view kStateFileName = "language_pack_state.json";
+constexpr std::int64_t kStateSchemaVersion = 1;
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const std::wstring wide = path.wstring();
+    if (wide.empty()) {
+        return {};
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return {};
+    }
+    std::string result(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
+        result.data(), size, nullptr, nullptr);
+    return result;
+#else
+    const std::u8string utf8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+#endif
+}
+
+std::filesystem::path path_from_utf8(const std::string& text) {
+#ifdef _WIN32
+    if (text.empty()) {
+        return {};
+    }
+    const int size = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+        nullptr, 0);
+    if (size <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+        wide.data(), size);
+    return std::filesystem::path(wide);
+#else
+    return std::filesystem::path(reinterpret_cast<const char8_t*>(text.data()), text.size());
+#endif
+}
+
+std::string json_string(std::string_view text) {
+    std::string escaped;
+    escaped.reserve(text.size() + 2);
+    escaped.push_back('"');
+    for (const char ch : text) {
+        switch (ch) {
+            case '"': escaped += "\\\""; break;
+            case '\\': escaped += "\\\\"; break;
+            case '\b': escaped += "\\b"; break;
+            case '\f': escaped += "\\f"; break;
+            case '\n': escaped += "\\n"; break;
+            case '\r': escaped += "\\r"; break;
+            case '\t': escaped += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(ch) < 0x20) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    escaped += "\\u00";
+                    escaped.push_back(kHex[(static_cast<unsigned char>(ch) >> 4) & 0xF]);
+                    escaped.push_back(kHex[static_cast<unsigned char>(ch) & 0xF]);
+                } else {
+                    escaped.push_back(ch);
+                }
+        }
+    }
+    escaped.push_back('"');
+    return escaped;
+}
+
+bool read_text_file(const std::filesystem::path& path, std::string& out) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        return false;
+    }
+    std::ostringstream contents;
+    contents << stream.rdbuf();
+    if (stream.bad()) {
+        return false;
+    }
+    out = contents.str();
+    return true;
+}
+
+struct PersistedState {
+    std::vector<std::filesystem::path> associated_paths;
+    std::optional<std::filesystem::path> selected_path;
+};
+
+bool parse_state(const std::string& text, PersistedState& out) {
+    JsonValue root;
+    if (!JsonParser(text).parse(root) || root.kind != JsonKind::object) {
+        return false;
+    }
+    std::int64_t schema_version = 0;
+    if (!parse_integer_field(root, "schema_version", schema_version) ||
+        schema_version != kStateSchemaVersion) {
+        return false;
+    }
+    const auto associations = root.object.find("associated_paths");
+    if (associations == root.object.end() ||
+        associations->second.kind != JsonKind::array) {
+        return false;
+    }
+    std::set<std::string> seen;
+    for (const JsonValue& item : associations->second.array) {
+        if (item.kind != JsonKind::string || item.string.empty()) {
+            return false;
+        }
+        const std::filesystem::path path = path_from_utf8(item.string);
+        if (path.empty() || !seen.insert(item.string).second) {
+            return false;
+        }
+        out.associated_paths.push_back(path);
+    }
+    const auto selected = root.object.find("selected_path");
+    if (selected == root.object.end()) {
+        return false;
+    }
+    if (selected->second.kind == JsonKind::string) {
+        if (selected->second.string.empty()) {
+            return false;
+        }
+        out.selected_path = path_from_utf8(selected->second.string);
+        if (out.selected_path->empty()) {
+            return false;
+        }
+    } else if (selected->second.kind != JsonKind::null_value) {
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::string> serialize_state(const PersistedState& state) {
+    std::string text = "{\"schema_version\":1,\"associated_paths\":[";
+    for (std::size_t index = 0; index < state.associated_paths.size(); ++index) {
+        if (index != 0) {
+            text.push_back(',');
+        }
+        const std::string path = path_to_utf8(state.associated_paths[index]);
+        if (path.empty()) {
+            return std::nullopt;
+        }
+        text += json_string(path);
+    }
+    text += "],\"selected_path\":";
+    if (state.selected_path.has_value()) {
+        const std::string path = path_to_utf8(*state.selected_path);
+        if (path.empty()) {
+            return std::nullopt;
+        }
+        text += json_string(path);
+    } else {
+        text += "null";
+    }
+    text += "}\n";
+    return text;
+}
+
+#ifdef _WIN32
+bool write_all_bytes(HANDLE file, std::string_view text) {
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(
+            text.size() - offset, 1024u * 1024u));
+        DWORD written = 0;
+        if (WriteFile(file, text.data() + offset, chunk, &written, nullptr) == 0 ||
+            written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    return FlushFileBuffers(file) != 0;
+}
+
+bool remove_stale_temp_file(const std::filesystem::path& temp_path) {
+    const DWORD attributes = GetFileAttributesW(temp_path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return false;
+    }
+    if (DeleteFileW(temp_path.c_str()) != 0) {
+        return true;
+    }
+    return GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+#else
+bool write_all_bytes(int file, std::string_view text) {
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const ssize_t written =
+            ::write(file, text.data() + offset, text.size() - offset);
+        if (written <= 0) {
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+    return ::fsync(file) == 0;
+}
+
+bool remove_stale_temp_file(const std::filesystem::path& temp_path) {
+    struct stat info {};
+    if (::lstat(temp_path.c_str(), &info) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        return false;
+    }
+    return ::unlink(temp_path.c_str()) == 0 || errno == ENOENT;
+}
+#endif
+
+bool commit_state(
+    const std::filesystem::path& companion_directory,
+    const PersistedState& state) {
+    const std::optional<std::string> serialized = serialize_state(state);
+    if (!serialized.has_value()) {
+        return false;
+    }
+    const std::string& text = *serialized;
+    std::error_code error;
+    std::filesystem::create_directories(companion_directory, error);
+    if (error) {
+        return false;
+    }
+    const std::filesystem::path state_path = companion_directory / kStateFileName;
+    const std::filesystem::path temp_path =
+        companion_directory / ("." + std::string(kStateFileName) + ".tmp");
+#ifdef _WIN32
+    const std::wstring state_wide = state_path.wstring();
+    const DWORD existing_attributes = GetFileAttributesW(state_wide.c_str());
+    if (existing_attributes != INVALID_FILE_ATTRIBUTES &&
+        (existing_attributes &
+         (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return false;
+    }
+    const std::wstring temp_wide = temp_path.wstring();
+    if (!remove_stale_temp_file(temp_path)) {
+        return false;
+    }
+    const HANDLE file = CreateFileW(
+        temp_wide.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const bool written = write_all_bytes(file, text);
+    CloseHandle(file);
+    if (!written) {
+        DeleteFileW(temp_wide.c_str());
+        return false;
+    }
+    if (MoveFileExW(
+            temp_wide.c_str(), state_wide.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        DeleteFileW(temp_wide.c_str());
+        return false;
+    }
+    return true;
+#else
+    struct stat state_info {};
+    if (::lstat(state_path.c_str(), &state_info) == 0 &&
+        !S_ISREG(state_info.st_mode)) {
+        return false;
+    }
+    if (!remove_stale_temp_file(temp_path)) {
+        return false;
+    }
+    const int file = ::open(
+        temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (file < 0) {
+        return false;
+    }
+    const bool written = write_all_bytes(file, text);
+    if (::close(file) != 0 || !written) {
+        ::unlink(temp_path.c_str());
+        return false;
+    }
+    if (::rename(temp_path.c_str(), state_path.c_str()) != 0) {
+        ::unlink(temp_path.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
+std::filesystem::path canonical_key(const std::filesystem::path& path) {
+    std::error_code error;
+    const std::filesystem::path absolute =
+        std::filesystem::absolute(path, error).lexically_normal();
+    if (error) {
+        return absolute;
+    }
+    const std::filesystem::path canonical =
+        std::filesystem::weakly_canonical(absolute, error).lexically_normal();
+    return error ? absolute.lexically_normal() : canonical;
+}
+
+bool same_path_component(
+    const std::filesystem::path& left,
+    const std::filesystem::path& right) {
+#ifdef _WIN32
+    const std::wstring left_text = left.native();
+    const std::wstring right_text = right.native();
+    return CompareStringOrdinal(
+               left_text.data(), static_cast<int>(left_text.size()),
+               right_text.data(), static_cast<int>(right_text.size()), TRUE) ==
+           CSTR_EQUAL;
+#else
+    return left == right;
+#endif
+}
+
+bool same_path(const std::filesystem::path& left, const std::filesystem::path& right) {
+    const std::filesystem::path left_key = canonical_key(left);
+    const std::filesystem::path right_key = canonical_key(right);
+    auto left_part = left_key.begin();
+    auto right_part = right_key.begin();
+    for (; left_part != left_key.end() && right_part != right_key.end();
+         ++left_part, ++right_part) {
+        if (!same_path_component(*left_part, *right_part)) {
+            return false;
+        }
+    }
+    return left_part == left_key.end() && right_part == right_key.end();
+}
+
+bool is_inside(const std::filesystem::path& path, const std::filesystem::path& root) {
+    const std::filesystem::path candidate = canonical_key(path);
+    const std::filesystem::path parent = canonical_key(root);
+    auto candidate_part = candidate.begin();
+    auto parent_part = parent.begin();
+    for (; parent_part != parent.end(); ++parent_part, ++candidate_part) {
+        if (candidate_part == candidate.end() ||
+            !same_path_component(*candidate_part, *parent_part)) {
+            return false;
+        }
+    }
+    return candidate_part != candidate.end();
+}
+
+class CompanionCommitLock {
+public:
+    explicit CompanionCommitLock(const std::filesystem::path& companion_directory) {
+#ifdef _WIN32
+        const std::wstring key = canonical_key(companion_directory).native();
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const wchar_t character : key) {
+            hash ^= static_cast<std::uint16_t>(character);
+            hash *= 1099511628211ULL;
+        }
+        static constexpr wchar_t kHex[] = L"0123456789abcdef";
+        std::wstring name = L"Local\\LeonidaRadio.LanguagePackState.";
+        name.reserve(name.size() + 16);
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            name.push_back(kHex[(hash >> shift) & 0xF]);
+        }
+        handle_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (handle_ == nullptr) {
+            return;
+        }
+        const DWORD wait = WaitForSingleObject(handle_, INFINITE);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            acquired_ = true;
+            return;
+        }
+        CloseHandle(handle_);
+        handle_ = nullptr;
+#else
+        mutex().lock();
+        acquired_ = true;
+#endif
+    }
+
+    CompanionCommitLock(const CompanionCommitLock&) = delete;
+    CompanionCommitLock& operator=(const CompanionCommitLock&) = delete;
+
+    ~CompanionCommitLock() {
+#ifdef _WIN32
+        if (handle_ != nullptr) {
+            if (acquired_) {
+                ReleaseMutex(handle_);
+            }
+            CloseHandle(handle_);
+        }
+#else
+        if (acquired_) {
+            mutex().unlock();
+        }
+#endif
+    }
+
+    [[nodiscard]] bool acquired() const noexcept {
+        return acquired_;
+    }
+
+private:
+#ifndef _WIN32
+    static std::mutex& mutex() {
+        static std::mutex value;
+        return value;
+    }
+#endif
+
+#ifdef _WIN32
+    HANDLE handle_ = nullptr;
+#endif
+    bool acquired_ = false;
+};
+
+ManagedPack to_managed_pack(const LanguagePackEntry& entry, bool external) {
+    ManagedPack pack;
+    pack.path = entry.path;
+    pack.locale = entry.locale;
+    pack.subtitle_revision = entry.subtitle_revision;
+    pack.size_bytes = entry.size_bytes;
+    pack.updated_at = entry.updated_at;
+    pack.external = external;
+    pack.selectable = entry.active;
+    pack.resources = entry.resources;
+    pack.rejected_resources = entry.rejected_resources;
+    pack.total_cues = entry.total_cues;
+    pack.translated_cues = entry.translated_cues;
+    pack.untranslated_cues = entry.untranslated_cues;
+    return pack;
+}
+
+}  // namespace
+
+struct LanguagePackManager::Impl {
+    std::filesystem::path companion_directory;
+    std::map<std::string, ExpectedIdentity> expected_by_resource;
+    mutable std::mutex mutex;
+    PersistedState state;
+    std::vector<ManagedPack> packs;
+
+    Impl(std::filesystem::path companion,
+         std::map<std::string, ExpectedIdentity> expected)
+        : companion_directory(std::move(companion)),
+          expected_by_resource(std::move(expected)) {
+        load();
+    }
+
+    void load() {
+        reload_state_locked();
+    }
+
+    void reload_state_locked() {
+        PersistedState loaded;
+        std::string text;
+        if (read_text_file(companion_directory / kStateFileName, text) &&
+            parse_state(text, loaded)) {
+            state = std::move(loaded);
+        } else {
+            state = PersistedState{};
+        }
+        refresh_locked();
+    }
+
+    void refresh_locked() {
+        packs.clear();
+        std::vector<std::filesystem::path> seen;
+        for (const auto& path : state.associated_paths) {
+            if (std::any_of(seen.begin(), seen.end(), [&](const auto& existing) {
+                    return same_path(existing, path);
+                })) {
+                continue;
+            }
+            seen.push_back(path);
+            LanguagePackCatalog catalog;
+            const LanguagePackStatus status =
+                list_language_pack_directory(path, expected_by_resource, catalog);
+            (void)status;
+            const bool external = !is_inside(path, companion_directory);
+            if (catalog.packs.empty()) {
+                ManagedPack pack;
+                pack.path = path;
+                pack.external = external;
+                packs.push_back(std::move(pack));
+                continue;
+            }
+            for (const auto& entry : catalog.packs) {
+                packs.push_back(to_managed_pack(entry, external));
+            }
+        }
+        if (state.selected_path.has_value() &&
+            std::none_of(packs.begin(), packs.end(), [&](const ManagedPack& pack) {
+                return pack.selectable && same_path(pack.path, *state.selected_path);
+            })) {
+            state.selected_path.reset();
+        }
+    }
+
+    bool validate_selected_locked() const {
+        if (!state.selected_path.has_value()) {
+            return true;
+        }
+        return std::any_of(packs.begin(), packs.end(), [&](const ManagedPack& pack) {
+            return pack.selectable && same_path(pack.path, *state.selected_path);
+        });
+    }
+
+    ManagerError save_locked(PersistedState candidate) {
+        if (!commit_state(companion_directory, candidate)) {
+            return ManagerError::persistence_failed;
+        }
+        state = std::move(candidate);
+        refresh_locked();
+        return ManagerError::none;
+    }
+
+    template <typename Operation>
+    ManagerError with_latest_state(Operation&& operation) {
+        std::lock_guard<std::mutex> guard(mutex);
+        CompanionCommitLock companion_lock(companion_directory);
+        if (!companion_lock.acquired()) {
+            return ManagerError::persistence_failed;
+        }
+        reload_state_locked();
+        return operation();
+    }
+
+    ManagerError associate(const std::filesystem::path& directory) {
+        return with_latest_state([&] {
+            LanguagePackCatalog catalog;
+            const LanguagePackStatus status =
+                list_language_pack_directory(directory, expected_by_resource, catalog);
+            if (status == LanguagePackStatus::rejected ||
+                catalog.packs.size() != 1 || !catalog.packs.front().active) {
+                return ManagerError::association_rejected;
+            }
+            const auto existing = std::find_if(
+                state.associated_paths.begin(), state.associated_paths.end(),
+                [&](const std::filesystem::path& path) {
+                    return same_path(path, directory);
+                });
+            if (existing != state.associated_paths.end()) {
+                return ManagerError::none;
+            }
+            PersistedState candidate = state;
+            candidate.associated_paths.push_back(directory);
+            return save_locked(std::move(candidate));
+        });
+    }
+
+    ManagerError unassociate(const std::filesystem::path& directory) {
+        return with_latest_state([&] {
+            const std::size_t index = static_cast<std::size_t>(
+                std::find_if(
+                    state.associated_paths.begin(), state.associated_paths.end(),
+                    [&](const std::filesystem::path& path) {
+                        return same_path(path, directory);
+                    }) -
+                state.associated_paths.begin());
+            if (index == state.associated_paths.size()) {
+                return ManagerError::pack_not_found;
+            }
+            PersistedState candidate = state;
+            candidate.associated_paths.erase(
+                candidate.associated_paths.begin() +
+                static_cast<std::ptrdiff_t>(index));
+            if (candidate.selected_path.has_value() &&
+                same_path(*candidate.selected_path, directory)) {
+                candidate.selected_path.reset();
+            }
+            return save_locked(std::move(candidate));
+        });
+    }
+
+    ManagerError select(const std::filesystem::path& directory) {
+        return with_latest_state([&] {
+            const auto existing = std::find_if(
+                state.associated_paths.begin(), state.associated_paths.end(),
+                [&](const std::filesystem::path& path) {
+                    return same_path(path, directory);
+                });
+            if (existing == state.associated_paths.end()) {
+                return ManagerError::pack_not_found;
+            }
+            LanguagePackCatalog catalog;
+            const LanguagePackStatus status =
+                list_language_pack_directory(*existing, expected_by_resource, catalog);
+            if (status == LanguagePackStatus::rejected || catalog.packs.size() != 1 ||
+                !catalog.packs.front().active) {
+                return ManagerError::pack_incomplete;
+            }
+            PersistedState candidate = state;
+            candidate.selected_path = *existing;
+            return save_locked(std::move(candidate));
+        });
+    }
+
+    ManagerError query_at_time_impl(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        QueryResult& result) const {
+        result = QueryResult{};
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!validate_selected_locked() || !state.selected_path.has_value()) {
+            return ManagerError::pack_not_found;
+        }
+        const auto expected = expected_by_resource.find(resource_id);
+        if (expected == expected_by_resource.end()) {
+            return ManagerError::pack_incomplete;
+        }
+        std::optional<SubtitlePack> pack;
+        if (SubtitlePack::open(*state.selected_path / (resource_id + ".sqlite"),
+                               expected->second, pack) != ResourceError::none) {
+            return ManagerError::pack_incomplete;
+        }
+        const ResourceError error = pack->query_at_time(audio_id, seconds, result);
+        return error == ResourceError::none ? ManagerError::none
+                                            : ManagerError::query_failed;
+    }
+
+    ManagerError query_by_cue_id_impl(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        QueryResult& result) const {
+        result = QueryResult{};
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!validate_selected_locked() || !state.selected_path.has_value()) {
+            return ManagerError::pack_not_found;
+        }
+        const auto expected = expected_by_resource.find(resource_id);
+        if (expected == expected_by_resource.end()) {
+            return ManagerError::pack_incomplete;
+        }
+        std::optional<SubtitlePack> pack;
+        if (SubtitlePack::open(*state.selected_path / (resource_id + ".sqlite"),
+                               expected->second, pack) != ResourceError::none) {
+            return ManagerError::pack_incomplete;
+        }
+        const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
+        return error == ResourceError::none ? ManagerError::none
+                                            : ManagerError::query_failed;
+    }
+
+    ManagerSnapshot snapshot_locked() const {
+        ManagerSnapshot view;
+        view.packs = packs;
+        if (validate_selected_locked()) {
+            view.selected_path = state.selected_path;
+        }
+        return view;
+    }
+};
+
+LanguagePackManager::LanguagePackManager(
+    std::filesystem::path companion_directory,
+    std::map<std::string, ExpectedIdentity> expected_by_resource)
+    : impl_(std::make_unique<Impl>(std::move(companion_directory),
+                                   std::move(expected_by_resource))) {}
+
+LanguagePackManager::LanguagePackManager(LanguagePackManager&&) noexcept = default;
+LanguagePackManager& LanguagePackManager::operator=(LanguagePackManager&&) noexcept = default;
+LanguagePackManager::~LanguagePackManager() = default;
+
+ManagerError LanguagePackManager::associate_directory(const std::filesystem::path& directory) {
+    return impl_->associate(directory);
+}
+
+ManagerError LanguagePackManager::unassociate_directory(const std::filesystem::path& directory) {
+    return impl_->unassociate(directory);
+}
+
+ManagerError LanguagePackManager::select_pack(const std::filesystem::path& directory) {
+    return impl_->select(directory);
+}
+
+ManagerError LanguagePackManager::query_at_time(
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double seconds,
+    QueryResult& result) const {
+    return impl_->query_at_time_impl(resource_id, audio_id, seconds, result);
+}
+
+ManagerError LanguagePackManager::query_by_cue_id(
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    QueryResult& result) const {
+    return impl_->query_by_cue_id_impl(resource_id, audio_id, cue_id, result);
+}
+
+ManagerSnapshot LanguagePackManager::snapshot() const {
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    return impl_->snapshot_locked();
+}
+
+}  // namespace leonidaradio::resources
