@@ -70,7 +70,20 @@ std::wstring resource_status_line(
         if (message == core_text.unavailable) {
             return std::wstring(text.unavailable);
         }
-        return message;
+        const std::wstring_view message_view = message;
+        const std::wstring_view translated =
+            resource_status_translation(language, message_view);
+        if (!translated.empty()) {
+            return std::wstring(translated);
+        }
+        if (language == UiLanguage::english &&
+            message.find(L"cues ") != std::wstring::npos &&
+            message.find(L"missing ") != std::wstring::npos) {
+            return message;
+        }
+        return language == UiLanguage::simplify_chinese
+            ? message
+            : localized_service_message(language, message_view);
     };
     if (resources.task.running) {
         return std::wstring(text.processing);
@@ -82,6 +95,81 @@ std::wstring resource_status_line(
         return localize(resources.status_message);
     }
     return std::wstring(text.ready);
+}
+
+std::wstring localized_service_message(
+    UiLanguage language,
+    std::wstring_view message) {
+    constexpr std::array<InvalidPathAffix, kInvalidPathPrefixCount> affixes{{
+        {L"目录路径", L"目錄路徑", L"The directory path",
+            L"必须是完整绝对路径，不能依赖 CWD。", L"必須是完整絕對路徑，不能依賴 CWD。",
+            L" must be a complete absolute path and cannot depend on CWD."},
+        {L"ZIP 路径", L"ZIP 路徑", L"The ZIP path",
+            L"必须是完整绝对路径，不能依赖 CWD。", L"必須是完整絕對路徑，不能依賴 CWD。",
+            L" must be a complete absolute path and cannot depend on CWD."},
+        {L"语言包路径", L"語言包路徑", L"The language pack path",
+            L"必须是完整绝对路径，不能依赖 CWD。", L"必須是完整絕對路徑，不能依賴 CWD。",
+            L" must be a complete absolute path and cannot depend on CWD."},
+    }};
+    for (const auto& affix : affixes) {
+        constexpr std::wstring_view kSimplifiedSuffix =
+            L"必须是完整绝对路径，不能依赖 CWD。";
+        if (!message.ends_with(kSimplifiedSuffix)) {
+            continue;
+        }
+        const std::wstring_view prefix =
+            message.substr(0, message.size() - kSimplifiedSuffix.size());
+        if (prefix != affix.simplified_prefix) {
+            continue;
+        }
+        if (language == UiLanguage::english) {
+            std::wstring result;
+            result.reserve(affix.english_prefix.size() + affix.english_suffix.size());
+            result.append(affix.english_prefix);
+            result.append(affix.english_suffix);
+            return result;
+        }
+        if (language == UiLanguage::traditional_chinese) {
+            std::wstring result;
+            result.reserve(affix.traditional_prefix.size() +
+                affix.traditional_suffix.size());
+            result.append(affix.traditional_prefix);
+            result.append(affix.traditional_suffix);
+            return result;
+        }
+    }
+    constexpr std::array<std::wstring_view, 9> kImportErrorPrefixes{{
+        L"invalid ZIP or managed resource root",
+        L"official ZIP extraction failed",
+        L"pack.json is missing or invalid",
+        L"SQLite metadata disagrees with manifest",
+        L"language pack catalog rejected the snapshot",
+        L"independent ExpectedIdentity is missing or mismatch",
+        L"existing snapshot failed verification",
+        L"managed snapshot installation failed",
+        L"staging cleanup failed",
+    }};
+    constexpr std::wstring_view kImportDetailSeparator = L": ";
+    for (const std::wstring_view error_prefix : kImportErrorPrefixes) {
+        if (!message.starts_with(error_prefix)) {
+            continue;
+        }
+        const std::wstring_view tail = message.substr(error_prefix.size());
+        if (tail.starts_with(kImportDetailSeparator)) {
+            const std::wstring_view localized_prefix =
+                resource_status_translation(language, error_prefix);
+            const std::wstring_view detail = tail.substr(kImportDetailSeparator.size());
+            std::wstring result;
+            result.reserve(localized_prefix.size() + kImportDetailSeparator.size() +
+                detail.size());
+            result.append(localized_prefix);
+            result.append(kImportDetailSeparator);
+            result.append(detail);
+            return result;
+        }
+        break;
+    }
+    return std::wstring(message);
 }
 
 namespace {

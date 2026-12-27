@@ -3,6 +3,7 @@
 #include "leonidaradio/settings/settings.hpp"
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -24,6 +25,137 @@ struct ResourceUiText {
     std::wstring_view archive_dialog_title;
     std::wstring_view zip_filter_label;
 };
+
+struct ResourceStatusTranslation {
+    std::wstring_view simplified;
+    std::wstring_view traditional;
+    std::wstring_view english;
+};
+
+struct InvalidPathAffix {
+    std::wstring_view simplified_prefix;
+    std::wstring_view traditional_prefix;
+    std::wstring_view english_prefix;
+    std::wstring_view simplified_suffix;
+    std::wstring_view traditional_suffix;
+    std::wstring_view english_suffix;
+};
+
+constexpr std::array<ResourceStatusTranslation, 41> kResourceStatusTranslations{{
+    {L"已刷新语言包列表", L"已重新整理語言包清單", L"Language pack list refreshed"},
+    {L"已关联并选择语言包", L"已關聯並選擇語言包", L"Language pack associated and selected"},
+    {L"已导入并切换语言包", L"已匯入並切換語言包", L"Language pack imported and selected"},
+    {L"已复用已验证快照并切换选择", L"已重用已驗證快照並切換選擇",
+        L"Verified snapshot reused and selected"},
+    {L"已切换语言包", L"已切換語言包", L"Language pack selected"},
+    {L"已解除外部目录关联（外部文件保持只读未改）",
+        L"已解除外部目錄關聯（外部檔案保持唯讀未改）",
+        L"External directory unlinked (external files left read-only)"},
+    {L"initial refresh", L"initial refresh", L"initial refresh"},
+    {L"resource service is stopped", L"resource service is stopped",
+        L"resource service is stopped"},
+    {L"resource service is stopped; 未应用本次操作，已保留当前选择。",
+        L"resource service is stopped; 未套用本次操作，已保留目前選擇。",
+        L"resource service is stopped; the operation was not applied and the current selection was kept."},
+    {L"资源服务发生未预期异常，已保留当前选择。",
+        L"資源服務發生未預期例外，已保留目前選擇。",
+        L"The resource service encountered an unexpected error. The current selection was kept."},
+    {L"资源服务管理器不可用，已保留当前选择。",
+        L"資源服務管理員不可用，已保留目前選擇。",
+        L"The resource service manager is unavailable. The current selection was kept."},
+    {L"资源管理器初始化失败；未修改既有伴随状态，当前服务不可用。",
+        L"資源管理員初始化失敗；未修改既有伴隨狀態，目前服務不可用。",
+        L"The resource manager failed to initialize; the companion state was left untouched and the service is unavailable."},
+    {L"独立 ExpectedIdentity 缺失，无法验证已安装语言包；请提供独立身份来源。",
+        L"獨立 ExpectedIdentity 缺失，無法驗證已安裝語言包；請提供獨立身分來源。",
+        L"Independent ExpectedIdentity is missing; installed language packs cannot be verified. Provide an independent identity source."},
+    {L"独立 ExpectedIdentity 缺失，无法验证语言包；不从待验证数据库自填。",
+        L"獨立 ExpectedIdentity 缺失，無法驗證語言包；不從待驗證資料庫自填。",
+        L"Independent ExpectedIdentity is missing; language packs cannot be verified and are not filled from the unverified database."},
+    {L"companion_directory 不能为空；必须提供绝对伴随目录。",
+        L"companion_directory 不得為空；必須提供絕對伴隨目錄。",
+        L"companion_directory cannot be empty; an absolute companion directory is required."},
+    {L"companion_directory 必须是完整绝对目录路径，不能依赖 CWD。",
+        L"companion_directory 必須是完整絕對目錄路徑，不能依賴 CWD。",
+        L"companion_directory must be a complete absolute directory path and cannot depend on CWD."},
+    {L"companion_directory 指向现有非目录文件，无法作为伴随目录。",
+        L"companion_directory 指向現有非目錄檔案，無法作為伴隨目錄。",
+        L"companion_directory points to an existing non-directory file and cannot be used as a companion directory."},
+    {L"manager state is invalid", L"manager state is invalid",
+        L"manager state is invalid"},
+    {L"directory rejected: pack.json, SQLite identity or independent ExpectedIdentity failed",
+        L"directory rejected: pack.json, SQLite identity or independent ExpectedIdentity failed",
+        L"directory rejected: pack.json, SQLite identity or independent ExpectedIdentity failed"},
+    {L"language pack is not associated", L"language pack is not associated",
+        L"language pack is not associated"},
+    {L"language pack is incomplete or has rejected resources",
+        L"language pack is incomplete or has rejected resources",
+        L"language pack is incomplete or has rejected resources"},
+    {L"subtitle query failed", L"subtitle query failed", L"subtitle query failed"},
+    {L"companion state persistence failed", L"companion state persistence failed",
+        L"companion state persistence failed"},
+    {L"unknown manager error", L"unknown manager error", L"unknown manager error"},
+    {L"invalid ZIP or managed resource root", L"invalid ZIP or managed resource root",
+        L"invalid ZIP or managed resource root"},
+    {L"official ZIP extraction failed", L"official ZIP extraction failed",
+        L"official ZIP extraction failed"},
+    {L"pack.json is missing or invalid", L"pack.json is missing or invalid",
+        L"pack.json is missing or invalid"},
+    {L"SQLite metadata disagrees with manifest", L"SQLite metadata disagrees with manifest",
+        L"SQLite metadata disagrees with manifest"},
+    {L"language pack catalog rejected the snapshot",
+        L"language pack catalog rejected the snapshot",
+        L"language pack catalog rejected the snapshot"},
+    {L"independent ExpectedIdentity is missing or mismatch",
+        L"independent ExpectedIdentity is missing or mismatch",
+        L"independent ExpectedIdentity is missing or mismatch"},
+    {L"existing snapshot failed verification", L"existing snapshot failed verification",
+        L"existing snapshot failed verification"},
+    {L"managed snapshot installation failed", L"managed snapshot installation failed",
+        L"managed snapshot installation failed"},
+    {L"staging cleanup failed", L"staging cleanup failed", L"staging cleanup failed"},
+    {L"requested language pack path is not associated",
+        L"requested language pack path is not associated",
+        L"requested language pack path is not associated"},
+    {L"language pack path is required; locale alone is ambiguous",
+        L"language pack path is required; locale alone is ambiguous",
+        L"language pack path is required; locale alone is ambiguous"},
+    {L"目录路径为空；请选择语言包目录。", L"目錄路徑為空；請選擇語言包目錄。",
+        L"The directory path is empty; choose a language pack directory."},
+    {L"ZIP 路径为空；请选择离线语言包。", L"ZIP 路徑為空；請選擇離線語言包。",
+        L"The ZIP path is empty; choose an offline language pack."},
+    {L"无法创建受管理资源根，已保留当前选择。",
+        L"無法建立受管理資源根，已保留目前選擇。",
+        L"Could not create the managed resource root. The current selection was kept."},
+    {L"语言包不完整或存在被拒绝资源，不能选择。",
+        L"語言包不完整或存在被拒絕資源，不能選擇。",
+        L"The language pack is incomplete or contains rejected resources and cannot be selected."},
+    {L"该包位于伴随目录内，仅支持解除外部目录关联。",
+        L"該包位於伴隨目錄內，僅支援解除外部目錄關聯。",
+        L"This pack is inside the companion directory; only external directory unlinking is supported."},
+    {L"未知资源请求类型", L"未知資源請求類型", L"unknown resource request kind"},
+}};
+
+constexpr std::size_t kInvalidPathPrefixCount = 3;
+
+[[nodiscard]] constexpr std::wstring_view resource_status_translation(
+    UiLanguage language,
+    std::wstring_view message) noexcept {
+    for (const auto& entry : kResourceStatusTranslations) {
+        if (entry.simplified == message) {
+            return language == UiLanguage::english
+                ? entry.english
+                : (language == UiLanguage::traditional_chinese
+                    ? entry.traditional
+                    : entry.simplified);
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] std::wstring localized_service_message(
+    UiLanguage language,
+    std::wstring_view message);
 
 [[nodiscard]] constexpr ResourceUiText resource_ui_text(
     UiLanguage language) noexcept {
