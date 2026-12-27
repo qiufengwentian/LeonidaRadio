@@ -114,6 +114,8 @@ DWORD WINAPI resource_worker_entry(void* parameter) noexcept;
 void stop_resource_worker(SettingsControl& control) noexcept;
 void post_stop_message_locked(SettingsControl& control) noexcept;
 void layout_rects(SettingsControl& control) noexcept;
+void configure_ui_test_picker(
+    std::function<std::wstring(bool folder)> handler) noexcept;
 
 bool create_settings_window(SettingsControl& control);
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept;

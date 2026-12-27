@@ -1,4 +1,5 @@
 #include "leonidaradio/settings/settings.hpp"
+#include "leonidaradio/settings/detail/runtime_control.hpp"
 
 #include <windows.h>
 
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,7 +24,7 @@ int failures = 0;
 
 void check(bool condition, const char* expression, int line) {
     if (!condition) {
-        std::fprintf(stderr, "CHECK failed at line %d: %s\n", line, expression);
+        std::fprintf(stderr, "CHECK failed at line %d: %s\r\n", line, expression);
         ++failures;
     }
 }
@@ -337,19 +339,275 @@ void test_owned_hud_start_failure_does_not_report_applied() {
     pump_messages(60);
 }
 
+RECT rect_at(const SettingsDiagnostics& diag, int index) {
+    return diag.resource_action_rects[static_cast<std::size_t>(index)];
+}
+
+void click(HWND window, const RECT& rect) {
+    const LONG x = (rect.left + rect.right) / 2;
+    const LONG y = (rect.top + rect.bottom) / 2;
+    CHECK(PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)) != FALSE);
+    CHECK(PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y)) != FALSE);
+}
+
+void test_resource_page_rects_and_list_requests() {
+    std::mutex picker_mutex;
+    std::vector<bool> picker_folders;
+    HWND picker_window = nullptr;
+    bool simulate_picker_focus_loss = true;
+    std::vector<std::wstring> picked_paths = {
+        L"C:\\custom\\packs",
+        L"C:\\offline\\pack.zip",
+        L""};
+    leonidaradio::settings::detail::configure_ui_test_picker(
+        [&](bool folder) -> std::wstring {
+            std::wstring path;
+            HWND window_to_deactivate = nullptr;
+            {
+                std::lock_guard lock(picker_mutex);
+                picker_folders.push_back(folder);
+                if (!picked_paths.empty()) {
+                    path = picked_paths.front();
+                    picked_paths.erase(picked_paths.begin());
+                }
+                if (folder && simulate_picker_focus_loss) {
+                    simulate_picker_focus_loss = false;
+                    window_to_deactivate = picker_window;
+                }
+            }
+            if (window_to_deactivate != nullptr) {
+                (void)SendMessageW(
+                    window_to_deactivate, WM_ACTIVATE, WA_INACTIVE, 0);
+                (void)SendMessageW(
+                    window_to_deactivate, WM_KILLFOCUS, 0, 0);
+            }
+            return path;
+        });
+    struct PickerGuard {
+        ~PickerGuard() {
+            leonidaradio::settings::detail::configure_ui_test_picker({});
+        }
+    } picker_guard;
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-rects");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+
+    std::mutex service_mutex;
+    std::vector<ResourceRequest> requests;
+    bool publish = false;
+    std::vector<ResourceRequest> baseline_requests;
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::ready;
+        snapshot.status_message = L"资源服务就绪";
+        if (publish) {
+            snapshot.packs.push_back({
+                .locale = "zh-CN",
+                .version = "1.3.0",
+                .path = L"C:\\mods\\LeonidaRadio\\resources\\zh-CN",
+                .size_bytes = 1048576,
+                .updated_at = L"2026-12-24 10:00",
+                .coverage = L"96%",
+                .external_readonly = false,
+                .selected = true,
+            });
+            snapshot.packs.push_back({
+                .locale = "zh-CN",
+                .version = "1.4.2",
+                .path = L"D:\\external\\zh-CN-v142",
+                .size_bytes = 2097152,
+                .updated_at = L"2026-12-28 12:00",
+                .coverage = L"88%",
+                .external_readonly = true,
+                .selected = false,
+            });
+        }
+        return snapshot;
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = FindWindowW(L"LeonidaRadioNativeSettings", nullptr);
+    CHECK(window != nullptr);
+    {
+        std::lock_guard lock(picker_mutex);
+        picker_window = window;
+    }
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_until(1500, [&]() {
+        const auto diag = controller->diagnostics();
+        const RECT action0 = rect_at(diag, 0);
+        const RECT action1 = rect_at(diag, 1);
+        const RECT action2 = rect_at(diag, 2);
+        const RECT action3 = rect_at(diag, 3);
+        return diag.page == SettingsPage::resources &&
+               !IsRectEmpty(&diag.resource_list_rect) &&
+               !IsRectEmpty(&action0) &&
+               !IsRectEmpty(&action1) &&
+               !IsRectEmpty(&action2) &&
+               !IsRectEmpty(&action3);
+    }));
+    {
+        const auto diag = controller->diagnostics();
+        const LONG right = diag.resource_list_rect.right;
+        CHECK(rect_at(diag, 0).right <= right);
+        CHECK(rect_at(diag, 1).right <= right);
+        CHECK(rect_at(diag, 2).right <= right);
+        CHECK(rect_at(diag, 3).right <= right);
+    }
+    {
+        std::lock_guard lock(service_mutex);
+        publish = true;
+    }
+    CHECK(controller->request_resource({ResourceRequestKind::refresh, L"", ""}));
+    CHECK(wait_until(2000, [&]() {
+        const auto diag = controller->diagnostics();
+        return !diag.resources.task.running &&
+               diag.resources.packs.size() == 2 &&
+               diag.resources.task.accepted_count == 1;
+    }));
+    const auto ready = controller->diagnostics();
+    CHECK(ready.resources.packs[0].locale == "zh-CN");
+    CHECK(ready.resources.packs[1].locale == "zh-CN");
+    CHECK(ready.resources.packs[0].path != ready.resources.packs[1].path);
+    CHECK(ready.resources.packs[1].external_readonly);
+    CHECK(!IsRectEmpty(&ready.resource_list_rect));
+    {
+        std::lock_guard lock(service_mutex);
+        baseline_requests = requests;
+    }
+
+    auto wait_for_request = [&](std::size_t count, ResourceRequestKind kind,
+                                const std::wstring& path, const std::string& locale) {
+        return wait_until(2000, [&]() {
+            std::lock_guard lock(service_mutex);
+            if (requests.size() != baseline_requests.size() + count) {
+                return false;
+            }
+            const auto& request = requests.back();
+            return request.kind == kind &&
+                   request.request_path == path &&
+                   request.locale == locale;
+        });
+    };
+
+    click(window, rect_at(ready, 0));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(picker_mutex);
+        return picker_folders.size() == 1 && picker_folders[0];
+    }));
+    CHECK(controller->diagnostics().open);
+    CHECK(IsWindowVisible(window) != FALSE);
+    CHECK(wait_for_request(1, ResourceRequestKind::select_directory,
+                           L"C:\\custom\\packs", ""));
+    click(window, rect_at(ready, 1));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(picker_mutex);
+        return picker_folders.size() == 2 && !picker_folders[1];
+    }));
+    CHECK(wait_for_request(2, ResourceRequestKind::import_archive,
+                           L"C:\\offline\\pack.zip", ""));
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().resources.task.running;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        publish = false;
+    }
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().resources.task.running;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        publish = true;
+    }
+    CHECK(controller->diagnostics().resources.packs.size() == 2);
+    const RECT second_row{
+        ready.resource_list_rect.left,
+        ready.resource_list_rect.top + 62,
+        ready.resource_list_rect.right,
+        ready.resource_list_rect.top + 120};
+    click(window, second_row);
+    pump_messages(20);
+    click(window, rect_at(ready, 2));
+    CHECK(wait_for_request(3, ResourceRequestKind::select_pack,
+                           L"D:\\external\\zh-CN-v142", "zh-CN"));
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().resources.task.running;
+    }));
+    click(window, rect_at(ready, 3));
+    CHECK(wait_for_request(4, ResourceRequestKind::unlink_external,
+                           L"D:\\external\\zh-CN-v142", "zh-CN"));
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().resources.task.running;
+    }));
+    pump_messages(40);
+    const ResourceTaskSnapshot before_cancel =
+        controller->diagnostics().resources.task;
+    click(window, rect_at(ready, 0));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(picker_mutex);
+        return picker_folders.size() == 3 && picker_folders[2];
+    }));
+    pump_messages(60);
+    const ResourceTaskSnapshot after_cancel =
+        controller->diagnostics().resources.task;
+    CHECK(after_cancel.accepted_count == before_cancel.accepted_count);
+    CHECK(after_cancel.completed_count == before_cancel.completed_count);
+    CHECK(after_cancel.duplicate_rejected_count ==
+          before_cancel.duplicate_rejected_count);
+    CHECK(after_cancel.stop_rejected_count == before_cancel.stop_rejected_count);
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == baseline_requests.size() + 4);
+    }
+    CHECK(!controller->request_resource(
+        {ResourceRequestKind::select_directory, L"", ""}));
+    CHECK(!controller->request_resource(
+        {ResourceRequestKind::import_archive, L"", ""}));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == baseline_requests.size() + 4);
+    }
+    CHECK(controller->diagnostics().resources.task.accepted_count >= 4);
+    CHECK(controller->diagnostics().resources.task.duplicate_rejected_count == 0);
+    {
+        std::lock_guard lock(picker_mutex);
+        CHECK(picker_folders.size() == 3);
+        CHECK(picker_folders[0]);
+        CHECK(!picker_folders[1]);
+        CHECK(picker_folders[2]);
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+    (void)picker_guard;
+}
+
 }  // namespace
 
 int main() {
-    std::fprintf(stderr, "RUN settings-ui\n");
     test_rejected_port_reports_saved_only();
     test_save_failure_with_rejected_port_reports_both();
     test_save_failure_with_applied_port_reports_session_only();
     test_preview_first_baseline_uses_first_line_font_size();
     test_owned_hud_start_failure_does_not_report_applied();
+    test_resource_page_rects_and_list_requests();
     if (failures != 0) {
-        std::fprintf(stderr, "%d settings UI test checks failed\n", failures);
         return 1;
     }
-    std::fprintf(stderr, "SETTINGS-UI PASS\n");
     return 0;
 }
