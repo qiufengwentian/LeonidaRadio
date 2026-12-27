@@ -353,12 +353,10 @@ std::unique_ptr<HudPresentationCoordinator> start_production_coordinator(
     RealProductionNode& node,
     const std::shared_ptr<leonidaradio::hud::HudOverlay>& overlay,
     LogCapture* logs) {
-    LogCapture discarded;
-    LogCapture& active_logs = logs != nullptr ? *logs : discarded;
     auto coordinator = std::make_unique<HudPresentationCoordinator>();
     const bool started = coordinator->start_with_production_resources(
         node.module, overlay,
-        &capture_log, &active_logs);
+        logs != nullptr ? &capture_log : nullptr, logs);
     CHECK(started);
     if (!started) {
         return nullptr;
@@ -372,9 +370,9 @@ std::unique_ptr<HudPresentationCoordinator> start_production_coordinator(
                       << " visible=" << overlay_diag.visible
                       << " last_error=" << overlay_diag.last_error << "\n";
         }
-        {
-            std::lock_guard lock(active_logs.mutex);
-            for (const auto& line : active_logs.lines) {
+        if (logs != nullptr) {
+            std::lock_guard lock(logs->mutex);
+            for (const auto& line : logs->lines) {
                 std::cerr << "log: " << line << "\n";
             }
         }
@@ -418,33 +416,16 @@ void test_empty_requests(const fs::path& dll_path) {
         return;
     }
 
-    ResourceSnapshot snapshot;
-    CHECK(request_and_wait(
-        *coordinator,
-        {ResourceRequestKind::select_directory, L"", ""},
-        snapshot));
-    CHECK(snapshot.availability == ResourceServiceAvailability::failed);
-    CHECK(snapshot.packs.empty());
-    CHECK(!snapshot.status_message.empty());
-    CHECK(snapshot.task.failed_count == 1);
-    CHECK(!snapshot.task.last_error.empty());
-    CHECK(snapshot.task.last_error == snapshot.status_message);
-
-    CHECK(request_and_wait(
-        *coordinator,
-        {ResourceRequestKind::import_archive, L"", ""},
-        snapshot));
-    CHECK(snapshot.availability == ResourceServiceAvailability::failed);
-    CHECK(snapshot.packs.empty());
-    CHECK(snapshot.task.failed_count == 2);
-    CHECK(!snapshot.status_message.empty());
-    CHECK(snapshot.task.last_error == snapshot.status_message);
-
-    CHECK(request_and_wait(
-        *coordinator,
-        {ResourceRequestKind::refresh, L"", ""},
-        snapshot));
+    CHECK(!coordinator->request_resource(
+        {ResourceRequestKind::select_directory, L"", ""}));
+    CHECK(!coordinator->request_resource(
+        {ResourceRequestKind::import_archive, L"", ""}));
+    const ResourceSnapshot snapshot = coordinator->resource_snapshot();
     CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+    CHECK(snapshot.packs.empty());
+    CHECK(!snapshot.status_message.empty());
+    CHECK(snapshot.task.accepted_count == 0);
+    CHECK(snapshot.task.failed_count == 0);
     CHECK(snapshot.task.last_error.empty());
     stop_and_wait(*coordinator);
 }
@@ -612,7 +593,7 @@ void test_real_zip(const fs::path& dll_path) {
     CHECK(request_and_wait(
         *coordinator,
         {ResourceRequestKind::select_pack,
-         path_to_wide(external), ""},
+         path_to_wide(external), "zh-Hans"},
         snapshot));
     CHECK(snapshot.availability == ResourceServiceAvailability::ready);
     CHECK(snapshot.task.last_error.empty());
@@ -636,7 +617,7 @@ void test_real_zip(const fs::path& dll_path) {
     CHECK(request_and_wait(
         *coordinator,
         {ResourceRequestKind::select_pack,
-         managed_path, ""},
+         managed_path, "zh-Hans"},
         snapshot));
     CHECK(snapshot.availability == ResourceServiceAvailability::ready);
     CHECK(snapshot.task.last_error.empty());
