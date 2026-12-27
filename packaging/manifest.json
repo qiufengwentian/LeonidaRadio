@@ -22,7 +22,8 @@
     "locales/en.json": "packaging/locales/en.json",
     "fonts/Maple.ttf": "demos/hud/Maple.ttf",
     "fonts/LICENSE.txt": "demos/hud/LICENSE.txt",
-    "licenses/LeonidaRadio-GPL-3.0.txt": "LICENSE"
+    "licenses/LeonidaRadio-GPL-3.0.txt": "LICENSE",
+    "licenses/miniz-MIT.txt": "native/resources/third_party/miniz/LICENSE"
   },
   "directories": [
     "config",
@@ -44,6 +45,11 @@
       "component": "LeonidaRadio",
       "identifier": "GPL-3.0-only",
       "asset": "licenses/LeonidaRadio-GPL-3.0.txt"
+    },
+    {
+      "component": "miniz",
+      "identifier": "MIT",
+      "asset": "licenses/miniz-MIT.txt"
     }
   ]
 }
