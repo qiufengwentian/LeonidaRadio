@@ -45,9 +45,10 @@ enum class LanguagePackStatus {
     rejected,
 };
 
-// 一个语言目录即一个完整语言包，按 locale 聚合多个 resource。
-// expected_by_resource 为每个资源提供独立 ExpectedIdentity；不得从数据库 meta 自填。
-// 目录只读，缺失或未核对的资源保留在 rejected_resources 并阻止该包被激活。
+// 一个语言目录按 locale 聚合多个 resource；pack.json 缺失时可从数据库 meta
+// 汇总展示字段并保持确实缺失的字段未知，现存但损坏的 pack.json 仍拒绝整包。
+// expected_by_resource 为每个实际文件提供独立 ExpectedIdentity；不得从数据库 meta 自填。
+// 目录只读，损坏或未核对的资源保留在 rejected_resources 并阻止该包被激活。
 [[nodiscard]] LanguagePackStatus list_language_pack_directory(
     const std::filesystem::path& directory,
     const std::map<std::string, ExpectedIdentity>& expected_by_resource,
