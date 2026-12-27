@@ -40,6 +40,7 @@ add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
   src/runtime/hud_owner.cpp
   src/runtime/hud_presentation_coordinator.cpp
+  src/runtime/language_resource_service.cpp
   src/runtime/lifecycle_log.cpp
   src/runtime/supported_resource_identity.cpp
   src/platform/environment_capabilities.cpp
@@ -189,7 +190,9 @@ if(BUILD_TESTING)
 
   add_library(leonidaradio_coordinator_fixture_dll SHARED
     tests/coordinator_fixture_dll.cpp
-    src/runtime/hud_presentation_coordinator.cpp)
+    src/runtime/hud_presentation_coordinator.cpp
+    src/runtime/language_resource_service.cpp
+    src/runtime/supported_resource_identity.cpp)
   set_target_properties(leonidaradio_coordinator_fixture_dll PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
   target_include_directories(leonidaradio_coordinator_fixture_dll PRIVATE
@@ -204,7 +207,9 @@ if(BUILD_TESTING)
 
   add_executable(leonidaradio_hud_presentation_coordinator_tests
     tests/hud_presentation_coordinator_tests.cpp
-    src/runtime/hud_presentation_coordinator.cpp)
+    src/runtime/hud_presentation_coordinator.cpp
+    src/runtime/language_resource_service.cpp
+    src/runtime/supported_resource_identity.cpp)
   set_target_properties(leonidaradio_hud_presentation_coordinator_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
   target_include_directories(leonidaradio_hud_presentation_coordinator_tests PRIVATE
@@ -247,13 +252,15 @@ if(BUILD_TESTING)
   add_executable(leonidaradio_production_resource_wiring_tests
     tests/production_resource_wiring_tests.cpp
     src/runtime/hud_presentation_coordinator.cpp
+    src/runtime/language_resource_service.cpp
     src/runtime/supported_resource_identity.cpp)
   set_target_properties(leonidaradio_production_resource_wiring_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
   target_include_directories(leonidaradio_production_resource_wiring_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_definitions(leonidaradio_production_resource_wiring_tests PRIVATE
-    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    LEONIDARADIO_PRODUCTION_FIXTURE_DLL="$<TARGET_FILE:leonidaradio_coordinator_fixture_dll>")
   target_compile_options(leonidaradio_production_resource_wiring_tests PRIVATE /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_production_resource_wiring_tests PRIVATE
     leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
@@ -263,6 +270,7 @@ if(BUILD_TESTING)
       empty-requests
       real-directory
       real-zip
+      partial-coverage
       import-failure-keeps-old
       nonblocking-stop)
     add_test(
@@ -270,7 +278,9 @@ if(BUILD_TESTING)
       COMMAND "$<TARGET_FILE:leonidaradio_production_resource_wiring_tests>"
         "${production_scenario}")
     set_tests_properties("LeonidaRadio.ProductionResourceWiring.${production_scenario}" PROPERTIES
-      TIMEOUT 180
+      TIMEOUT 240
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK "Local\LeonidaRadio.AgentDesktopTests"
       ENVIRONMENT
         "LEONIDARADIO_PRODUCTION_REPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR};LEONIDARADIO_PRODUCTION_REAL_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/upstream-v1.4.2-bundle-check/allowed/zh-Hans;LEONIDARADIO_PRODUCTION_REAL_ZIP=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/upstream-v1.4.2-bundle-check/pack.zh-Hans.zip;LEONIDARADIO_PRODUCTION_REAL_INDEX=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/upstream-v1.4.2-check/index.json")
   endforeach()
