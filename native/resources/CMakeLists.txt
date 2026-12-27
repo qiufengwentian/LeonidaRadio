@@ -6,6 +6,7 @@ add_library(leonidaradio_resources STATIC
     src/subtitle_pack.cpp
     src/language_pack_catalog.cpp
     src/offline_archive.cpp
+    src/offline_pack_import.cpp
     src/language_pack_manager.cpp
 )
 
@@ -24,7 +25,7 @@ target_compile_definitions(leonidaradio_resources PRIVATE NOMINMAX)
 target_link_libraries(leonidaradio_resources PUBLIC miniz)
 
 if(WIN32)
-    target_link_libraries(leonidaradio_resources PUBLIC winsqlite3)
+    target_link_libraries(leonidaradio_resources PUBLIC winsqlite3 bcrypt)
 else()
     find_package(SQLite3 REQUIRED)
     target_link_libraries(leonidaradio_resources PUBLIC SQLite::SQLite3)
@@ -81,4 +82,21 @@ if(BUILD_TESTING)
     target_compile_options(leonidaradio_language_pack_manager_tests PRIVATE /utf-8)
     add_test(NAME leonidaradio_language_pack_manager_tests
              COMMAND leonidaradio_language_pack_manager_tests)
+
+    add_executable(leonidaradio_offline_pack_import_tests
+        ../../tests/import/offline_pack_import_tests.cpp
+    )
+    target_link_libraries(leonidaradio_offline_pack_import_tests PRIVATE
+        leonidaradio_resources
+    )
+    target_include_directories(leonidaradio_offline_pack_import_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(leonidaradio_offline_pack_import_tests PRIVATE
+        LEONIDARADIO_RESOURCES_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+        LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/t13"
+    )
+    target_compile_options(leonidaradio_offline_pack_import_tests PRIVATE /utf-8)
+    add_test(NAME leonidaradio_offline_pack_import_tests
+             COMMAND leonidaradio_offline_pack_import_tests)
 endif()
