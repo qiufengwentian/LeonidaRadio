@@ -31,6 +31,27 @@ using RealDestroyWindow = BOOL(WINAPI*)(HWND);
 
 constexpr ULONGLONG kStopCallbackBudgetMs = 100;
 constexpr DWORD kSlowSettingsBlockMs = 10800;
+using WakeAllConditionVariableFn = BOOL(WINAPI*)(PVOID);
+
+std::atomic<WakeAllConditionVariableFn> g_real_wake_all{nullptr};
+std::atomic<DWORD> g_lease_release_tid{0};
+HANDLE g_lease_in_notify = nullptr;
+HANDLE g_lease_resume = nullptr;
+
+BOOL WINAPI hooked_lease_wake_all(PVOID condition) noexcept {
+    const WakeAllConditionVariableFn real =
+        g_real_wake_all.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        return FALSE;
+    }
+    const BOOL result = real(condition);
+    const DWORD release_tid = g_lease_release_tid.load(std::memory_order_acquire);
+    if (release_tid != 0 && GetCurrentThreadId() == release_tid) {
+        SetEvent(g_lease_in_notify);
+        WaitForSingleObject(g_lease_resume, INFINITE);
+    }
+    return result;
+}
 
 class TestFailure : public std::runtime_error {
 public:
@@ -617,7 +638,7 @@ void test_late_port_module_pin(const std::string& dll_argument) {
     using WaitLatePortFn = int (*)(void*, unsigned int, int*);
     using FinishLatePortFn = int (*)(void*, int*);
     const auto create_session = reinterpret_cast<CreateSessionFn>(
-        GetProcAddress(module, "coordinator_fixture_create_session"));
+        GetProcAddress(module, "coordinator_fixture_create_background_session"));
     const auto destroy_session = reinterpret_cast<DestroySessionFn>(
         GetProcAddress(module, "coordinator_fixture_destroy_session"));
     const auto start_late_port = reinterpret_cast<StartLatePortFn>(
@@ -656,6 +677,125 @@ void test_late_port_module_pin(const std::string& dll_argument) {
     CHECK(exited_after_release == 1);
     CHECK(FreeLibrary(keep_alive) != FALSE);
     CHECK(GetModuleHandleW(dll_path.c_str()) == nullptr);
+}
+
+void test_port_teardown_unload(const std::string& dll_argument) {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    const fs::path dll_path = dll_argument.empty()
+        ? current_executable().parent_path() / L"leonidaradio_coordinator_fixture.dll"
+        : fs::path(std::wstring(dll_argument.begin(), dll_argument.end()));
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    CHECK(module != nullptr);
+    using CreateSessionFn = void* (*)(HWND, const wchar_t*);
+    using DestroySessionFn = void (*)(void*);
+    using StartLatePortFn = int (*)(void*, void**, int*);
+    using ExportLatePortFn = int (*)(
+        void*, leonidaradio::timeline::TimelineScenePort*);
+    using DestroyLateHolderFn = int (*)(void*);
+    using WaitLateWorkerFn = int (*)(void*, unsigned int, int*);
+    const auto create_session = reinterpret_cast<CreateSessionFn>(
+        GetProcAddress(module, "coordinator_fixture_create_background_session"));
+    const auto destroy_session = reinterpret_cast<DestroySessionFn>(
+        GetProcAddress(module, "coordinator_fixture_destroy_session"));
+    const auto start_late_port = reinterpret_cast<StartLatePortFn>(
+        GetProcAddress(module, "coordinator_fixture_start_late_port"));
+    const auto export_late_port = reinterpret_cast<ExportLatePortFn>(
+        GetProcAddress(module, "coordinator_fixture_export_late_port"));
+    const auto destroy_late_holder = reinterpret_cast<DestroyLateHolderFn>(
+        GetProcAddress(module, "coordinator_fixture_destroy_late_holder"));
+    const auto wait_late_worker = reinterpret_cast<WaitLateWorkerFn>(
+        GetProcAddress(module, "coordinator_fixture_wait_late_worker"));
+    CHECK(create_session != nullptr && destroy_session != nullptr);
+    CHECK(start_late_port != nullptr && export_late_port != nullptr &&
+          destroy_late_holder != nullptr && wait_late_worker != nullptr);
+
+    void* session = create_session(host.hwnd(), fixture.font_path().c_str());
+    CHECK(session != nullptr);
+    void* holder = nullptr;
+    int started = 0;
+    CHECK(start_late_port(session, &holder, &started) == 0);
+    CHECK(started == 1);
+    CHECK(holder != nullptr);
+
+    destroy_session(session);
+    session = nullptr;
+
+    leonidaradio::timeline::TimelineScenePort caller_port;
+    CHECK(export_late_port(holder, &caller_port) == 0);
+    CHECK(caller_port.publish != nullptr && caller_port.observe != nullptr);
+
+    g_lease_in_notify = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_lease_resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(g_lease_in_notify != nullptr && g_lease_resume != nullptr);
+    leonidaradio::test::ScopedImportHook hook;
+    CHECK(hook.install(
+        module,
+        "KERNEL32.dll",
+        "WakeAllConditionVariable",
+        reinterpret_cast<void*>(&hooked_lease_wake_all)));
+    g_real_wake_all.store(
+        reinterpret_cast<WakeAllConditionVariableFn>(hook.original()),
+        std::memory_order_release);
+
+    DWORD release_tid = 0;
+    HANDLE release_thread = CreateThread(
+        nullptr,
+        0,
+        [](LPVOID raw) -> DWORD {
+            auto* port = static_cast<
+                leonidaradio::timeline::TimelineScenePort*>(raw);
+            *port = {};
+            return 0;
+        },
+        &caller_port,
+        CREATE_SUSPENDED,
+        &release_tid);
+    CHECK(release_thread != nullptr);
+    g_lease_release_tid.store(release_tid, std::memory_order_release);
+    ResumeThread(release_thread);
+
+    CHECK(WaitForSingleObject(g_lease_in_notify, 5000) == WAIT_OBJECT_0);
+
+    int worker_exited = 0;
+    CHECK(wait_late_worker(holder, 5000, &worker_exited) == 0);
+    CHECK(worker_exited == 1);
+    CHECK(destroy_late_holder(holder) == 0);
+    holder = nullptr;
+
+    CHECK(FreeLibrary(module) != FALSE);
+    module = nullptr;
+    const bool mapped_while_port_thread_in_module =
+        GetModuleHandleW(dll_path.c_str()) != nullptr;
+
+    SetEvent(g_lease_resume);
+    const DWORD thread_wait = WaitForSingleObject(release_thread, 5000);
+    DWORD thread_exit = 999;
+    if (thread_wait == WAIT_OBJECT_0) {
+        GetExitCodeThread(release_thread, &thread_exit);
+    }
+    CloseHandle(release_thread);
+    hook.restore();
+    g_real_wake_all.store(nullptr, std::memory_order_release);
+    g_lease_release_tid.store(0, std::memory_order_release);
+    CloseHandle(g_lease_in_notify);
+    CloseHandle(g_lease_resume);
+    g_lease_in_notify = nullptr;
+    g_lease_resume = nullptr;
+    CHECK(thread_wait == WAIT_OBJECT_0);
+    CHECK(thread_exit == 0);
+    CHECK(mapped_while_port_thread_in_module);
+    const ULONGLONG unload_deadline = GetTickCount64() + 5000;
+    bool unloaded = false;
+    while (GetTickCount64() < unload_deadline) {
+        if (GetModuleHandleW(dll_path.c_str()) == nullptr) {
+            unloaded = true;
+            break;
+        }
+        Sleep(10);
+    }
+    CHECK(unloaded);
 }
 
 void test_slow_settings_stop() {
@@ -887,6 +1027,8 @@ int main(int argc, char** argv) {
             test_late_port_release();
         } else if (scenario == "late-port-module-pin") {
             test_late_port_module_pin(dll_argument);
+        } else if (scenario == "port-teardown-unload") {
+            test_port_teardown_unload(dll_argument);
         } else if (scenario == "slow-settings-stop") {
             test_slow_settings_stop();
         } else if (scenario == "timeline-runtime-port") {

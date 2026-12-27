@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leonidaradio/hud/overlay.hpp"
+#include "leonidaradio/hud/port_module_pin.hpp"
 
 #include <windows.h>
 
@@ -12,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace leonidaradio::settings {
 
@@ -142,11 +144,37 @@ struct SettingsDiagnostics {
 // 调用可能来自设置 UI 线程或任意外部线程，实现须自行保证线程安全，且不得回调
 // SettingsController。端口非空时，SettingsController 不创建、不停止自有 HUD。
 struct HudApplyPort {
+    hud::detail::PortModulePin module_pin;
     std::function<bool(
         const SettingsState& state,
         leonidaradio::hud::HudScene& applied_scene)> apply;
-};
 
+    HudApplyPort() = default;
+    HudApplyPort(const HudApplyPort& other)
+        : module_pin(other.module_pin), apply(other.apply) {}
+    HudApplyPort(HudApplyPort&& other) noexcept
+        : module_pin(std::move(other.module_pin)), apply(std::move(other.apply)) {}
+    HudApplyPort& operator=(const HudApplyPort& other) {
+        if (this != &other) {
+            HudApplyPort temp(other);
+            swap(temp);
+        }
+        return *this;
+    }
+    HudApplyPort& operator=(HudApplyPort&& other) noexcept {
+        if (this != &other) {
+            apply = {};
+            module_pin.release_handle();
+            module_pin = std::move(other.module_pin);
+            apply = std::move(other.apply);
+        }
+        return *this;
+    }
+    void swap(HudApplyPort& other) noexcept {
+        std::swap(module_pin.handle, other.module_pin.handle);
+        apply.swap(other.apply);
+    }
+};
 struct SettingsOptions {
     std::filesystem::path config_path;
     std::filesystem::path font_path;

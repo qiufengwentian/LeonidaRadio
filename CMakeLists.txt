@@ -225,6 +225,7 @@ if(BUILD_TESTING)
       controller-retry-after-failure
       late-port-release
       late-port-module-pin
+      port-teardown-unload
       slow-settings-stop
       timeline-runtime-port
       start-failure-cleanup)

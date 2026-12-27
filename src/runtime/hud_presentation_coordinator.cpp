@@ -748,6 +748,14 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
         if (lease == nullptr) {
             return port;
         }
+        HMODULE module_pin = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
+                &module_pin)) {
+            return port;
+        }
+        port.module_pin = hud::detail::PortModulePin(module_pin);
         port.publish = [lease, impl = impl_](
                            const hud::HudScene& scene,
                            hud::HudSceneCommitToken commit) {
@@ -774,6 +782,11 @@ settings::HudApplyPort HudPresentationCoordinator::settings_port() noexcept {
         if (lease == nullptr) {
             return port;
         }
+        HMODULE module_pin = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Impl::thread_entry), &module_pin)) {
+            return port;
+        }
+        port.module_pin = hud::detail::PortModulePin(module_pin);
         port.apply = [lease, impl = impl_](
                          const settings::SettingsState& state,
                          hud::HudScene& applied_scene) {

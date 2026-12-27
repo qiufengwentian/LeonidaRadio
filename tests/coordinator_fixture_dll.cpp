@@ -2,7 +2,6 @@
 #include "runtime/hud_presentation_coordinator.hpp"
 
 #include <windows.h>
-
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -185,6 +184,40 @@ extern "C" __declspec(dllexport) void* coordinator_fixture_create_session(
     }
 }
 
+extern "C" __declspec(dllexport) void* coordinator_fixture_create_background_session(
+    HWND host,
+    const wchar_t* font_path) {
+    try {
+        if (host == nullptr || font_path == nullptr) {
+            return nullptr;
+        }
+        auto session = std::make_unique<Session>();
+        const leonidaradio::hud::HudScene initial =
+            leonidaradio::hud::HudScene::first_screen(font_path);
+        leonidaradio::hud::HudOverlayOptions options;
+        options.target_window = host;
+        options.hold_module_reference = false;
+        std::unique_ptr<leonidaradio::hud::HudOverlay> overlay;
+        if (leonidaradio::hud::HudOverlay::start(
+                initial, options, overlay, 5000) !=
+                leonidaradio::hud::OverlayError::none ||
+            overlay == nullptr) {
+            return nullptr;
+        }
+        session->overlay =
+            std::shared_ptr<leonidaradio::hud::HudOverlay>(std::move(overlay));
+        if (!wait_until([&]() {
+                const auto diagnostics = session->overlay->diagnostics();
+                return diagnostics.running;
+            }, 5000)) {
+            return nullptr;
+        }
+        return session.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 extern "C" __declspec(dllexport) void coordinator_fixture_destroy_session(
     void* raw) {
     auto* session = static_cast<Session*>(raw);
@@ -343,5 +376,42 @@ extern "C" __declspec(dllexport) int coordinator_fixture_finish_late_port(
     holder->port = {};
     *exited_out = holder->coordinator->wait_until_exited(5000) ? 1 : 0;
     delete holder;
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_export_late_port(
+    void* raw,
+    leonidaradio::timeline::TimelineScenePort* out_port) {
+    auto* holder = static_cast<LatePortHolder*>(raw);
+    if (holder == nullptr || out_port == nullptr) {
+        return 1;
+    }
+    *out_port = std::move(holder->port);
+    return holder->port.publish || holder->port.observe ? 2 : 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_destroy_late_holder(
+    void* raw) {
+    auto* holder = static_cast<LatePortHolder*>(raw);
+    if (holder == nullptr) {
+        return 1;
+    }
+    if (holder->port.publish || holder->port.observe) {
+        return 2;
+    }
+    delete holder;
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int coordinator_fixture_wait_late_worker(
+    void* raw,
+    unsigned int timeout_ms,
+    int* exited_out) {
+    auto* holder = static_cast<LatePortHolder*>(raw);
+    if (holder == nullptr || holder->coordinator == nullptr ||
+        exited_out == nullptr) {
+        return 1;
+    }
+    *exited_out = holder->coordinator->wait_until_exited(timeout_ms) ? 1 : 0;
     return 0;
 }

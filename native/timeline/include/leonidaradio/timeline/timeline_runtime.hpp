@@ -1,10 +1,12 @@
 #pragma once
 
 #include "leonidaradio/hud/overlay.hpp"
+#include "leonidaradio/hud/port_module_pin.hpp"
 #include "leonidaradio/resources/subtitle_pack.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <memory>
 #include <string>
 
@@ -77,15 +79,48 @@ struct TimelinePresentationObservation {
 };
 
 struct TimelineScenePort {
-    // The adapter checks commit.current() at its actual scene-commit point
-    // before installing a new visible scene. A superseded scene returns false
-    // and must not become visible. The token is valid only for this call.
+    // Keep the loader reference alive until after the std::function members have
+    // destroyed the DLL-side PortLease and its callback managers.
+    hud::detail::PortModulePin module_pin;
     std::function<bool(const hud::HudScene& scene, hud::HudSceneCommitToken commit)> publish;
-    // Presentation observation is polled on a dedicated worker so a blocked
-    // observer cannot delay publication or stop-time clearing.
     std::function<TimelinePresentationObservation()> observe;
-};
 
+    TimelineScenePort() = default;
+    TimelineScenePort(const TimelineScenePort& other)
+        : module_pin(other.module_pin),
+          publish(other.publish),
+          observe(other.observe) {}
+    TimelineScenePort(TimelineScenePort&& other) noexcept
+        : module_pin(std::move(other.module_pin)),
+          publish(std::move(other.publish)),
+          observe(std::move(other.observe)) {}
+    TimelineScenePort& operator=(const TimelineScenePort& other) {
+        if (this != &other) {
+            TimelineScenePort temp(other);
+            swap(temp);
+        }
+        return *this;
+    }
+    TimelineScenePort& operator=(TimelineScenePort&& other) noexcept {
+        if (this != &other) {
+            clear_callbacks();
+            module_pin = std::move(other.module_pin);
+            publish = std::move(other.publish);
+            observe = std::move(other.observe);
+        }
+        return *this;
+    }
+    void clear_callbacks() noexcept {
+        publish = {};
+        observe = {};
+        module_pin.release_handle();
+    }
+    void swap(TimelineScenePort& other) noexcept {
+        std::swap(module_pin.handle, other.module_pin.handle);
+        publish.swap(other.publish);
+        observe.swap(other.observe);
+    }
+};
 enum class TimelineStartError {
     none,
     invalid_argument,
