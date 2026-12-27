@@ -55,7 +55,7 @@ target_include_directories(leonidaradio_offline_pack_import_tests PRIVATE
 
 target_compile_definitions(leonidaradio_offline_pack_import_tests PRIVATE
     LEONIDARADIO_RESOURCES_ROOT="${LEONIDARADIO_RESOURCES_ROOT}"
-    LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output"
+    LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/t13"
 )
 
 if(WIN32)

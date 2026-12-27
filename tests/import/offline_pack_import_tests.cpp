@@ -98,8 +98,12 @@ std::wstring random_hex(std::size_t bytes) {
 }
 
 std::filesystem::path make_unique_run_root() {
-    const std::filesystem::path base = std::filesystem::absolute(test_output());
     std::error_code error;
+    const std::filesystem::path base = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(test_output()), error);
+    if (error || base.empty()) {
+        return {};
+    }
     std::filesystem::create_directories(base, error);
     if (error) {
         return {};
@@ -123,8 +127,8 @@ bool remove_owned_run_root() {
     if (g_run_root.empty()) {
         return false;
     }
-    const std::filesystem::path base =
-        std::filesystem::weakly_canonical(std::filesystem::absolute(test_output()));
+    const std::filesystem::path base = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(test_output()));
     const std::filesystem::path candidate =
         std::filesystem::weakly_canonical(g_run_root);
     if (!is_under_root(candidate, base)) {
@@ -1314,7 +1318,6 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     std::cerr << failures << " offline pack import test failure(s)\n";
-    std::cerr << "preserved isolated test output: "
-              << g_run_root.u8string().size() << " path-bytes\n";
+    std::cerr << "preserved isolated test output: " << g_run_root.string() << '\n';
     return 1;
 }
