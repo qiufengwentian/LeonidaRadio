@@ -390,6 +390,8 @@ if(BUILD_TESTING)
     NAME "LeonidaRadio.Capability.legacy-031"
     COMMAND $<TARGET_FILE:leonidaradio_capability_tests_legacy> "legacy-031" $<TARGET_FILE:LeonidaRadio>)
   set_tests_properties("LeonidaRadio.Capability.legacy-031" PROPERTIES TIMEOUT 30)
+
+  add_subdirectory(tests/isolated-service-module-pin)
 endif()
 
 # The standalone packaging project owns its build directory and manifest checks.
