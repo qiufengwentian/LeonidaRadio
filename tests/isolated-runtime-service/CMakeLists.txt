@@ -5,7 +5,7 @@ set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
 project(leonidaradio_language_resource_service_tests LANGUAGES C CXX)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
-set(SERVICE_WORKTREE_ROOT "${REPO_ROOT}/.worktrees/issue-13-runtime-service")
+get_filename_component(SERVICE_WORKTREE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
@@ -28,7 +28,7 @@ add_library(leonidaradio_language_resource_service STATIC
 target_include_directories(leonidaradio_language_resource_service PUBLIC
     "${SERVICE_WORKTREE_ROOT}/src"
     "${SERVICE_WORKTREE_ROOT}/src/runtime"
-    "${REPO_ROOT}/.worktrees/issue-13-settings/native/settings/include"
+    "${SERVICE_WORKTREE_ROOT}/native/settings/include"
     "${SERVICE_WORKTREE_ROOT}/native/hud/include"
     "${LEONIDARADIO_RESOURCES_INCLUDE}"
 )

@@ -256,13 +256,12 @@ std::filesystem::path make_zip_from_directory(
         CloseHandle(file);
         return {};
     }
-    const std::filesystem::path locale_directory = pack_root / "es-419";
-    for (const auto& entry : std::filesystem::directory_iterator(locale_directory)) {
+    for (const auto& entry : std::filesystem::directory_iterator(pack_root)) {
         if (!entry.is_regular_file()) {
             continue;
         }
         const std::string member_name =
-            (locale_directory.filename() / entry.path().filename()).generic_string();
+            (std::filesystem::path("es-419") / entry.path().filename()).generic_string();
         std::ifstream input(entry.path(), std::ios::binary);
         std::ostringstream buffer; buffer << input.rdbuf();
         const std::string bytes = buffer.str();
@@ -307,6 +306,45 @@ void test_first_slice_create_port_and_snapshot() {
     CHECK(port.module_pin.handle != nullptr);
 }
 
+void test_relative_and_empty_companion_directory_rejected_without_cwd_writes() {
+    const std::filesystem::path cwd = std::filesystem::current_path();
+    const std::filesystem::path relative_name =
+        L"i13-relative-companion-must-not-exist";
+    const std::filesystem::path cwd_relative = cwd / relative_name;
+    const std::filesystem::path state_in_cwd = cwd / "language_pack_state.json";
+    const bool state_existed_before = std::filesystem::exists(state_in_cwd);
+    CHECK(!std::filesystem::exists(cwd_relative));
+
+    auto exercise = [&](const std::filesystem::path& companion) {
+        LanguageResourceServiceOptions options;
+        options.companion_directory = companion;
+        options.expected_by_resource = fixture_expected();
+        LanguageResourceService service(options);
+        const ResourceSnapshot initial = service.snapshot();
+        CHECK(initial.availability == ResourceServiceAvailability::failed);
+        CHECK(initial.packs.empty());
+        CHECK(initial.status_message.find(L"companion_directory") != std::wstring::npos);
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        port.submit({ResourceRequestKind::refresh, L"", ""});
+        const ResourceSnapshot after = port.snapshot();
+        CHECK(after.availability == ResourceServiceAvailability::failed);
+        CHECK(after.packs.empty());
+        CHECK(after.task.failed_count == 1);
+        leonidaradio::resources::QueryResult query;
+        CHECK(service.query_selected_at_time("radio", "fictional_demo_radio_01", 1.0, query) ==
+              ManagerError::invalid_state);
+        CHECK(!query.ok());
+    };
+
+    exercise(relative_name);
+    exercise({});
+    exercise(std::filesystem::path(L"C:relative-companion-must-not-exist"));
+    exercise(std::filesystem::path(L"\\relative-root-companion-must-not-exist"));
+
+    CHECK(!std::filesystem::exists(cwd_relative));
+    CHECK(std::filesystem::exists(state_in_cwd) == state_existed_before);
+}
+
 void test_directory_association_selection_unlink_and_persistence() {
     const std::filesystem::path companion = companion_directory("directory-lifecycle");
     const std::filesystem::path asi_parent = companion.parent_path();
@@ -341,6 +379,19 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(associated.task.accepted_count == 1);
         CHECK(associated.task.completed_count == 1);
         CHECK(associated.task.failed_count == 0);
+        leonidaradio::resources::QueryResult service_by_cue;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  service_by_cue) == ManagerError::none);
+        CHECK(service_by_cue.ok() &&
+              service_by_cue.cue->translated_text ==
+                  "Estás escuchando el turno nocturno.");
+        leonidaradio::resources::QueryResult service_at_time;
+        CHECK(service.query_selected_at_time(
+                  "radio", "fictional_demo_radio_01", 1.0, service_at_time) ==
+              ManagerError::none);
+        CHECK(service_at_time.ok() &&
+              service_at_time.cue->cue_id == "demo_radio_01_c001");
 
         port.submit({ResourceRequestKind::select_directory,
                      external.wstring(), "es-419"});
@@ -370,6 +421,10 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(!unlinked.selected_locale.has_value());
         CHECK(unlinked.task.last_action == L"unlink_external");
         CHECK(unlinked.task.failed_count == 0);
+        leonidaradio::resources::QueryResult after_unlink;
+        CHECK(service.query_selected_at_time(
+                  "radio", "fictional_demo_radio_01", 1.0, after_unlink) ==
+              ManagerError::pack_not_found);
     }
 
     CHECK(std::filesystem::is_regular_file(companion / "language_pack_state.json"));
@@ -387,8 +442,8 @@ void test_missing_identity_diagnoses_without_self_fill() {
     LanguageResourceService service(options);
     ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
     CHECK(port.snapshot().availability == ResourceServiceAvailability::failed);
-        port.submit({ResourceRequestKind::select_directory,
-                     (external / "zh-Hans").wstring(), "zh-Hans"});
+    port.submit({ResourceRequestKind::select_directory,
+                 external.wstring(), "zh-Hans"});
     const ResourceSnapshot snapshot = port.snapshot();
     CHECK(snapshot.availability == ResourceServiceAvailability::failed);
     CHECK(snapshot.packs.empty());
@@ -396,6 +451,11 @@ void test_missing_identity_diagnoses_without_self_fill() {
     CHECK(snapshot.task.failed_count == 1);
     CHECK(!std::filesystem::exists(companion / "resources"));
     CHECK(!std::filesystem::exists(companion.parent_path() / "language_pack_state.json"));
+    leonidaradio::resources::QueryResult missing_identity_query;
+    CHECK(service.query_selected_at_time(
+              "radio", "fictional_demo_radio_01", 1.0, missing_identity_query) ==
+          ManagerError::invalid_state);
+    CHECK(!missing_identity_query.ok());
 }
 
 void test_official_v142_external_and_offline_zip_import() {
@@ -424,10 +484,10 @@ void test_official_v142_external_and_offline_zip_import() {
         LanguageResourceService service(options);
         ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
         port.submit({ResourceRequestKind::select_directory,
-                     (external / "zh-Hans").wstring(), "zh-Hans"});
+                     external.wstring(), "zh-Hans"});
         const ResourceSnapshot external_view = port.snapshot();
         const ResourcePackSnapshot* external_pack =
-            find_pack(external_view, external / "zh-Hans");
+            find_pack(external_view, external);
         CHECK(external_pack != nullptr);
         if (external_pack != nullptr) {
             CHECK(external_pack->locale == "zh-Hans");
@@ -551,17 +611,21 @@ void test_invalid_corrupt_and_partial_packages_preserve_selection() {
     port.submit({ResourceRequestKind::import_archive, partial_zip.wstring(), "es-419"});
     CHECK(port.snapshot().task.failed_count == 3);
     CHECK(port.snapshot().packs.size() == 2);
-    const ResourcePackSnapshot* partial_pack = nullptr;
-    for (const auto& pack : port.snapshot().packs) {
+    const ResourceSnapshot partial_view = port.snapshot();
+    std::optional<ResourcePackSnapshot> partial_pack_holder;
+    for (const auto& pack : partial_view.packs) {
         if (std::filesystem::path(pack.path) != selected) {
-            partial_pack = &pack;
+            partial_pack_holder = pack;
         }
     }
+    const ResourcePackSnapshot* partial_pack =
+        partial_pack_holder.has_value() ? &*partial_pack_holder : nullptr;
     CHECK(partial_pack != nullptr);
     if (partial_pack != nullptr) {
         CHECK(!partial_pack->external_readonly);
         CHECK(partial_pack->selected);
-        CHECK(partial_pack->coverage.find(L"cues 1/1") == 0);
+        // fixture radio.sqlite 实际 5 条 cue、4 条已译、1 条未译，manager 按真实行聚合。
+        CHECK(partial_pack->coverage.find(L"cues 4/5") == 0);
         const LanguagePackManager manager(companion, fixture_expected());
         leonidaradio::resources::QueryResult radio_query;
         CHECK(manager.query_by_cue_id("radio", "fictional_demo_radio_01",
@@ -576,14 +640,17 @@ void test_invalid_corrupt_and_partial_packages_preserve_selection() {
 
     port.submit({ResourceRequestKind::import_archive, good_zip.wstring(), "es-419"});
     CHECK(port.snapshot().packs.size() == 3);
-    const ResourcePackSnapshot* imported = nullptr;
-    for (const auto& pack : port.snapshot().packs) {
+    const ResourceSnapshot imported_view = port.snapshot();
+    std::optional<ResourcePackSnapshot> imported_holder;
+    for (const auto& pack : imported_view.packs) {
         const std::filesystem::path pack_path(pack.path);
         if (pack_path != selected &&
             (partial_pack == nullptr || pack_path != std::filesystem::path(partial_pack->path))) {
-            imported = &pack;
+            imported_holder = pack;
         }
     }
+    const ResourcePackSnapshot* imported =
+        imported_holder.has_value() ? &*imported_holder : nullptr;
     CHECK(imported != nullptr);
     if (imported != nullptr) {
         CHECK(!imported->external_readonly);
@@ -599,26 +666,39 @@ void test_invalid_corrupt_and_partial_packages_preserve_selection() {
 
     const std::filesystem::path imported_path =
         imported != nullptr ? std::filesystem::path(imported->path) : std::filesystem::path{};
+    const std::string managed_radio_before = read_file(imported_path / "radio.sqlite");
+    const std::string external_radio_before = read_file(good / "radio.sqlite");
     port.submit({ResourceRequestKind::select_pack, selected.wstring(), "es-419"});
     CHECK(port.snapshot().task.failed_count == 3);
-    const auto* selected_view = find_pack(port.snapshot(), selected);
+    const ResourceSnapshot selected_snapshot = port.snapshot();
+    const auto* selected_view = find_pack(selected_snapshot, selected);
     CHECK(selected_view != nullptr && selected_view->selected);
     port.submit({ResourceRequestKind::select_pack, L"", "es-419"});
     CHECK(port.snapshot().task.failed_count == 4);
     CHECK(port.snapshot().status_message.find(L"ambiguous") != std::wstring::npos);
     port.submit({ResourceRequestKind::select_pack, imported_path.wstring(), "es-419"});
     CHECK(port.snapshot().task.failed_count == 4);
-    const auto* switched = find_pack(port.snapshot(), imported_path);
+    const ResourceSnapshot switched_snapshot = port.snapshot();
+    const auto* switched = find_pack(switched_snapshot, imported_path);
     CHECK(switched != nullptr && switched->selected);
     port.submit({ResourceRequestKind::unlink_external, L"", "es-419"});
     CHECK(port.snapshot().task.failed_count == 5);
     CHECK(port.snapshot().status_message.find(L"path is required") != std::wstring::npos);
+    // 托管包位于伴随目录内，公开语义明确拒绝解除关联：拒绝必须保留列表、选择与文件。
     port.submit({ResourceRequestKind::unlink_external, imported_path.wstring(), ""});
-    CHECK(port.snapshot().task.failed_count == 5);
+    CHECK(port.snapshot().task.failed_count == 6);
+    CHECK(port.snapshot().status_message.find(L"仅支持解除外部目录关联") != std::wstring::npos);
+    CHECK(port.snapshot().packs.size() == 3);
+    const ResourceSnapshot rejected_unlink = port.snapshot();
+    const auto* still_selected = find_pack(rejected_unlink, imported_path);
+    CHECK(still_selected != nullptr && still_selected->selected);
+    CHECK(read_file(imported_path / "radio.sqlite") == managed_radio_before);
     port.submit({ResourceRequestKind::unlink_external, good.wstring(), ""});
     CHECK(port.snapshot().packs.size() == 2);
-    CHECK(find_pack(port.snapshot(), good) == nullptr);
-    CHECK(port.snapshot().task.failed_count == 5);
+    const ResourceSnapshot after_unlink = port.snapshot();
+    CHECK(find_pack(after_unlink, good) == nullptr);
+    CHECK(port.snapshot().task.failed_count == 6);
+    CHECK(read_file(good / "radio.sqlite") == external_radio_before);
 }
 
 void test_stop_nonblocking_rejects_new_tasks_and_port_lifetime() {
