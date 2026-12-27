@@ -1,4 +1,5 @@
 #include "leonidaradio/settings/detail/runtime_control.hpp"
+#include "leonidaradio/settings/detail/resource_ui_text.hpp"
 
 #include "leonidaradio/hud/render.hpp"
 
@@ -54,6 +55,35 @@ const UiResources* ui_resources(const SettingsControl& control) noexcept {
     return static_cast<const UiResources*>(control.ui.get());
 }
 
+std::wstring resource_status_line(
+    UiLanguage language,
+    const ResourceSnapshot& resources) {
+    const ResourceUiText text = resource_ui_text(language);
+    const ResourceUiText core_text = resource_ui_text(UiLanguage::simplify_chinese);
+    const auto localize = [&](const std::wstring& message) -> std::wstring {
+        if (message == core_text.request_failed) {
+            return std::wstring(text.request_failed);
+        }
+        if (message == core_text.snapshot_failed) {
+            return std::wstring(text.snapshot_failed);
+        }
+        if (message == core_text.unavailable) {
+            return std::wstring(text.unavailable);
+        }
+        return message;
+    };
+    if (resources.task.running) {
+        return std::wstring(text.processing);
+    }
+    if (!resources.task.last_error.empty()) {
+        return localize(resources.task.last_error);
+    }
+    if (!resources.status_message.empty()) {
+        return localize(resources.status_message);
+    }
+    return std::wstring(text.ready);
+}
+
 namespace {
 
 constexpr UINT kHotkeyModifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
@@ -67,6 +97,33 @@ constexpr double kContentWidth = kPanelX + kPanelWidth - 24.0 - kContentX;
 constexpr double kResourceRowHeight = 58.0;
 constexpr std::size_t kResourceVisibleRows = 5;
 
+struct ResourceListWindow {
+    std::size_t first_row = 0;
+    std::size_t visible = 0;
+    std::size_t active_index = 0;
+};
+
+ResourceListWindow resource_list_window(
+    std::size_t active_index,
+    std::size_t total) noexcept {
+    if (total == 0) {
+        return {};
+    }
+    const std::size_t clamped = std::min(active_index, total - 1);
+    const std::size_t first_row =
+        clamped / kResourceVisibleRows * kResourceVisibleRows;
+    return ResourceListWindow{
+        first_row,
+        std::min(kResourceVisibleRows, total - first_row),
+        clamped};
+}
+
+bool resource_actions_available(const ResourceSnapshot& resources) noexcept {
+    return !resources.task.running &&
+        (resources.availability == ResourceServiceAvailability::ready ||
+            resources.availability == ResourceServiceAvailability::failed);
+}
+
 D2D1_COLOR_F to_color(std::uint32_t bgra, double alpha = 1.0) noexcept {
     const double a = static_cast<double>((bgra >> 24) & 0xFFu) / 255.0 * alpha;
     return D2D1::ColorF(
@@ -77,6 +134,9 @@ D2D1_COLOR_F to_color(std::uint32_t bgra, double alpha = 1.0) noexcept {
 }
 
 const wchar_t* nav_label(UiLanguage language, SettingsPage page) noexcept {
+    if (page == SettingsPage::resources) {
+        return resource_ui_text(language).resources_nav.data();
+    }
     static constexpr const wchar_t* chinese[6] = {
         L"外观与字体", L"字幕与行人", L"歌词设置", L"战术板", L"资源管理", L"运行诊断"};
     static constexpr const wchar_t* english[6] = {
@@ -87,6 +147,9 @@ const wchar_t* nav_label(UiLanguage language, SettingsPage page) noexcept {
 }
 
 const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept {
+    if (page == SettingsPage::resources) {
+        return resource_ui_text(language).resources_description.data();
+    }
     static constexpr const wchar_t* chinese[6] = {
         L"调整界面与文字，效果即时同步至画面。",
         L"分别设置歌词、底部字幕和行人对话的呈现方式。",
@@ -208,35 +271,11 @@ std::wstring format_size(std::uint64_t bytes) {
 }
 
 const wchar_t* resource_action_label(UiLanguage language, std::size_t index) noexcept {
-    static constexpr const wchar_t* chinese[4] = {
-        L"选择目录", L"导入 ZIP", L"选择包", L"解除外部关联"};
-    static constexpr const wchar_t* english[4] = {
-        L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"};
-    return language == UiLanguage::english
-        ? english[index]
-        : chinese[index];
+    return resource_ui_text(language).actions[index].data();
 }
 
-std::wstring resource_status_line(
-    UiLanguage language,
-    const ResourceSnapshot& resources) {
-    if (resources.task.running) {
-        return language == UiLanguage::english
-            ? L"Processing resource request..."
-            : L"正在处理资源请求…";
-    }
-    if (!resources.task.last_error.empty()) {
-        return resources.task.last_error;
-    }
-    if (!resources.status_message.empty()) {
-        return resources.status_message;
-    }
-    return language == UiLanguage::english
-        ? L"Resource service ready"
-        : L"资源服务已就绪";
-}
-
-std::wstring pick_windows_path(HWND window, bool folder) {
+std::wstring pick_windows_path(HWND window, bool folder, UiLanguage language) {
+    const ResourceUiText text = resource_ui_text(language);
     const HRESULT com_result = CoInitializeEx(
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const bool owns_com = com_result == S_OK || com_result == S_FALSE;
@@ -258,11 +297,14 @@ std::wstring pick_windows_path(HWND window, bool folder) {
                     options |= FOS_PICKFOLDERS;
                 } else {
                     options |= FOS_FILEMUSTEXIST;
-                    static constexpr COMDLG_FILTERSPEC filters[1] = {
-                        {L"ZIP 压缩包 (*.zip)", L"*.zip"}};
+                    COMDLG_FILTERSPEC filters[1] = {
+                        {text.zip_filter_label.data(), L"*.zip"}};
                     (void)dialog->SetFileTypes(1, filters);
                     (void)dialog->SetDefaultExtension(L"zip");
                 }
+                (void)dialog->SetTitle(folder
+                    ? text.folder_dialog_title.data()
+                    : text.archive_dialog_title.data());
                 if (SUCCEEDED(dialog->SetOptions(options)) &&
                     SUCCEEDED(dialog->Show(window))) {
                     ComPtr<IShellItem> item;
@@ -765,6 +807,10 @@ void paint_window(HWND window) noexcept {
             draw_preview_lines(ui, target, control, preview_diag, preview_chinese, preview_english);
         } else if (active_page == SettingsPage::resources) {
             const ResourceSnapshot& resource_data = d.resources;
+            const ResourceUiText text = resource_ui_text(language);
+            const std::size_t total = resource_data.packs.size();
+            const ResourceListWindow list_window =
+                resource_list_window(ui.resource_active_index, total);
             const std::wstring status =
                 resource_status_line(language, resource_data);
             draw_ui_text(ui, *resources.ui_layouts,
@@ -772,15 +818,13 @@ void paint_window(HWND window) noexcept {
                 12.0, kContentX, kPanelY + 165.0,
                 resource_data.task.last_error.empty() ? 0xFF93C8C0u : 0xFFFF9B8Eu);
             for (std::size_t index = 0; index < 4; ++index) {
-                const bool available = resource_data.availability ==
-                        ResourceServiceAvailability::ready &&
-                    !resource_data.task.running;
+                const bool available = resource_actions_available(resource_data);
                 const bool enabled = available &&
                     (index != 2 ||
-                        (ui.resource_active_index < resource_data.packs.size())) &&
+                        (list_window.active_index < total)) &&
                     (index != 3 ||
-                        (ui.resource_active_index < resource_data.packs.size() &&
-                            resource_data.packs[ui.resource_active_index].external_readonly));
+                        (list_window.active_index < total &&
+                            resource_data.packs[list_window.active_index].external_readonly));
                 const wchar_t* label = resource_action_label(language, index);
                 fill_round(target, brush, d.resource_action_rects[index],
                     enabled ? 0x10FFFFFFu : 0x06FFFFFFu, enabled ? 0.8 : 0.5, 6.0f);
@@ -796,27 +840,19 @@ void paint_window(HWND window) noexcept {
             const RECT& list = d.resource_list_rect;
             fill_round(target, brush, list, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, list, 0x16FFFFFFu, 10.0f);
-            const std::size_t total = resource_data.packs.size();
-            const std::size_t first_row = ui.resource_active_index / kResourceVisibleRows *
-                kResourceVisibleRows;
-            const std::size_t visible = std::min(
-                kResourceVisibleRows,
-                total > first_row ? total - first_row : 0);
-            if (visible == 0) {
+            if (list_window.visible == 0) {
                 draw_ui_text(ui, *resources.ui_layouts,
-                    language == UiLanguage::english
-                        ? L"No language packs installed. Choose a directory or import an offline ZIP."
-                        : L"尚未安装语言包，请选择目录或导入离线 ZIP。",
+                    text.empty_list.data(),
                     12.0, list.left + 14.0, list.top + 30.0, 0xFF8D9BA4u);
             }
             const double text_width = static_cast<double>(list.right - list.left) - 28.0;
-            for (std::size_t row = 0; row < visible; ++row) {
-                const std::size_t index = first_row + row;
+            for (std::size_t row = 0; row < list_window.visible; ++row) {
+                const std::size_t index = list_window.first_row + row;
                 const ResourcePackSnapshot& pack = resource_data.packs[index];
                 const LONG top = list.top + static_cast<LONG>(row * kResourceRowHeight);
                 const RECT row_rect{list.left + 1, top, list.right - 1,
                     top + static_cast<LONG>(kResourceRowHeight)};
-                if (index == ui.resource_active_index) {
+                if (index == list_window.active_index) {
                     fill_round(target, brush, row_rect, 0x208CE5E8u, 0.35, 6.0f);
                 }
                 if (row > 0) {
@@ -831,10 +867,14 @@ void paint_window(HWND window) noexcept {
                 draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 12.5,
                     list.left + 14.0, top + 20.0,
                     pack.selected ? 0xFF8CE5E8u : 0xFFE1E8EDu);
+                std::wstring meta_text = std::wstring(text.coverage_label) + L" " +
+                    pack.coverage + L"  ·  " + format_size(pack.size_bytes) +
+                    L"  ·  " + pack.updated_at;
+                if (pack.external_readonly) {
+                    meta_text += L"  ·  " + std::wstring(text.external_readonly);
+                }
                 const std::wstring meta = fit_text(*resources.ui_layouts,
-                    L"覆盖 " + pack.coverage + L"  ·  " + format_size(pack.size_bytes) +
-                        L"  ·  " + pack.updated_at +
-                        (pack.external_readonly ? L"  ·  外部只读" : L""),
+                    meta_text,
                     10.0, text_width);
                 draw_ui_text(ui, *resources.ui_layouts, meta.c_str(), 10.0,
                     list.left + 14.0, top + 38.0, 0xFF98A8B1u);
@@ -844,8 +884,9 @@ void paint_window(HWND window) noexcept {
                     list.left + 14.0, top + 52.0, 0xFF7E8C97u);
             }
             if (total > kResourceVisibleRows) {
-                const std::wstring page = std::to_wstring(first_row + 1) + L"–" +
-                    std::to_wstring(first_row + visible) + L" / " + std::to_wstring(total);
+                const std::wstring page = std::to_wstring(list_window.first_row + 1) + L"–" +
+                    std::to_wstring(list_window.first_row + list_window.visible) + L" / " +
+                    std::to_wstring(total);
                 draw_ui_right(ui, *resources.ui_layouts, page.c_str(), 9.0,
                     list.right - 12.0, list.top + 18.0, 0xFF88B7BDu);
             }
@@ -1009,8 +1050,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 continue;
             }
             const ResourceSnapshot resources = d.resources;
-            if (resources.availability != ResourceServiceAvailability::ready ||
-                resources.task.running) {
+            if (!resource_actions_available(resources)) {
                 return;
             }
             if (index == 0 || index == 1) {
@@ -1035,7 +1075,10 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 }
                 const std::wstring path = test_pick_path
                     ? test_pick_path(index == 0)
-                    : pick_windows_path(control.window.load(std::memory_order_acquire), index == 0);
+                    : pick_windows_path(
+                        control.window.load(std::memory_order_acquire),
+                        index == 0,
+                        d.state.ui_language);
                 if (path.empty()) {
                     return;
                 }
@@ -1046,11 +1089,14 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                     control, ResourceRequest{kind, path, ""});
                 return;
             }
-            if (ui_resources(control)->resource_active_index >= resources.packs.size()) {
+            const ResourceListWindow list_window = resource_list_window(
+                ui_resources(control)->resource_active_index,
+                resources.packs.size());
+            if (list_window.active_index >= resources.packs.size()) {
                 return;
             }
             const ResourcePackSnapshot& pack =
-                resources.packs[ui_resources(control)->resource_active_index];
+                resources.packs[list_window.active_index];
             if (index == 3 && !pack.external_readonly) {
                 return;
             }
@@ -1062,24 +1108,16 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             return;
         }
         if (hit(d.resource_list_rect, x, y) && !d.resources.packs.empty()) {
-            const std::size_t first_row = ui_resources(control)->resource_active_index /
-                kResourceVisibleRows * kResourceVisibleRows;
-            const std::size_t visible = std::min(
-                kResourceVisibleRows,
-                d.resources.packs.size() > first_row
-                    ? d.resources.packs.size() - first_row
-                    : 0);
+            const ResourceListWindow list_window = resource_list_window(
+                ui_resources(control)->resource_active_index,
+                d.resources.packs.size());
             const LONG row_y = y - d.resource_list_rect.top;
-            if (row_y >= static_cast<LONG>(visible * kResourceRowHeight) &&
-                d.resources.packs.size() > kResourceVisibleRows) {
-                const std::size_t next_page = first_row + kResourceVisibleRows;
-                ui_resources(control)->resource_active_index =
-                    next_page < d.resources.packs.size() ? next_page : 0;
-            } else if (row_y >= 0 && visible > 0) {
+            if (row_y >= 0 && list_window.visible > 0) {
                 const std::size_t row = static_cast<std::size_t>(row_y) /
                     static_cast<std::size_t>(kResourceRowHeight);
-                if (row < visible) {
-                    ui_resources(control)->resource_active_index = first_row + row;
+                if (row < list_window.visible) {
+                    ui_resources(control)->resource_active_index =
+                        list_window.first_row + row;
                 }
             }
             const HWND ui_window = control.window.load(std::memory_order_acquire);
@@ -1087,6 +1125,42 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 InvalidateRect(ui_window, nullptr, FALSE);
             }
         }
+    }
+}
+
+void scroll_resource_page(SettingsControl& control, int direction) noexcept {
+    auto* ui = ui_resources(control);
+    if (ui == nullptr || direction == 0) {
+        return;
+    }
+    SettingsDiagnostics diagnostic;
+    {
+        std::lock_guard lock(control.mutex);
+        diagnostic = control.diagnostics;
+    }
+    if (diagnostic.page != SettingsPage::resources ||
+        diagnostic.resources.packs.size() <= kResourceVisibleRows) {
+        return;
+    }
+    const ResourceListWindow list_window = resource_list_window(
+        ui->resource_active_index,
+        diagnostic.resources.packs.size());
+    std::size_t next_index = ui->resource_active_index;
+    if (direction < 0) {
+        if (list_window.first_row + kResourceVisibleRows <
+            diagnostic.resources.packs.size()) {
+            next_index = list_window.first_row + kResourceVisibleRows;
+        }
+    } else if (list_window.first_row >= kResourceVisibleRows) {
+        next_index = list_window.first_row - kResourceVisibleRows;
+    }
+    if (next_index == ui->resource_active_index) {
+        return;
+    }
+    ui->resource_active_index = next_index;
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
     }
 }
 
@@ -1118,6 +1192,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 if (IsWindowVisible(window)) {
                     on_press(*control, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
                 }
+                return 0;
+            case WM_MOUSEWHEEL:
+                scroll_resource_page(*control, GET_WHEEL_DELTA_WPARAM(wparam));
                 return 0;
             case WM_LBUTTONUP:
                 set_capture(*control, false);
