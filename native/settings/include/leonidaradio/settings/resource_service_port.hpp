@@ -60,7 +60,7 @@ enum class ResourceRequestKind : std::uint8_t {
 
 struct ResourceRequest {
     ResourceRequestKind kind = ResourceRequestKind::refresh;
-    // 仅用于自动回归与无弹窗调用；生产 UI 为空时走 Windows 标准对话框。
+    // 生产 UI 先用 Windows 标准对话框选择并填入路径；直接调用 controller 时须为非空路径。
     std::wstring request_path;
     std::string locale;
 };
