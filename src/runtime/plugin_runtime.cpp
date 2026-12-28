@@ -317,7 +317,8 @@ void start_shared_presentation_once(HMODULE module) noexcept {
     g_coordinator_started = true;
     try {
         auto coordinator = std::make_unique<HudPresentationCoordinator>();
-        if (!coordinator->start(module, overlay, &hud_log_sink, &g_host)) {
+        if (!coordinator->start_with_production_resources(
+                module, overlay, &hud_log_sink, &g_host)) {
             hud_log_sink(
                 &g_host,
                 "event=settings result=failed reason=coordinator_start_failed");

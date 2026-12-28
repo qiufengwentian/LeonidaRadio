@@ -1,5 +1,10 @@
 #include "runtime/hud_presentation_coordinator.hpp"
 
+#include "runtime/language_resource_service.hpp"
+#include "runtime/supported_resource_identity.hpp"
+
+#include "leonidaradio/resources/subtitle_pack.hpp"
+
 #include <windows.h>
 
 #include <atomic>
@@ -8,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -55,6 +61,20 @@ std::wstring companion_path(HMODULE module, std::wstring_view leaf) noexcept {
         std::filesystem::path path(directory);
         path /= kCompanionDirectory;
         path /= std::wstring(leaf);
+        return path.lexically_normal().wstring();
+    } catch (...) {
+        return {};
+    }
+}
+
+std::wstring companion_directory(HMODULE module) noexcept {
+    try {
+        const std::wstring directory = module_directory(module);
+        if (directory.empty()) {
+            return {};
+        }
+        std::filesystem::path path(directory);
+        path /= kCompanionDirectory;
         return path.lexically_normal().wstring();
     } catch (...) {
         return {};
@@ -144,6 +164,33 @@ bool same_settings_state(
            left.bilingual_order == right.bilingual_order;
 }
 
+// Owns the loader reference that keeps the module mapped while callback
+// copies exist, plus the shared release event. The destructor drops the
+// module pin first and only then sets the event, so any waiter that observes
+// the event can treat the module reference and all callback copies as gone.
+struct CallbackReleaseGate {
+    HANDLE released = nullptr;
+
+    ~CallbackReleaseGate() noexcept {
+        if (released != nullptr) {
+            CloseHandle(released);
+            released = nullptr;
+        }
+    }
+};
+
+struct CallbackReleaseSignal {
+    std::shared_ptr<CallbackReleaseGate> gate;
+    hud::detail::PortModulePin module_pin;
+
+    ~CallbackReleaseSignal() noexcept {
+        module_pin.release_handle();
+        if (gate != nullptr && gate->released != nullptr) {
+            SetEvent(gate->released);
+        }
+    }
+};
+
 }  // namespace
 
 struct HudPresentationCoordinator::Impl {
@@ -179,7 +226,10 @@ struct HudPresentationCoordinator::Impl {
     void* log_context = nullptr;
 
     std::shared_ptr<hud::HudOverlay> overlay;
-    std::unique_ptr<settings::SettingsController> settings_controller;
+    std::shared_ptr<settings::SettingsController> settings_controller;
+    std::shared_ptr<LanguageResourceService> resource_service;
+    std::shared_ptr<CallbackReleaseSignal> resource_callback_owner;
+    std::shared_ptr<CallbackReleaseGate> callback_gate;
     CoordinatorDiagnostics diagnostics;
     hud::HudScene current_scene;
     hud::HudScene published_scene;
@@ -189,6 +239,8 @@ struct HudPresentationCoordinator::Impl {
     bool settings_accepted = false;
     bool has_timeline_scene = false;
     bool use_owner_sample_scene = false;
+    bool use_hidden_scene = false;
+    bool production_resources = false;
     hud::HudScene timeline_scene;
     std::atomic<HANDLE> stop_event{nullptr};
     HMODULE worker_module = nullptr;
@@ -273,16 +325,37 @@ struct HudPresentationCoordinator::Impl {
         }
     }
 
+    void emit_resource_selected(
+        const settings::ResourceSnapshot& snapshot) noexcept {
+        try {
+            std::string line = "event=resources result=ok state=selected_pack";
+            if (snapshot.selected_locale.has_value()) {
+                line += " locale=" +
+                    quoted_log_value(*snapshot.selected_locale);
+            }
+            emit_log(line);
+            std::lock_guard lock(mutex);
+            diagnostics.resource_unavailable_reported = false;
+        } catch (...) {
+        }
+    }
+
     bool compose_locked(
         const settings::SettingsState& state,
         hud::HudScene& out) const noexcept {
         try {
-            if (!has_timeline_scene && !use_owner_sample_scene) {
+            if (has_timeline_scene) {
+                out = timeline_scene;
+            } else if (use_owner_sample_scene) {
+                out = hud::HudScene::first_screen(
+                    std::filesystem::path(font_path));
+            } else if (use_hidden_scene) {
+                out = {};
+                out.visible = false;
+                out.lines.clear();
+            } else {
                 return false;
             }
-            out = has_timeline_scene
-                ? timeline_scene
-                : hud::HudScene::first_screen(std::filesystem::path(font_path));
             out.font_path = font_path;
             out.spacing_percent = state.han_spacing_percent;
             return true;
@@ -444,10 +517,16 @@ struct HudPresentationCoordinator::Impl {
     }
 
     void release_external_references() noexcept {
-        std::unique_ptr<settings::SettingsController> settings;
+        std::shared_ptr<settings::SettingsController> settings;
+        std::shared_ptr<LanguageResourceService> service;
+        std::shared_ptr<CallbackReleaseSignal> callback_owner;
+        std::shared_ptr<CallbackReleaseGate> gate;
         {
             std::lock_guard lock(mutex);
             settings = std::move(settings_controller);
+            service = std::move(resource_service);
+            callback_owner = std::move(resource_callback_owner);
+            gate = std::move(callback_gate);
             diagnostics.settings_active = false;
         }
         if (settings != nullptr) {
@@ -457,8 +536,28 @@ struct HudPresentationCoordinator::Impl {
             while (!settings->wait_until_exited(INFINITE)) {
                 Sleep(10);
             }
-            settings.reset();
         }
+        // request_stop on SettingsController wakes its serial resource worker.
+        // The service stop flag is set here on the coordinator worker thread,
+        // never from the top-level unload callback.
+        if (service != nullptr) {
+            service->request_stop();
+        }
+        const bool wait_for_callbacks = callback_owner != nullptr;
+        settings.reset();
+        callback_owner.reset();
+        if (wait_for_callbacks && gate != nullptr && gate->released != nullptr) {
+            // The shared signal releases the module pin before it sets this
+            // event. Waiting here therefore proves every copied callback is
+            // gone and the DLL reference is already dropped.
+            WaitForSingleObject(gate->released, INFINITE);
+        }
+        gate.reset();
+        {
+            std::lock_guard lock(mutex);
+            resource_service.reset();
+        }
+        service.reset();
         {
             std::lock_guard lock(mutex);
             overlay.reset();
@@ -471,14 +570,261 @@ struct HudPresentationCoordinator::Impl {
         });
     }
 
-    void run() noexcept {
-        const HANDLE stop_handle = stop_event.load(std::memory_order_acquire);
-        if (stop_handle != nullptr) {
-            (void)WaitForSingleObject(stop_handle, INFINITE);
+    void record_start_failure(const char* detail) noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            impl_start_failure(detail);
+        } catch (...) {
         }
-        {
-            std::unique_lock lock(mutex);
-            state_changed.wait(lock, [this]() { return !starting; });
+    }
+
+    void impl_start_failure(const char* detail) noexcept {
+        diagnostics.running = false;
+        diagnostics.settings_active = false;
+        diagnostics.last_error = detail != nullptr ? detail : "start failed";
+        starting = false;
+        started = false;
+    }
+
+    settings::ResourceServicePort wrap_resource_callbacks(
+        settings::ResourceServicePort port,
+        const std::shared_ptr<CallbackReleaseSignal>& signal) {
+        settings::ResourceServicePort guarded;
+        // Every callback copy keeps the shared signal alive; the signal in
+        // turn owns the loader pin, so the pin outlives the callbacks and is
+        // released before the release event is signaled.
+        signal->module_pin = std::move(port.module_pin);
+        if (port.submit) {
+            auto submit = std::move(port.submit);
+            guarded.submit = [signal, submit = std::move(submit)](
+                                 const settings::ResourceRequest& request) {
+                submit(request);
+            };
+        }
+        if (port.snapshot) {
+            auto snapshot = std::move(port.snapshot);
+            guarded.snapshot = [signal, snapshot = std::move(snapshot)]() {
+                return snapshot();
+            };
+        }
+        return guarded;
+    }
+
+    bool initialize_production_resources() noexcept {
+        try {
+            if (stop_signal.load(std::memory_order_acquire)) {
+                return false;
+            }
+            std::wstring companion;
+            std::wstring font;
+            std::wstring config;
+            {
+                std::lock_guard lock(mutex);
+                companion = companion_directory(module);
+                font = font_path;
+                config = companion_path(
+                    module,
+                    std::wstring(kConfigDirectory) + L"\\" + kSettingsFile);
+            }
+            if (companion.empty() || font.empty() || config.empty()) {
+                record_start_failure("companion paths unavailable");
+                emit_log("event=settings result=failed reason=start_failed");
+                return false;
+            }
+
+            std::shared_ptr<LanguageResourceService> service;
+            try {
+                LanguageResourceServiceOptions resource_options;
+                resource_options.companion_directory =
+                    std::filesystem::path(companion);
+                resource_options.expected_by_resource =
+                    supported_v142_expected_identities();
+                service = std::make_shared<LanguageResourceService>(
+                    std::move(resource_options));
+            } catch (...) {
+                record_start_failure("resource service creation failed");
+                emit_log(
+                    "event=resources result=failed reason=service_start_failed");
+                emit_log(
+                    "event=settings result=failed reason=resource_service_unavailable");
+                return false;
+            }
+            {
+                std::lock_guard lock(mutex);
+                resource_service = service;
+            }
+            if (stop_signal.load(std::memory_order_acquire)) {
+                return false;
+            }
+
+            auto gate = std::make_shared<CallbackReleaseGate>();
+            gate->released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (gate->released == nullptr) {
+                record_start_failure("resource callback release event failed");
+                emit_log(
+                    "event=settings result=failed reason=start_failed");
+                return false;
+            }
+            {
+                std::lock_guard lock(mutex);
+                callback_gate = gate;
+            }
+            auto signal = std::make_shared<CallbackReleaseSignal>();
+            signal->gate = gate;
+            settings::ResourceServicePort resource_port;
+            try {
+                resource_port = wrap_resource_callbacks(
+                    service->create_port(module), signal);
+            } catch (...) {
+                record_start_failure("resource port creation failed");
+                emit_log(
+                    "event=settings result=failed reason=start_failed");
+                return false;
+            }
+            if (!resource_port.submit || !resource_port.snapshot) {
+                record_start_failure("resource port callbacks unavailable");
+                emit_log(
+                    "event=settings result=failed reason=start_failed");
+                return false;
+            }
+            {
+                std::lock_guard lock(mutex);
+                resource_callback_owner = signal;
+            }
+            if (stop_signal.load(std::memory_order_acquire)) {
+                return false;
+            }
+
+            auto internal_lease = acquire_port_lease(false);
+            if (internal_lease == nullptr) {
+                return false;
+            }
+            settings::HudApplyPort hud_port;
+            hud_port.apply = [lease = internal_lease, this](
+                                 const settings::SettingsState& state,
+                                 hud::HudScene& applied_scene) {
+                (void)lease;
+                return apply_settings(state, applied_scene);
+            };
+
+            settings::SettingsOptions options;
+            options.config_path = config;
+            options.font_path = font;
+            options.hold_module_reference = true;
+            options.hud_port = std::move(hud_port);
+            options.resource_port = std::move(resource_port);
+
+            std::unique_ptr<settings::SettingsController> controller;
+            const bool controller_started =
+                settings::SettingsController::start(options, controller) &&
+                controller != nullptr;
+            internal_lease.reset();
+            if (!controller_started) {
+                record_start_failure("settings controller start failed");
+                emit_log("event=settings result=failed reason=start_failed");
+                return false;
+            }
+
+            std::shared_ptr<settings::SettingsController> shared_controller(
+                std::move(controller));
+            {
+                std::lock_guard lock(mutex);
+                settings_controller = shared_controller;
+                diagnostics.settings_active = true;
+                use_hidden_scene = true;
+                use_owner_sample_scene = false;
+            }
+            if (stop_signal.load(std::memory_order_acquire)) {
+                return false;
+            }
+
+            const settings::LoadStatus load_status =
+                shared_controller->diagnostics().load_status;
+            const settings::SettingsState loaded =
+                shared_controller->state();
+            hud::HudScene applied_scene;
+            if (!apply_settings(loaded, applied_scene)) {
+                record_start_failure("initial production apply rejected");
+                emit_log(
+                    "event=settings result=failed reason=initial_apply_rejected");
+                return false;
+            }
+            emit_settings_log(load_status);
+
+            const settings::ResourceSnapshot resources =
+                shared_controller->resource_snapshot();
+            bool selected = false;
+            for (const auto& pack : resources.packs) {
+                if (pack.selected) {
+                    selected = true;
+                    break;
+                }
+            }
+            if (selected) {
+                emit_resource_selected(resources);
+            } else {
+                emit_resource_unavailable();
+            }
+
+            {
+                std::lock_guard lock(mutex);
+                if (stop_signal.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                starting = false;
+                started = true;
+                diagnostics.running = true;
+                diagnostics.last_error.clear();
+            }
+            state_changed.notify_all();
+            return true;
+        } catch (...) {
+            record_start_failure("production initialization exception");
+            emit_log(
+                "event=settings result=failed reason=initialization_exception");
+            return false;
+        }
+    }
+
+    void mark_exited() noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            starting = false;
+            exited = true;
+            diagnostics.running = false;
+            diagnostics.stop_requested = true;
+            diagnostics.exited = true;
+        } catch (...) {
+        }
+        state_changed.notify_all();
+    }
+
+    void run() noexcept {
+        if (production_resources) {
+            if (!initialize_production_resources()) {
+                {
+                    std::lock_guard lock(mutex);
+                    starting = false;
+                    started = false;
+                }
+                state_changed.notify_all();
+            } else {
+                const HANDLE stop_handle =
+                    stop_event.load(std::memory_order_acquire);
+                if (stop_handle != nullptr) {
+                    (void)WaitForSingleObject(stop_handle, INFINITE);
+                }
+            }
+        } else {
+            const HANDLE stop_handle =
+                stop_event.load(std::memory_order_acquire);
+            if (stop_handle != nullptr) {
+                (void)WaitForSingleObject(stop_handle, INFINITE);
+            }
+            {
+                std::unique_lock lock(mutex);
+                state_changed.wait(lock, [this]() { return !starting; });
+            }
         }
         try {
             release_external_references();
@@ -490,14 +836,7 @@ struct HudPresentationCoordinator::Impl {
             } catch (...) {
             }
         }
-        {
-            std::lock_guard lock(mutex);
-            exited = true;
-            diagnostics.running = false;
-            diagnostics.stop_requested = true;
-            diagnostics.exited = true;
-        }
-        state_changed.notify_all();
+        mark_exited();
     }
 
     static DWORD WINAPI thread_entry(void* raw) noexcept {
@@ -643,6 +982,11 @@ bool HudPresentationCoordinator::start(
             impl->settings_accepted = false;
             impl->has_timeline_scene = false;
             impl->use_owner_sample_scene = true;
+            impl->use_hidden_scene = false;
+            impl->production_resources = false;
+            impl->resource_service.reset();
+            impl->resource_callback_owner.reset();
+            impl->callback_gate.reset();
             impl->timeline_scene = {};
             impl->exited = false;
         }
@@ -683,10 +1027,10 @@ bool HudPresentationCoordinator::start(
         options.font_path = font;
         options.hold_module_reference = true;
         options.hud_port = std::move(port);
-        std::unique_ptr<settings::SettingsController> controller;
+        std::unique_ptr<settings::SettingsController> unique_controller;
         const bool settings_started =
-            settings::SettingsController::start(options, controller) &&
-            controller != nullptr;
+            settings::SettingsController::start(options, unique_controller) &&
+            unique_controller != nullptr;
         internal_lease.reset();
         if (!settings_started) {
             const bool failed = fail_after_worker_created();
@@ -694,9 +1038,11 @@ bool HudPresentationCoordinator::start(
             return failed;
         }
 
+        std::shared_ptr<settings::SettingsController> controller(
+            std::move(unique_controller));
         {
             std::lock_guard lock(impl->mutex);
-            impl->settings_controller = std::move(controller);
+            impl->settings_controller = controller;
             impl->diagnostics.settings_active = true;
         }
         if (impl->stop_signal.load(std::memory_order_acquire)) {
@@ -735,6 +1081,126 @@ bool HudPresentationCoordinator::start(
             return fail_after_worker_created();
         }
         return cleanup_failed_start_without_worker();
+    }
+}
+
+bool HudPresentationCoordinator::start_with_production_resources(
+    HMODULE module,
+    std::shared_ptr<hud::HudOverlay> overlay,
+    LogSink log_sink,
+    void* log_context) noexcept {
+    if (impl_ == nullptr || module == nullptr || overlay == nullptr) {
+        return false;
+    }
+    Impl* impl = impl_;
+    HMODULE self = nullptr;
+    std::shared_ptr<hud::HudOverlay> owned_overlay = std::move(overlay);
+    const auto cleanup_failed_start = [&]() noexcept {
+        try {
+            std::lock_guard lock(impl->mutex);
+            impl->overlay.reset();
+            impl->resource_service.reset();
+            impl->resource_callback_owner.reset();
+            impl->callback_gate.reset();
+            impl->worker_module = nullptr;
+            impl->production_resources = false;
+            impl->starting = false;
+            impl->started = false;
+            impl->diagnostics.running = false;
+            impl->diagnostics.settings_active = false;
+            impl->diagnostics.last_error = "production coordinator start failed";
+            impl->diagnostics.exited = true;
+            impl->exited = true;
+        } catch (...) {
+        }
+        if (self != nullptr) {
+            FreeLibrary(self);
+            self = nullptr;
+        }
+        impl->state_changed.notify_all();
+        return false;
+    };
+    try {
+        {
+            std::lock_guard lock(impl->mutex);
+            if (impl->starting || impl->started) {
+                return false;
+            }
+            if (impl->stop_signal.load(std::memory_order_acquire)) {
+                return false;
+            }
+            impl->starting = true;
+        }
+
+        const std::wstring font = companion_path(
+            module, std::wstring(kFontsDirectory) + L"\\" + kMapleFile);
+        const std::wstring config = companion_path(
+            module, std::wstring(kConfigDirectory) + L"\\" + kSettingsFile);
+        const std::wstring companion = companion_directory(module);
+        if (font.empty() || config.empty() || companion.empty()) {
+            return cleanup_failed_start();
+        }
+
+        HANDLE stop = impl->stop_event.load(std::memory_order_acquire);
+        if (stop == nullptr) {
+            stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (stop == nullptr) {
+                return cleanup_failed_start();
+            }
+            impl->stop_event.store(stop, std::memory_order_release);
+        } else if (!ResetEvent(stop)) {
+            return cleanup_failed_start();
+        }
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
+                &self) ||
+            self == nullptr) {
+            return cleanup_failed_start();
+        }
+        if (impl->stop_signal.load(std::memory_order_acquire)) {
+            SetEvent(stop);
+            return cleanup_failed_start();
+        }
+
+        {
+            std::lock_guard lock(impl->mutex);
+            impl->module = module;
+            impl->font_path = font;
+            impl->log_sink = log_sink;
+            impl->log_context = log_context;
+            impl->overlay = std::move(owned_overlay);
+            impl->diagnostics = CoordinatorDiagnostics{};
+            impl->diagnostics.running = true;
+            impl->diagnostics.font_path = font;
+            impl->current_scene = {};
+            impl->published_scene = {};
+            impl->has_published_scene = false;
+            impl->expected_scene_revision = 0;
+            impl->settings_state = settings::default_settings();
+            impl->settings_accepted = false;
+            impl->has_timeline_scene = false;
+            impl->use_owner_sample_scene = false;
+            impl->use_hidden_scene = true;
+            impl->production_resources = true;
+            impl->timeline_scene = {};
+            impl->exited = false;
+        }
+
+        impl->worker_module = self;
+        impl->retain();
+        const HANDLE thread = CreateThread(
+            nullptr, 0, &Impl::thread_entry, impl, 0, nullptr);
+        if (thread == nullptr) {
+            impl->release();
+            return cleanup_failed_start();
+        }
+        impl->worker_thread.store(thread, std::memory_order_release);
+        // The worker owns the module pin and all production resources now.
+        self = nullptr;
+        return true;
+    } catch (...) {
+        return cleanup_failed_start();
     }
 }
 
@@ -799,6 +1265,80 @@ settings::HudApplyPort HudPresentationCoordinator::settings_port() noexcept {
     return port;
 }
 
+bool HudPresentationCoordinator::request_resource(
+    const settings::ResourceRequest& request) noexcept {
+    if (impl_ == nullptr) {
+        return false;
+    }
+    try {
+        std::shared_ptr<settings::SettingsController> controller;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->started || impl_->exited) {
+                return false;
+            }
+            controller = impl_->settings_controller;
+        }
+        return controller != nullptr && controller->request_resource(request);
+    } catch (...) {
+        return false;
+    }
+}
+
+settings::ResourceSnapshot HudPresentationCoordinator::resource_snapshot()
+    const noexcept {
+    if (impl_ == nullptr) {
+        return {};
+    }
+    try {
+        std::shared_ptr<settings::SettingsController> controller;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                impl_->exited) {
+                return {};
+            }
+            controller = impl_->settings_controller;
+        }
+        return controller != nullptr ? controller->resource_snapshot()
+                                     : settings::ResourceSnapshot{};
+    } catch (...) {
+        return {};
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_selected_at_time(
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double position_seconds,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_selected_at_time(
+            resource_id, audio_id, position_seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
 CoordinatorDiagnostics HudPresentationCoordinator::diagnostics() const noexcept {
     if (impl_ == nullptr) {
         return {};
@@ -823,6 +1363,25 @@ void HudPresentationCoordinator::request_stop() noexcept {
     const HANDLE event = impl_->stop_event.load(std::memory_order_acquire);
     if (event != nullptr) {
         SetEvent(event);
+    }
+}
+
+bool HudPresentationCoordinator::wait_until_ready(
+    std::uint32_t timeout_ms) noexcept {
+    if (impl_ == nullptr) {
+        return false;
+    }
+    try {
+        std::unique_lock lock(impl_->mutex);
+        if (impl_->starting) {
+            impl_->state_changed.wait_for(
+                lock, std::chrono::milliseconds(timeout_ms), [this]() {
+                    return !impl_->starting || impl_->exited;
+                });
+        }
+        return impl_->started && !impl_->exited;
+    } catch (...) {
+        return false;
     }
 }
 

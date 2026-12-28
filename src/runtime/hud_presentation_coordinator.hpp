@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leonidaradio/hud/overlay.hpp"
+#include "leonidaradio/resources/language_pack_manager.hpp"
 #include "leonidaradio/settings/settings.hpp"
 #include "leonidaradio/timeline/timeline_runtime.hpp"
 
@@ -41,14 +42,32 @@ public:
         std::shared_ptr<hud::HudOverlay> overlay,
         LogSink log_sink = nullptr,
         void* log_context = nullptr) noexcept;
+    // 生产入口：后台创建真实 LanguageResourceService 与唯一 SettingsController。
+    // companion_directory 固定为 <ASI 目录>/LeonidaRadio，ExpectedIdentity 固定为
+    // 官方 v1.4.2 独立 profile；不在此线程执行目录扫描或 ZIP 解压。
+    [[nodiscard]] bool start_with_production_resources(
+        HMODULE module,
+        std::shared_ptr<hud::HudOverlay> overlay,
+        LogSink log_sink = nullptr,
+        void* log_context = nullptr) noexcept;
 
     [[nodiscard]] timeline::TimelineScenePort timeline_port() noexcept;
     // Binds a real SettingsController to this coordinator's shared HUD session.
     [[nodiscard]] settings::HudApplyPort settings_port() noexcept;
+    [[nodiscard]] bool request_resource(
+        const settings::ResourceRequest& request) noexcept;
+    [[nodiscard]] settings::ResourceSnapshot resource_snapshot() const noexcept;
+    // 只查询当前服务实例选中的同一个语言包，不重开 LanguagePackManager。
+    [[nodiscard]] resources::ManagerError query_selected_at_time(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double position_seconds,
+        resources::QueryResult& result) const noexcept;
     [[nodiscard]] CoordinatorDiagnostics diagnostics() const noexcept;
     [[nodiscard]] hud::HudScene current_scene() const noexcept;
 
     void request_stop() noexcept;
+    [[nodiscard]] bool wait_until_ready(std::uint32_t timeout_ms) noexcept;
     [[nodiscard]] bool wait_until_exited(std::uint32_t timeout_ms) noexcept;
 
 private:

@@ -40,7 +40,9 @@ add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
   src/runtime/hud_owner.cpp
   src/runtime/hud_presentation_coordinator.cpp
+  src/runtime/language_resource_service.cpp
   src/runtime/lifecycle_log.cpp
+  src/runtime/supported_resource_identity.cpp
   src/platform/environment_capabilities.cpp
   src/platform/hook_version.cpp
   src/platform/monotonic_clock.cpp
@@ -188,7 +190,9 @@ if(BUILD_TESTING)
 
   add_library(leonidaradio_coordinator_fixture_dll SHARED
     tests/coordinator_fixture_dll.cpp
-    src/runtime/hud_presentation_coordinator.cpp)
+    src/runtime/hud_presentation_coordinator.cpp
+    src/runtime/language_resource_service.cpp
+    src/runtime/supported_resource_identity.cpp)
   set_target_properties(leonidaradio_coordinator_fixture_dll PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
   target_include_directories(leonidaradio_coordinator_fixture_dll PRIVATE
@@ -203,7 +207,9 @@ if(BUILD_TESTING)
 
   add_executable(leonidaradio_hud_presentation_coordinator_tests
     tests/hud_presentation_coordinator_tests.cpp
-    src/runtime/hud_presentation_coordinator.cpp)
+    src/runtime/hud_presentation_coordinator.cpp
+    src/runtime/language_resource_service.cpp
+    src/runtime/supported_resource_identity.cpp)
   set_target_properties(leonidaradio_hud_presentation_coordinator_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
   target_include_directories(leonidaradio_hud_presentation_coordinator_tests PRIVATE
@@ -241,6 +247,76 @@ if(BUILD_TESTING)
       SKIP_RETURN_CODE 77
       RESOURCE_LOCK "hud-owner-installed-font"
       ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+  endforeach()
+
+  if(NOT DEFINED LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.tmp/upstream-v1.4.2-check/index.json")
+      set(LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT
+        "${CMAKE_CURRENT_SOURCE_DIR}/.tmp")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../.tmp/upstream-v1.4.2-check/index.json")
+      set(LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../.tmp")
+    else()
+      set(LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT
+        "${CMAKE_CURRENT_SOURCE_DIR}/.tmp")
+    endif()
+  endif()
+  if(NOT DEFINED LEONIDARADIO_PRODUCTION_TEMP_ROOT OR
+     "${LEONIDARADIO_PRODUCTION_TEMP_ROOT}" STREQUAL "")
+    set(LEONIDARADIO_PRODUCTION_TEMP_ROOT
+      "${CMAKE_BINARY_DIR}/production-temp")
+  endif()
+
+  add_executable(leonidaradio_production_resource_wiring_tests
+    tests/production_resource_wiring_tests.cpp
+    src/runtime/hud_presentation_coordinator.cpp
+    src/runtime/language_resource_service.cpp
+    src/runtime/supported_resource_identity.cpp)
+  set_target_properties(leonidaradio_production_resource_wiring_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_production_resource_wiring_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_definitions(leonidaradio_production_resource_wiring_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(leonidaradio_production_resource_wiring_tests PRIVATE /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_production_resource_wiring_tests PRIVATE
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
+  add_dependencies(leonidaradio_production_resource_wiring_tests
+    LeonidaRadio leonidaradio_coordinator_fixture_dll)
+  # CTest ENVIRONMENT 字符串按 CMake 转义解析，Windows 反斜杠路径会触发
+  # "Invalid character escape"，统一转成正斜杠。
+  string(REPLACE "\\" "/" production_repo_root
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+  string(REPLACE "\\" "/" production_official_root
+    "${LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT}")
+  string(REPLACE "\\" "/" production_temp_root
+    "${LEONIDARADIO_PRODUCTION_TEMP_ROOT}")
+  foreach(production_scenario
+      empty-requests
+      real-directory
+      real-zip
+      partial-coverage
+      import-failure-keeps-old
+      nonblocking-stop
+      real-seam
+      port-fail-closed)
+    add_test(
+      NAME "LeonidaRadio.ProductionResourceWiring.${production_scenario}"
+      COMMAND "$<TARGET_FILE:leonidaradio_production_resource_wiring_tests>"
+        "${production_scenario}"
+        "$<TARGET_FILE:leonidaradio_coordinator_fixture_dll>")
+    if(production_scenario STREQUAL "real-zip" OR
+       production_scenario STREQUAL "nonblocking-stop")
+      set(production_timeout 900)
+    else()
+      set(production_timeout 240)
+    endif()
+    set_tests_properties("LeonidaRadio.ProductionResourceWiring.${production_scenario}" PROPERTIES
+      TIMEOUT ${production_timeout}
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
+      ENVIRONMENT
+        "LEONIDARADIO_PRODUCTION_REPO_ROOT=${production_repo_root};LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT=${production_official_root};LEONIDARADIO_PRODUCTION_TEMP_ROOT=${production_temp_root};LEONIDARADIO_PRODUCTION_REAL_DIRECTORY=${production_official_root}/upstream-v1.4.2-bundle-check/allowed/zh-Hans;LEONIDARADIO_PRODUCTION_REAL_ZIP=${production_official_root}/upstream-v1.4.2-bundle-check/pack.zh-Hans.zip;LEONIDARADIO_PRODUCTION_REAL_INDEX=${production_official_root}/upstream-v1.4.2-check/index.json")
   endforeach()
 
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
@@ -314,6 +390,8 @@ if(BUILD_TESTING)
     NAME "LeonidaRadio.Capability.legacy-031"
     COMMAND $<TARGET_FILE:leonidaradio_capability_tests_legacy> "legacy-031" $<TARGET_FILE:LeonidaRadio>)
   set_tests_properties("LeonidaRadio.Capability.legacy-031" PROPERTIES TIMEOUT 30)
+
+  add_subdirectory(tests/isolated-service-module-pin)
 endif()
 
 # The standalone packaging project owns its build directory and manifest checks.
