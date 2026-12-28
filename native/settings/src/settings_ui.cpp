@@ -1317,16 +1317,24 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     if (suppress) {
                         return 0;
                     }
+                    // 关闭进行中：抑制隐藏动作同步重入的失焦/失活消息提前提交关闭状态。
+                    {
+                        std::lock_guard lock(control->mutex);
+                        control->suppress_focus_loss = true;
+                    }
+                    // ReleaseCapture/ShowWindow 会同步重入 window_proc，必须在控制锁之外调用。
+                    if (GetCapture() == window) ReleaseCapture();
+                    ShowWindow(window, SW_HIDE);
+                    // 窗口真实隐藏后才提交关闭状态并发布，避免公开 open=false 早于 OS 隐藏。
                     {
                         std::lock_guard lock(control->mutex);
                         control->focused = false;
                         control->open = false;
                         control->drag_track = false;
                         control->capture_active = false;
+                        control->suppress_focus_loss = false;
                         publish_locked(*control);
                     }
-                    if (GetCapture() == window) ReleaseCapture();
-                    ShowWindow(window, SW_HIDE);
                 } else if (LOWORD(wparam) == WA_ACTIVE || LOWORD(wparam) == WA_CLICKACTIVE) {
                     GUITHREADINFO info{};
                     info.cbSize = sizeof(info);
@@ -1721,21 +1729,37 @@ void request_window_close(SettingsControl* control, bool hidden) noexcept {
     if (control == nullptr) {
         return;
     }
+    const HWND window = control->window.load(std::memory_order_acquire);
+    bool suppression_applied = false;
+    bool previous_suppress_focus_loss = false;
+    if (hidden && window != nullptr) {
+        {
+            std::lock_guard lock(control->mutex);
+            // 关闭进行中：抑制隐藏动作同步重入的失焦/失活消息提前提交关闭状态。
+            // 与模态选择框共用同一保护位，因此必须保存前值并在提交时还原，
+            // 不能在模态会话未结束时把前值 true 误清为 false。
+            previous_suppress_focus_loss = control->suppress_focus_loss;
+            control->suppress_focus_loss = true;
+        }
+        suppression_applied = true;
+        // ReleaseCapture/ShowWindow 会同步重入 window_proc，必须在控制锁之外调用。
+        if (GetCapture() == window) {
+            ReleaseCapture();
+        }
+        ShowWindow(window, SW_HIDE);
+    }
     {
         std::lock_guard lock(control->mutex);
+        // 窗口真实隐藏后才提交关闭状态并发布，避免公开 open=false 早于 OS 隐藏。
         control->open = false;
         control->focused = false;
         control->drag_track = false;
         control->capture_active = false;
         control->page = SettingsPage::appearance;
-        publish_locked(*control);
-    }
-    const HWND window = control->window.load(std::memory_order_acquire);
-    if (hidden && window != nullptr) {
-        if (GetCapture() == window) {
-            ReleaseCapture();
+        if (suppression_applied) {
+            control->suppress_focus_loss = previous_suppress_focus_loss;
         }
-        ShowWindow(window, SW_HIDE);
+        publish_locked(*control);
     }
 }
 }  // namespace leonidaradio::settings::detail
