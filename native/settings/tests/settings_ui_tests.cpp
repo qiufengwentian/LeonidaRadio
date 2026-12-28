@@ -1536,6 +1536,193 @@ void test_resource_guidance_offers_download_and_later() {
     pump_messages(60);
 }
 
+// 失效占位快照：发现已结束但没有可用语言包，管理器仍保留若干指向已消失
+// 目录的占位行。占位行保留 locale 与 path，便于观察列表选择是否被改写。
+ResourceSnapshot stale_placeholder_resource_snapshot() {
+    ResourceSnapshot snapshot;
+    snapshot.availability = ResourceServiceAvailability::ready;
+    snapshot.discovery_completed = true;
+    snapshot.discovery.stage = ResourceDiscoveryStage::missing;
+    static const char* locales[] = {
+        "zh-Hans", "en-US", "zh-Hant", "ja-JP", "ko-KR", "fr-FR"};
+    for (std::size_t index = 0; index < 6; ++index) {
+        snapshot.packs.push_back(ResourcePackSnapshot{
+            .locale = locales[index],
+            .version = "1.4.2",
+            .path = L"C:\\mods\\LeonidaRadio\\resources\\gone-" +
+                std::to_wstring(index),
+            .size_bytes = 1048576,
+            .updated_at = L"2026-12-29 00:00",
+            .coverage = L"90%",
+            .external_readonly = false,
+            .selected = false,
+        });
+    }
+    snapshot.guidance.download_url =
+        L"https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.4.2";
+    snapshot.guidance.allow_select_directory = true;
+    snapshot.guidance.allow_offline_import = true;
+    snapshot.guidance.allow_later = true;
+    return snapshot;
+}
+
+// 缺库引导卡片必须独占资源列表区域：卡片可见时不能再画出语言包行与分页
+// 指示，列表区域的点击也不得改写当前选中的语言包行。
+void test_resource_guidance_card_replaces_resource_list() {
+    std::mutex service_mutex;
+    std::vector<ResourceRequest> requests;
+    ResourceSnapshot snapshot = stale_placeholder_resource_snapshot();
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-guidance-list");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return snapshot;
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    // 引导可见之后至少有一次真实绘制，观测值才代表引导状态下的绘制结果。
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 3000, [&]() {
+            const auto diag = controller->diagnostics();
+            return diag.resource_guidance_visible &&
+                diag.resources.packs.size() == 6 &&
+                diag.resource_list_guidance_paint_count >= 1;
+        }));
+
+    const auto painted = controller->diagnostics();
+    std::fprintf(
+        stderr,
+        "DIAG stage=guidance-list-paint paints=%llu guidance_paints=%llu rows=%zu pagination=%d\r\n",
+        static_cast<unsigned long long>(painted.resource_page_paint_count),
+        static_cast<unsigned long long>(painted.resource_list_guidance_paint_count),
+        painted.resource_list_rows_drawn,
+        painted.resource_list_pagination_drawn ? 1 : 0);
+    // 引导卡片正文与路径文字都在列表区域内，行与分页不能再压上来。
+    CHECK(painted.resource_list_rows_drawn == 0);
+    CHECK(!painted.resource_list_pagination_drawn);
+
+    // 稍后设置之后列表区域依然不可选：点击列表不能改写当前选中的语言包行。
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 3)));
+    CHECK(wait_until(2000, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resource_guidance_deferred && !diag.resource_guidance_active;
+    }));
+    const RECT list = controller->diagnostics().resource_list_rect;
+    CHECK(click_resource_point(
+        *controller,
+        window,
+        (list.left + list.right) / 2,
+        list.top + static_cast<LONG>(58) + 29));
+    pump_messages(20);
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 2)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 1 &&
+            !controller->diagnostics().resources.task.running;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == 1);
+        CHECK(requests[0].kind == ResourceRequestKind::select_pack);
+        // 列表点击被抑制，选择仍停在此前的第一行。
+        CHECK(requests[0].locale == "zh-Hans");
+        CHECK(requests[0].request_path ==
+            L"C:\\mods\\LeonidaRadio\\resources\\gone-0");
+    }
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 对照场景：没有引导卡片时，绘制器必须照常画出语言包行与分页指示，
+// 证明上一条观测报告的是真实绘制结果而不是恒零。
+void test_resource_list_rows_drawn_without_guidance() {
+    std::mutex service_mutex;
+    ResourceSnapshot snapshot;
+    snapshot.availability = ResourceServiceAvailability::ready;
+    snapshot.discovery_completed = true;
+    snapshot.discovery.stage = ResourceDiscoveryStage::completed;
+    snapshot.selected_locale = "zh-Hans";
+    for (std::size_t index = 0; index < 13; ++index) {
+        snapshot.packs.push_back(ResourcePackSnapshot{
+            .locale = "zh-Hans",
+            .version = std::to_string(index + 1),
+            .path = L"P" + std::to_wstring(index),
+            .size_bytes = 1048576,
+            .updated_at = L"2026-12-29 00:00",
+            .coverage = L"90%",
+            .external_readonly = false,
+            .selected = index == 0,
+        });
+    }
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-rows-without-guidance");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [&](const ResourceRequest&) {};
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return snapshot;
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 3000, [&]() {
+            const auto diag = controller->diagnostics();
+            return !diag.resource_guidance_visible &&
+                diag.resources.packs.size() == 13 &&
+                diag.resource_page_paint_count >= 1 &&
+                diag.resource_list_rows_drawn == 5;
+        }));
+
+    const auto painted = controller->diagnostics();
+    std::fprintf(
+        stderr,
+        "DIAG stage=list-without-guidance paints=%llu guidance_paints=%llu rows=%zu pagination=%d\r\n",
+        static_cast<unsigned long long>(painted.resource_page_paint_count),
+        static_cast<unsigned long long>(painted.resource_list_guidance_paint_count),
+        painted.resource_list_rows_drawn,
+        painted.resource_list_pagination_drawn ? 1 : 0);
+    CHECK(painted.resource_list_guidance_paint_count == 0);
+    CHECK(painted.resource_list_rows_drawn == 5);
+    CHECK(painted.resource_list_pagination_drawn);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 // 下载失败必须可见：打开失败或地址不是网页时给出明确反馈。
 void test_resource_guidance_download_failure_is_visible() {
     std::mutex service_mutex;
@@ -2299,6 +2486,8 @@ int main() {
         {"resource_page_unavailable_actions", test_resource_page_keeps_unavailable_actions_closed},
         {"resource_guidance_download_and_later", test_resource_guidance_offers_download_and_later},
         {"resource_guidance_download_failure", test_resource_guidance_download_failure_is_visible},
+        {"resource_guidance_card_replaces_list", test_resource_guidance_card_replaces_resource_list},
+        {"resource_rows_drawn_without_guidance", test_resource_list_rows_drawn_without_guidance},
         {"resource_page_ui_language", test_resource_page_ui_language_texts},
         {"resource_status_localization", test_resource_status_localizes_runtime_service_messages},
         {"focus_loss_recovery", test_settings_window_recovers_after_focus_loss_during_open},
