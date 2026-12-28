@@ -254,6 +254,43 @@ if(BUILD_TESTING)
       ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
   endforeach()
 
+  add_executable(leonidaradio_onboarding_discovery_tests
+    tests/onboarding/onboarding_tests.cpp
+    src/runtime/language_resource_service.cpp
+    src/runtime/supported_resource_identity.cpp)
+  set_target_properties(leonidaradio_onboarding_discovery_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_onboarding_discovery_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
+  target_compile_definitions(leonidaradio_onboarding_discovery_tests PRIVATE
+    LEONIDARADIO_ONBOARDING_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    LEONIDARADIO_ONBOARDING_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    LEONIDARADIO_ONBOARDING_OUTPUT_DIR="${CMAKE_BINARY_DIR}/onboarding-output"
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(leonidaradio_onboarding_discovery_tests PRIVATE
+    /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_onboarding_discovery_tests PRIVATE
+    leonidaradio_settings leonidaradio_resources)
+  foreach(onboarding_scenario
+      first-start
+      external-disappearance
+      missing-offline
+      stop
+      reparse-ancestor
+      extended-path
+      user-selection
+      parallel-submit-query
+      bounded-visit)
+    add_test(
+      NAME "LeonidaRadio.Onboarding.${onboarding_scenario}"
+      COMMAND "$<TARGET_FILE:leonidaradio_onboarding_discovery_tests>"
+        "${onboarding_scenario}")
+    set_tests_properties("LeonidaRadio.Onboarding.${onboarding_scenario}" PROPERTIES
+      TIMEOUT 120
+      SKIP_RETURN_CODE 77)
+  endforeach()
+
   if(NOT DEFINED LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.tmp/upstream-v1.4.2-check/index.json")
       set(LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT

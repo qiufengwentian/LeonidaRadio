@@ -81,7 +81,21 @@ if(MSVC)
 endif()
 
 enable_testing()
-add_test(NAME leonidaradio_onboarding_tests
-         COMMAND leonidaradio_onboarding_tests)
-set_tests_properties(leonidaradio_onboarding_tests PROPERTIES
-    ENVIRONMENT "LEONIDARADIO_ONBOARDING_SOURCE_DIR=${ONBOARDING_WORKTREE_ROOT};LEONIDARADIO_ONBOARDING_REPO_ROOT=${REPO_ROOT};LEONIDARADIO_ONBOARDING_OUTPUT_DIR=${LEONIDARADIO_ONBOARDING_OUTPUT_ROOT}")
+set(ONBOARDING_SCENARIOS
+    first-start
+    external-disappearance
+    missing-offline
+    stop
+    reparse-ancestor
+    extended-path
+    user-selection
+    parallel-submit-query
+    bounded-visit)
+foreach(scenario IN LISTS ONBOARDING_SCENARIOS)
+    add_test(NAME "leonidaradio_onboarding_tests.${scenario}"
+             COMMAND leonidaradio_onboarding_tests "${scenario}")
+    set_tests_properties("leonidaradio_onboarding_tests.${scenario}" PROPERTIES
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "LEONIDARADIO_ONBOARDING_SOURCE_DIR=${ONBOARDING_WORKTREE_ROOT};LEONIDARADIO_ONBOARDING_REPO_ROOT=${REPO_ROOT};LEONIDARADIO_ONBOARDING_OUTPUT_DIR=${LEONIDARADIO_ONBOARDING_OUTPUT_ROOT}")
+endforeach()

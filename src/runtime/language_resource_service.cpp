@@ -79,7 +79,8 @@ bool validate_companion_path(
 }
 
 std::wstring widen_path(const std::filesystem::path& path) {
-    const std::wstring text = path.wstring();
+    const std::wstring text =
+        leonidaradio::resources::plain_path(path).wstring();
     std::wstring result;
     result.reserve(text.size());
     for (const wchar_t ch : text) {
@@ -133,8 +134,8 @@ std::wstring manager_error_detail(leonidaradio::resources::ManagerError error) {
 }
 
 std::wstring discover_status_message(
-    const leonidaradio::settings::ResourceSnapshot& snapshot) {
-    if (!snapshot.packs.empty()) {
+    bool has_usable_library) {
+    if (has_usable_library) {
         return L"初次发现完成";
     }
     return L"未发现可用语言包，可选择下载、选择目录、离线导入或稍后设置";
@@ -174,34 +175,46 @@ constexpr std::size_t kMaxDiscoveryVisits = 512;
 
 std::wstring widen_error_message(const std::error_code& error) {
     const std::string message = error.message();
+#ifdef _WIN32
+    if (!message.empty()) {
+        const int size = MultiByteToWideChar(
+            CP_ACP, 0, message.data(), static_cast<int>(message.size()),
+            nullptr, 0);
+        if (size > 0) {
+            std::wstring widened(static_cast<std::size_t>(size), L'\0');
+            if (MultiByteToWideChar(
+                    CP_ACP, 0, message.data(),
+                    static_cast<int>(message.size()), widened.data(), size) >
+                0) {
+                return widened;
+            }
+        }
+    }
+#endif
     return std::wstring(message.begin(), message.end());
 }
 
 void record_discovery_error(
     const std::error_code& error,
     leonidaradio::settings::ResourceDiscoverySnapshot& discovery) {
+    if (!error ||
+        error == std::make_error_condition(std::errc::no_such_file_or_directory)) {
+        return;
+    }
     ++discovery.errors_ignored;
     discovery.last_error = widen_error_message(error);
 }
 
-bool is_reparse_or_symlink(const std::filesystem::path& path, std::error_code& error) {
-    error.clear();
-    const auto status = std::filesystem::symlink_status(
-        leonidaradio::resources::extended_path(path), error);
-    if (error) {
-        return false;
+void record_discovery_manager_error(
+    leonidaradio::resources::ManagerError error,
+    const std::wstring& action,
+    leonidaradio::settings::ResourceDiscoverySnapshot& discovery) {
+    ++discovery.errors_ignored;
+    if (!discovery.last_error.empty()) {
+        return;
     }
-    if (std::filesystem::is_symlink(status)) {
-        return true;
-    }
-#ifdef _WIN32
-    const DWORD attributes = GetFileAttributesW(
-        leonidaradio::resources::extended_path(path).wstring().c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES &&
-           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-#else
-    return false;
-#endif
+    discovery.last_error = action + L"：" +
+                           manager_error_detail(error);
 }
 
 bool is_valid_locale_name(const std::string& name) {
@@ -237,200 +250,175 @@ bool is_hex64(const std::string& value) {
     return true;
 }
 
+enum class DiscoveryPathKind {
+    missing,
+    directory,
+    other,
+    blocked,
+};
+
+DiscoveryPathKind inspect_discovery_path(
+    const std::filesystem::path& path,
+    leonidaradio::settings::ResourceDiscoverySnapshot& discovery) {
+    const std::filesystem::path extended =
+        leonidaradio::resources::extended_path(path);
+    std::error_code error;
+    const std::filesystem::file_status status =
+        std::filesystem::symlink_status(extended, error);
+    if (error) {
+        if (error ==
+            std::make_error_condition(std::errc::no_such_file_or_directory)) {
+            return DiscoveryPathKind::missing;
+        }
+        record_discovery_error(error, discovery);
+        return DiscoveryPathKind::blocked;
+    }
+    if (std::filesystem::is_symlink(status)) {
+        ++discovery.links_skipped;
+        return DiscoveryPathKind::blocked;
+    }
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(extended.wstring().c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD last_error = GetLastError();
+        if (last_error != ERROR_FILE_NOT_FOUND &&
+            last_error != ERROR_PATH_NOT_FOUND) {
+            record_discovery_error(
+                std::error_code(static_cast<int>(last_error),
+                                std::system_category()),
+                discovery);
+        }
+        return DiscoveryPathKind::blocked;
+    }
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        ++discovery.links_skipped;
+        return DiscoveryPathKind::blocked;
+    }
+#endif
+    if (std::filesystem::is_directory(status)) {
+        return DiscoveryPathKind::directory;
+    }
+    return DiscoveryPathKind::other;
+}
+
+std::filesystem::path preferred_discovery_path(
+    const std::filesystem::path& path) {
+    std::filesystem::path normalized = path;
+    normalized.make_preferred();
+    return normalized;
+}
+
 std::vector<std::filesystem::path> bounded_discovery_candidates(
     const std::filesystem::path& companion_directory,
     leonidaradio::settings::ResourceDiscoverySnapshot& discovery,
+    std::size_t& visits,
     const std::atomic<bool>& stopped) {
     std::vector<std::filesystem::path> candidates;
-    std::error_code error;
-    std::size_t visits = 0;
     const auto budget_exhausted = [&]() noexcept {
         return stopped.load(std::memory_order_acquire) ||
                candidates.size() >= kMaxDiscoveryCandidates ||
                visits >= kMaxDiscoveryVisits;
     };
+    const auto append_candidate =
+        [&](const std::filesystem::path& item) {
+            candidates.push_back(preferred_discovery_path(item));
+        };
+
     const std::filesystem::path resources = companion_directory / L"resources";
-    if (!is_reparse_or_symlink(resources, error) && !error &&
-        std::filesystem::is_directory(
-            leonidaradio::resources::extended_path(resources), error) && !error) {
+    if (!budget_exhausted() &&
+        inspect_discovery_path(resources, discovery) ==
+            DiscoveryPathKind::directory) {
+        std::error_code error;
         for (std::filesystem::directory_iterator iterator(
                  leonidaradio::resources::extended_path(resources), error),
              end;
-             !error && iterator != end && !stopped.load(std::memory_order_acquire) &&
-             visits < kMaxDiscoveryVisits &&
-             candidates.size() < kMaxDiscoveryCandidates;
+             !error && iterator != end && !budget_exhausted();
              iterator.increment(error)) {
-            if (error) {
-                record_discovery_error(error, discovery);
-                error.clear();
-                break;
-            }
             ++visits;
             const std::filesystem::path item = iterator->path();
-            if (is_reparse_or_symlink(item, error)) {
-                if (!error) {
-                    ++discovery.links_skipped;
-                } else {
-                    record_discovery_error(error, discovery);
-                }
-                error.clear();
+            if (budget_exhausted()) {
                 continue;
             }
-            if (error) {
-                record_discovery_error(error, discovery);
-                error.clear();
+            const std::string name = item.filename().string();
+            if (name == "languages") {
+                continue;
+            }
+            if (is_valid_locale_name(name) &&
+                inspect_discovery_path(item, discovery) ==
+                    DiscoveryPathKind::directory) {
+                append_candidate(item);
+            }
+        }
+        if (error) {
+            record_discovery_error(error, discovery);
+        }
+    }
+
+    if (budget_exhausted()) {
+        return candidates;
+    }
+    const std::filesystem::path languages = resources / L"languages";
+    if (inspect_discovery_path(languages, discovery) !=
+        DiscoveryPathKind::directory) {
+        return candidates;
+    }
+    if (budget_exhausted()) {
+        return candidates;
+    }
+    const std::filesystem::path snapshots =
+        languages / L"snapshots";
+    if (inspect_discovery_path(snapshots, discovery) !=
+        DiscoveryPathKind::directory) {
+        return candidates;
+    }
+    if (budget_exhausted()) {
+        return candidates;
+    }
+
+    std::error_code error;
+    for (std::filesystem::directory_iterator archive_iterator(
+             leonidaradio::resources::extended_path(snapshots), error),
+         end;
+         !error && archive_iterator != end && !budget_exhausted();
+         archive_iterator.increment(error)) {
+        ++visits;
+        const std::filesystem::path archive = archive_iterator->path();
+        if (budget_exhausted() ||
+            !is_hex64(archive.filename().string()) ||
+            inspect_discovery_path(archive, discovery) !=
+                DiscoveryPathKind::directory) {
+            continue;
+        }
+
+        std::error_code locale_error;
+        for (std::filesystem::directory_iterator locale_iterator(
+                 leonidaradio::resources::extended_path(archive),
+                 locale_error),
+             locale_end;
+             !locale_error && locale_iterator != locale_end &&
+             !budget_exhausted();
+             locale_iterator.increment(locale_error)) {
+            ++visits;
+            const std::filesystem::path item = locale_iterator->path();
+            if (budget_exhausted()) {
                 continue;
             }
             const std::string locale = item.filename().string();
-            if (is_valid_locale_name(locale)) {
-                if (std::filesystem::is_directory(
-                        leonidaradio::resources::extended_path(item), error) &&
-                    !error) {
-                    std::filesystem::path normalized = item;
-                    normalized.make_preferred();
-                    candidates.push_back(std::move(normalized));
-                } else if (error) {
-                    record_discovery_error(error, discovery);
-                    error.clear();
-                }
+            if (is_valid_locale_name(locale) &&
+                inspect_discovery_path(item, discovery) ==
+                    DiscoveryPathKind::directory) {
+                append_candidate(item);
             }
         }
-        if (error) {
-            record_discovery_error(error, discovery);
-            error.clear();
+        if (locale_error) {
+            record_discovery_error(locale_error, discovery);
         }
-    } else if (error) {
-        record_discovery_error(error, discovery);
-        error.clear();
-    } else if (is_reparse_or_symlink(resources, error) && !error) {
-        ++discovery.links_skipped;
+        if (budget_exhausted()) {
+            break;
+        }
     }
-
-    const std::filesystem::path languages = resources / L"languages";
-    const std::filesystem::path snapshots =
-        languages / L"snapshots";
-    bool languages_ok = false;
-    if (std::filesystem::is_directory(
-            leonidaradio::resources::extended_path(languages), error) &&
-        !error) {
-        languages_ok = true;
-    } else if (error) {
+    if (error) {
         record_discovery_error(error, discovery);
-        error.clear();
-    } else if (is_reparse_or_symlink(languages, error) && !error) {
-        ++discovery.links_skipped;
-    }
-    if (languages_ok && !budget_exhausted() &&
-        std::filesystem::is_directory(
-            leonidaradio::resources::extended_path(snapshots), error) && !error) {
-        if (is_reparse_or_symlink(snapshots, error) && !error) {
-            ++discovery.links_skipped;
-            return candidates;
-        }
-        if (error) {
-            record_discovery_error(error, discovery);
-            error.clear();
-            return candidates;
-        }
-        for (std::filesystem::directory_iterator archive_iterator(
-                 leonidaradio::resources::extended_path(snapshots), error),
-             end;
-             !error && archive_iterator != end &&
-             !stopped.load(std::memory_order_acquire) &&
-             visits < kMaxDiscoveryVisits &&
-             candidates.size() < kMaxDiscoveryCandidates;
-             archive_iterator.increment(error)) {
-            if (error) {
-                record_discovery_error(error, discovery);
-                error.clear();
-                break;
-            }
-            ++visits;
-            const std::filesystem::path archive = archive_iterator->path();
-            if (is_reparse_or_symlink(archive, error)) {
-                if (!error) {
-                    ++discovery.links_skipped;
-                } else {
-                    record_discovery_error(error, discovery);
-                }
-                error.clear();
-                continue;
-            }
-            if (error) {
-                record_discovery_error(error, discovery);
-                error.clear();
-                continue;
-            }
-            if (!is_hex64(archive.filename().string()) ||
-                !std::filesystem::is_directory(
-                    leonidaradio::resources::extended_path(archive), error) ||
-                error) {
-                if (error) {
-                    record_discovery_error(error, discovery);
-                    error.clear();
-                }
-                continue;
-            }
-            for (std::filesystem::directory_iterator locale_iterator(
-                     leonidaradio::resources::extended_path(archive), error),
-                 locale_end;
-                 !error && locale_iterator != locale_end &&
-                 !stopped.load(std::memory_order_acquire) &&
-                 visits < kMaxDiscoveryVisits &&
-                 candidates.size() < kMaxDiscoveryCandidates;
-                 locale_iterator.increment(error)) {
-                if (error) {
-                    record_discovery_error(error, discovery);
-                    error.clear();
-                    break;
-                }
-                ++visits;
-                const std::filesystem::path item = locale_iterator->path();
-                if (is_reparse_or_symlink(item, error)) {
-                    if (!error) {
-                        ++discovery.links_skipped;
-                    } else {
-                        record_discovery_error(error, discovery);
-                    }
-                    error.clear();
-                    continue;
-                }
-                if (error) {
-                    record_discovery_error(error, discovery);
-                    error.clear();
-                    continue;
-                }
-                const std::string locale = item.filename().string();
-                if (is_valid_locale_name(locale) &&
-                    std::filesystem::is_directory(
-                        leonidaradio::resources::extended_path(item), error) &&
-                    !error) {
-                    std::filesystem::path normalized = item;
-                    normalized.make_preferred();
-                    candidates.push_back(std::move(normalized));
-                } else if (error) {
-                    record_discovery_error(error, discovery);
-                    error.clear();
-                }
-            }
-            if (error) {
-                record_discovery_error(error, discovery);
-                error.clear();
-            }
-        }
-        if (error) {
-            record_discovery_error(error, discovery);
-            error.clear();
-        }
-    } else if (languages_ok && error) {
-        record_discovery_error(error, discovery);
-        error.clear();
-    } else if (languages_ok && !budget_exhausted() &&
-               is_reparse_or_symlink(snapshots, error) && !error) {
-        ++discovery.links_skipped;
-    } else if (error) {
-        record_discovery_error(error, discovery);
-        error.clear();
     }
     return candidates;
 }
@@ -518,11 +506,56 @@ struct LanguageResourceService::Impl {
         return guidance;
     }
 
+    static const settings::ResourcePackSnapshot* selected_pack_snapshot(
+        const settings::ResourceSnapshot& snapshot) {
+        for (const settings::ResourcePackSnapshot& pack : snapshot.packs) {
+            if (pack.selected) {
+                return &pack;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool same_snapshot_path(const std::wstring& left,
+                                   const std::wstring& right) {
+        const std::filesystem::path normalized_left =
+            normalize_absolute_path(left);
+        const std::filesystem::path normalized_right =
+            normalize_absolute_path(right);
+        return !normalized_left.empty() && normalized_left == normalized_right;
+    }
+
+    static void preserve_previous_selection(
+        settings::ResourceSnapshot& next,
+        const settings::ResourceSnapshot& previous) {
+        if (next.selected_locale.has_value()) {
+            return;
+        }
+        const settings::ResourcePackSnapshot* selected =
+            selected_pack_snapshot(previous);
+        if (selected == nullptr) {
+            return;
+        }
+        const settings::ResourcePackSnapshot preserved = *selected;
+        const auto existing = std::find_if(
+            next.packs.begin(), next.packs.end(),
+            [&](const settings::ResourcePackSnapshot& pack) {
+                return same_snapshot_path(pack.path, preserved.path);
+            });
+        if (existing != next.packs.end()) {
+            *existing = preserved;
+        } else {
+            next.packs.push_back(preserved);
+        }
+        next.selected_locale = preserved.locale;
+    }
+
     void merge_discovery_into_published(
         settings::ResourceDiscoverySnapshot discovery,
         const std::wstring& status) {
         settings::ResourceSnapshot next = build_snapshot(status);
         std::lock_guard guard(state_mutex);
+        preserve_previous_selection(next, published);
         published.availability = next.availability;
         published.packs = std::move(next.packs);
         published.selected_locale = std::move(next.selected_locale);
@@ -539,9 +572,10 @@ struct LanguageResourceService::Impl {
             }
             settings::ResourceDiscoverySnapshot discovery;
             discovery.stage = settings::ResourceDiscoveryStage::scanning;
+            std::size_t discovery_visits = 0;
             std::vector<std::filesystem::path> candidates =
                 bounded_discovery_candidates(
-                    companion_directory, discovery, stopped);
+                    companion_directory, discovery, discovery_visits, stopped);
             if (stopped.load(std::memory_order_acquire)) {
                 return;
             }
@@ -549,51 +583,99 @@ struct LanguageResourceService::Impl {
             if (stopped.load(std::memory_order_acquire)) {
                 return;
             }
-            std::vector<std::filesystem::path> associated;
+            bool preserve_current_selection = false;
             {
                 std::lock_guard state_guard(state_mutex);
-                const resources::ManagerSnapshot view = manager->snapshot();
-                for (const auto& pack : view.packs) {
-                    if (!pack.path.empty()) {
-                        associated.push_back(normalize_absolute_path(pack.path));
-                    }
+                preserve_current_selection =
+                    selected_pack_snapshot(published) != nullptr;
+            }
+            const resources::ManagerSnapshot initial_view = manager->snapshot();
+            std::vector<std::filesystem::path> associated;
+            for (const auto& pack : initial_view.packs) {
+                // 只有失效占位关联需要恢复：已可选的关联已经在管理器状态里，
+                // 逐项重新关联只会强制整轮状态重扫，扫描量随关联数平方增长。
+                if (!pack.path.empty() && !pack.selectable) {
+                    associated.push_back(normalize_absolute_path(pack.path));
                 }
             }
-            for (const auto& candidate : candidates) {
-                discovery.candidates_visited += 1;
-                if (stopped.load(std::memory_order_acquire)) {
-                    return;
-                }
-                std::error_code link_error;
-                if (is_reparse_or_symlink(candidate, link_error)) {
-                    if (!link_error) {
-                        ++discovery.links_skipped;
+            const auto readable_manifest =
+                [&](const std::filesystem::path& directory) {
+                    if (inspect_discovery_path(directory, discovery) !=
+                        DiscoveryPathKind::directory) {
+                        return false;
                     }
-                    continue;
-                }
-                (void)manager->associate_directory(candidate);
-            }
-            for (const auto& associated_path : associated) {
-                if (stopped.load(std::memory_order_acquire)) {
-                    return;
-                }
-                if (associated_path.empty() ||
-                    std::any_of(candidates.begin(), candidates.end(),
-                                [&](const auto& item) {
-                                    return normalize_absolute_path(item) ==
-                                           associated_path;
-                                })) {
-                    continue;
-                }
-                discovery.candidates_visited += 1;
-                std::error_code link_error;
-                if (is_reparse_or_symlink(associated_path, link_error)) {
-                    if (!link_error) {
-                        ++discovery.links_skipped;
+                    const std::filesystem::path manifest =
+                        directory / "pack.json";
+                    if (inspect_discovery_path(manifest, discovery) !=
+                        DiscoveryPathKind::other) {
+                        return false;
                     }
-                    continue;
+                    std::error_code manifest_error;
+                    const bool regular = std::filesystem::is_regular_file(
+                        leonidaradio::resources::extended_path(manifest),
+                        manifest_error);
+                    if (manifest_error) {
+                        record_discovery_error(manifest_error, discovery);
+                    }
+                    return regular && !manifest_error;
+                };
+            const bool preserve_unavailable_selection =
+                preserve_current_selection &&
+                (!initial_view.selected_path.has_value() ||
+                 !readable_manifest(*initial_view.selected_path));
+            // 只有"用户已选但当前不可用"才冻结关联与选择；失效占位关联不得
+            // 阻断候选发现，否则旁置的有效包会被跳过并被误判成已完成。
+            const bool hold_existing_state =
+                preserve_unavailable_selection;
+            if (!hold_existing_state) {
+                for (const auto& candidate : candidates) {
+                    if (discovery.candidates_visited >=
+                        kMaxDiscoveryCandidates) {
+                        break;
+                    }
+                    discovery.candidates_visited += 1;
+                    if (stopped.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (!readable_manifest(candidate)) {
+                        continue;
+                    }
+                    const resources::ManagerError error =
+                        manager->associate_directory(candidate);
+                    if (error != resources::ManagerError::none) {
+                        record_discovery_manager_error(
+                            error, L"关联语言包失败", discovery);
+                    }
                 }
-                (void)manager->associate_directory(associated_path);
+                for (const auto& associated_path : associated) {
+                    if (stopped.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (associated_path.empty() ||
+                        std::any_of(candidates.begin(), candidates.end(),
+                                    [&](const auto& item) {
+                                        return normalize_absolute_path(item) ==
+                                               associated_path;
+                                    })) {
+                        continue;
+                    }
+                    if (discovery.candidates_visited >=
+                            kMaxDiscoveryCandidates ||
+                        discovery_visits >= kMaxDiscoveryVisits) {
+                        break;
+                    }
+                    discovery.candidates_visited += 1;
+                    discovery_visits += 1;
+                    if (!readable_manifest(associated_path)) {
+                        continue;
+                    }
+                    const resources::ManagerError error =
+                        manager->associate_directory(associated_path);
+                    if (error != resources::ManagerError::none) {
+                        record_discovery_manager_error(
+                            error, L"恢复已有关联失败", discovery);
+                    }
+                }
             }
             if (stopped.load(std::memory_order_acquire)) {
                 return;
@@ -606,13 +688,17 @@ struct LanguageResourceService::Impl {
                 return;
             }
             const resources::ManagerSnapshot view = manager->snapshot();
-            if (!view.selected_path.has_value() ||
-                std::none_of(view.packs.begin(), view.packs.end(),
-                             [&](const resources::ManagedPack& pack) {
-                                 return pack.selectable &&
-                                        normalize_absolute_path(pack.path) ==
-                                            normalize_absolute_path(*view.selected_path);
-                             })) {
+            const bool manager_has_valid_selection =
+                view.selected_path.has_value() &&
+                std::any_of(view.packs.begin(), view.packs.end(),
+                            [&](const resources::ManagedPack& pack) {
+                                return pack.selectable &&
+                                       normalize_absolute_path(pack.path) ==
+                                           normalize_absolute_path(*view.selected_path);
+                            });
+            if (!manager_has_valid_selection &&
+                !preserve_current_selection &&
+                !hold_existing_state) {
                 const resources::ManagedPack* preferred = nullptr;
                 for (const auto& pack : view.packs) {
                     if (!pack.selectable || pack.path.empty()) {
@@ -631,15 +717,28 @@ struct LanguageResourceService::Impl {
                     }
                 }
                 if (preferred != nullptr) {
-                    (void)manager->select_pack(preferred->path);
+                    const resources::ManagerError error =
+                        manager->select_pack(preferred->path);
+                    if (error != resources::ManagerError::none) {
+                        record_discovery_manager_error(
+                            error, L"选择语言包失败", discovery);
+                    }
                 }
             }
-            const settings::ResourceSnapshot selected =
-                build_snapshot(discover_status_message(published));
-            discovery.stage = selected.packs.empty()
-                ? settings::ResourceDiscoveryStage::missing
-                : settings::ResourceDiscoveryStage::completed;
-            const std::wstring status = discover_status_message(selected);
+            // 占位关联（目录已消失或不可选）不构成可用语言库：完成态必须由可选资源
+            // 或有效选择支撑，否则判 missing 并把缺资源引导留给 UI。
+            const bool has_usable_pack =
+                std::any_of(view.packs.begin(), view.packs.end(),
+                            [](const resources::ManagedPack& pack) {
+                                return pack.selectable;
+                            });
+            const bool has_usable_library =
+                has_usable_pack || manager_has_valid_selection;
+            discovery.stage = has_usable_library
+                ? settings::ResourceDiscoveryStage::completed
+                : settings::ResourceDiscoveryStage::missing;
+            const std::wstring status =
+                discover_status_message(has_usable_library);
             merge_discovery_into_published(std::move(discovery), status);
         } catch (...) {
             settings::ResourceDiscoverySnapshot discovery;
@@ -759,6 +858,9 @@ struct LanguageResourceService::Impl {
                         const std::wstring& status) {
         settings::ResourceSnapshot next = build_snapshot(status);
         std::lock_guard guard(state_mutex);
+        if (request.kind != settings::ResourceRequestKind::unlink_external) {
+            preserve_previous_selection(next, published);
+        }
         published.availability = next.availability;
         published.packs = std::move(next.packs);
         published.selected_locale = std::move(next.selected_locale);
