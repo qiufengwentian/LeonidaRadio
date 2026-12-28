@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -720,7 +721,42 @@ void test_version_mismatch_is_rejected_without_install() {
     expect(!run.empty(), "version: unique run root");
     const FixtureCase fixture = make_case(run, "version");
 
-    std::map<std::string, std::string> resources = demo_resource_bytes(false);
+    const std::map<std::string, std::string> valid_resources =
+        demo_resource_bytes(false);
+    const std::string valid_zip_bytes =
+        build_pack_zip(fixture.root / "valid-pack.es-419.zip", kDemoLocale,
+                       kDemoSubtitleRevision, valid_resources);
+    const std::string valid_zip_sha256 = sha256_bytes(valid_zip_bytes);
+    LocalHttpServer valid_server(
+        {{"/v1.4.2/pack.es-419.zip", ServeBody{valid_zip_bytes, {}, false}}});
+    const std::string valid_url =
+        "http://127.0.0.1:" + std::to_string(valid_server.port()) +
+        "/v1.4.2/pack.es-419.zip";
+    const ReleasePack valid_pack = parse_pack_from_index(
+        build_release_index(kDemoLocale, valid_url, valid_zip_sha256,
+                            valid_zip_bytes.size(), kDemoSubtitleRevision,
+                            {{"radio", kDemoAudioRevision}}),
+        kDemoLocale);
+    const DownloadResult installed = download_and_install_pack(
+        valid_pack, fixture.download_path, fixture.managed);
+    expect(installed.error == DownloadFailure::none,
+           "version: baseline pack installs before the rejected attempt: " +
+               installed.detail);
+    if (installed.error != DownloadFailure::none) {
+        return;
+    }
+
+    LanguagePackManager manager(fixture.companion, demo_expected_identities(false));
+    expect(manager.associate_directory(installed.installed.snapshot_path) ==
+               ManagerError::none &&
+               manager.select_pack(installed.installed.snapshot_path) ==
+                   ManagerError::none,
+           "version: baseline snapshot is selected before the rejected attempt");
+    const auto selected_before = manager.snapshot().selected_path;
+    expect(selected_before.has_value(),
+           "version: baseline selection is observable");
+
+    std::map<std::string, std::string> resources = valid_resources;
     const std::filesystem::path versioned_db = fixture.root / "radio-9.9.9.sqlite";
     expect(write_file_bytes(versioned_db, resources.at("radio")),
            "version: fixture database copy written");
@@ -750,8 +786,32 @@ void test_version_mismatch_is_rejected_without_install() {
            "version: bundle revision disagreeing with the release index is rejected");
     expect(result.detail.find("subtitle_revision") != std::string::npos,
            "version: failure reason names the disagreeing revision field");
-    expect(count_snapshots(fixture.managed) == 0,
-           "version: no snapshot is installed");
+    expect(read_file_bytes(fixture.download_path) == valid_zip_bytes,
+           "version: a failed install keeps the previous download target");
+    expect(count_snapshots(fixture.managed) == 1,
+           "version: a failed install keeps the existing snapshot");
+    const auto selected_after = manager.snapshot().selected_path;
+    expect(selected_after.has_value() && selected_before.has_value() &&
+               *selected_after == *selected_before,
+           "version: a failed install keeps the selected pack");
+    QueryResult query;
+    expect(manager.query_by_cue_id("radio", "fictional_demo_radio_01",
+                                   "demo_radio_01_c001", query) ==
+               ManagerError::none &&
+               query.ok() &&
+               query.cue->translated_text == kDemoTranslatedText,
+           "version: the previous selection still answers subtitle queries");
+
+    const std::filesystem::path fresh_target =
+        fixture.root / "downloads" / "fresh.zip";
+    const DownloadResult fresh_result = download_and_install_pack(
+        pack, fresh_target, fixture.managed);
+    expect(fresh_result.error == DownloadFailure::version_mismatch,
+           "version: a mismatched pack is also rejected without an old target");
+    expect(!std::filesystem::exists(extended_path(fresh_target)),
+           "version: rollback removes a newly published file when no old target existed");
+    expect(count_snapshots(fixture.managed) == 1,
+           "version: the rollback attempt still keeps only the baseline snapshot");
 }
 
 void test_retry_after_transient_failure_keeps_previous_selection() {
@@ -884,6 +944,137 @@ void test_in_flight_cancellation_stops_the_download() {
            "cancel: the observed byte count stays below the full bundle size");
     expect(count_snapshots(fixture.managed) == 0,
            "cancel: a cancelled download installs nothing");
+}
+
+void test_concurrent_requests_to_same_target_use_independent_files() {
+    const std::filesystem::path run = make_run_root();
+    expect(!run.empty(), "concurrent: unique run root");
+    const FixtureCase fixture = make_case(run, "concurrent");
+
+    const std::string first_zip = build_pack_zip(
+        fixture.root / "first-pack.es-419.zip", kDemoLocale,
+        kDemoSubtitleRevision, demo_resource_bytes(false));
+    const std::string second_zip = build_pack_zip(
+        fixture.root / "second-pack.es-419.zip", kDemoLocale,
+        kDemoSubtitleRevision, demo_resource_bytes(true));
+    expect(!first_zip.empty() && !second_zip.empty(),
+           "concurrent: two valid pack fixtures built");
+    const std::string first_sha256 = sha256_bytes(first_zip);
+    const std::string second_sha256 = sha256_bytes(second_zip);
+    expect(first_sha256 != second_sha256,
+           "concurrent: requests carry distinct independently verified archives");
+
+    LocalHttpServer server(
+        {{"/first.zip", ServeBody{first_zip, {}, false}},
+         {"/second.zip", ServeBody{second_zip, {}, false}}});
+    expect(server.port() > 0, "concurrent: controlled source listens");
+    const std::string base_url =
+        "http://127.0.0.1:" + std::to_string(server.port());
+    const ReleasePack first_pack = parse_pack_from_index(
+        build_release_index(kDemoLocale, base_url + "/first.zip", first_sha256,
+                            first_zip.size(), kDemoSubtitleRevision,
+                            {{"radio", kDemoAudioRevision}}),
+        kDemoLocale);
+    const ReleasePack second_pack = parse_pack_from_index(
+        build_release_index(
+            kDemoLocale, base_url + "/second.zip", second_sha256,
+            second_zip.size(), kDemoSubtitleRevision,
+            {{"radio", kDemoAudioRevision}, {"music", kDemoAudioRevision}}),
+        kDemoLocale);
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_changed;
+    bool first_has_open_download = false;
+    bool first_finished = false;
+    bool release_first = false;
+    bool second_finished = false;
+    DownloadResult first_result;
+    DownloadResult second_result;
+
+    std::thread first([&] {
+        first_result = download_and_install_pack(
+            first_pack, fixture.download_path, fixture.managed,
+            DownloadCancellation{},
+            [&](const DownloadProgress& progress) {
+                if (progress.received_bytes == 0) {
+                    return;
+                }
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                first_has_open_download = true;
+                gate_changed.notify_all();
+                gate_changed.wait(lock, [&] { return release_first; });
+            });
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        first_finished = true;
+        gate_changed.notify_all();
+    });
+
+    bool first_reached_gate = false;
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        first_reached_gate = gate_changed.wait_for(
+            lock, std::chrono::seconds(10),
+            [&] { return first_has_open_download || first_finished; });
+        first_reached_gate =
+            first_reached_gate && first_has_open_download;
+        if (!first_has_open_download) {
+            release_first = true;
+            gate_changed.notify_all();
+        }
+    }
+    expect(first_reached_gate,
+           "concurrent: the first request reaches the open-file progress gate");
+    if (!first_reached_gate) {
+        first.join();
+        return;
+    }
+
+    std::thread second([&] {
+        second_result = download_and_install_pack(
+            second_pack, fixture.download_path, fixture.managed);
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        second_finished = true;
+        gate_changed.notify_all();
+    });
+
+    bool second_completed_while_first_open = false;
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        second_completed_while_first_open = gate_changed.wait_for(
+            lock, std::chrono::seconds(10),
+            [&] { return second_finished; });
+        release_first = true;
+        gate_changed.notify_all();
+    }
+    first.join();
+    second.join();
+
+    expect(second_completed_while_first_open,
+           "concurrent: the second request completes independently of the first open file");
+    expect(first_result.error == DownloadFailure::none,
+           "concurrent: the first request succeeds: " + first_result.detail);
+    expect(second_result.error == DownloadFailure::none,
+           "concurrent: the second request succeeds: " + second_result.detail);
+    expect(first_result.installed.archive_sha256 == first_sha256,
+           "concurrent: the first request installs its own verified archive");
+    expect(second_result.installed.archive_sha256 == second_sha256,
+           "concurrent: the second request installs its own verified archive");
+    expect(count_snapshots(fixture.managed) == 2,
+           "concurrent: both independently verified snapshots are installed");
+    const std::string published = read_file_bytes(fixture.download_path);
+    expect(published == first_zip || published == second_zip,
+           "concurrent: the shared target is one complete verified archive");
+    std::size_t download_entry_count = 0;
+    std::error_code directory_error;
+    for (std::filesystem::directory_iterator iterator(
+             extended_path(fixture.download_path.parent_path()),
+             directory_error),
+         end;
+         !directory_error && iterator != end; iterator.increment(directory_error)) {
+        ++download_entry_count;
+    }
+    expect(!directory_error && download_entry_count == 1,
+           "concurrent: no staging or backup file remains beside the final target");
 }
 
 std::optional<std::string> env_text(const char* name) {
@@ -1066,6 +1257,7 @@ int main() {
     test_version_mismatch_is_rejected_without_install();
     test_retry_after_transient_failure_keeps_previous_selection();
     test_in_flight_cancellation_stops_the_download();
+    test_concurrent_requests_to_same_target_use_independent_files();
     test_real_official_v142_index_and_bundle();
     std::cout << (failures == 0 ? "PASS download_install_tests\n"
                                 : "FAIL download_install_tests\n");

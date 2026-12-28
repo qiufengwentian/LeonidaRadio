@@ -1,21 +1,24 @@
 cmake_minimum_required(VERSION 3.24)
 
-# CMP0141 显式取 NEW：让 CMAKE_MSVC_DEBUG_INFORMATION_FORMAT 由
-# CMAKE_<LANG>_FLAGS_DEBUG 初始化，避免不同 CMake 版本下 /Zi 与 /Z7 混用。
-set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
-
-# 这些设置必须在 project() 之前生效，使编译器探测同样使用 /Z7 且不产生 PDB；
-# 否则 /Zi 在探测阶段会触发 C1902（程序数据库管理器不匹配）。沿用
-# tests/isolated-service-module-pin 的既有做法。CMAKE_C_FLAGS/CMAKE_CXX_FLAGS
-# 保持 CMake 默认值（含 /EHsc），否则 /W4 /WX 下 C4530 会升级为错误。
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
-set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
-set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
-set(CMAKE_C_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
-set(CMAKE_CXX_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
 
-project(LeonidaRadio VERSION 0.1.0 LANGUAGES CXX)
+if(POLICY CMP0141)
+  cmake_policy(SET CMP0141 NEW)
+  set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+else()
+  set(CMAKE_TRY_COMPILE_CONFIGURATION Release)
+endif()
+
+project(LeonidaRadio VERSION 0.1.0 LANGUAGES C CXX)
+
+if(MSVC AND CMAKE_VERSION VERSION_LESS 3.25)
+  foreach(language C CXX)
+    foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+      string(APPEND CMAKE_${language}_FLAGS_${config} " /Z7")
+    endforeach()
+  endforeach()
+endif()
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "LeonidaRadio targets Windows x64 only")

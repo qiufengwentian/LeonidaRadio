@@ -1,6 +1,7 @@
 #include "leonidaradio/resources/release_catalog.hpp"
 
 #include "json.hpp"
+#include "release_url.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -43,25 +44,14 @@ bool is_allowed_locale(std::string_view locale) {
     return true;
 }
 
-bool is_allowed_url(std::string_view url) {
-    if (url.rfind("https://", 0) != 0 && url.rfind("http://127.0.0.1:", 0) != 0) {
-        return false;
-    }
-    for (const char character : url) {
-        if (character <= ' ' || character == 0x7f) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool parse_bundle(const JsonValue& value, ReleaseAsset& out) {
     if (value.kind != JsonKind::object) {
         return false;
     }
     std::int64_t bytes = 0;
     if (!parse_string_field(value, "filename", out.filename) || out.filename.empty() ||
-        !parse_string_field(value, "url", out.url) || !is_allowed_url(out.url) ||
+        !parse_string_field(value, "url", out.url) ||
+        !detail::is_allowed_release_url(out.url) ||
         !parse_string_field(value, "sha256", out.sha256) ||
         !is_lowercase_sha256(out.sha256) ||
         !parse_integer_field(value, "bytes", bytes) || bytes <= 0) {

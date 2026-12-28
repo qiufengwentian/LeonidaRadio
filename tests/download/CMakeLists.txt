@@ -2,22 +2,27 @@ cmake_minimum_required(VERSION 3.24)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(LEONIDARADIO_DOWNLOAD_STANDALONE ON)
-    set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
 else()
     set(LEONIDARADIO_DOWNLOAD_STANDALONE OFF)
 endif()
 
-# 这些变量在独立构建时置于 project() 之前，使编译器探测同样使用 /Z7，
-# 不依赖本机 PDB 管理器配置；静态 CRT 与主根保持一致，避免 C1902。
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
-set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
-set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
-set(CMAKE_C_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
-set(CMAKE_CXX_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
-
 if(LEONIDARADIO_DOWNLOAD_STANDALONE)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    if(POLICY CMP0141)
+        cmake_policy(SET CMP0141 NEW)
+        set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
+        set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+    else()
+        set(CMAKE_TRY_COMPILE_CONFIGURATION Release)
+    endif()
     project(leonidaradio_download_tests LANGUAGES C CXX)
+    if(MSVC AND CMAKE_VERSION VERSION_LESS 3.25)
+        foreach(language C CXX)
+            foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+                string(APPEND CMAKE_${language}_FLAGS_${config} " /Z7")
+            endforeach()
+        endforeach()
+    endif()
 endif()
 
 get_filename_component(LEONIDARADIO_DOWNLOAD_REPO_ROOT

@@ -3,6 +3,8 @@
 #include "leonidaradio/resources/offline_pack_import.hpp"
 #include "leonidaradio/resources/windows_path.hpp"
 
+#include "release_url.hpp"
+
 #include <Windows.h>
 #include <bcrypt.h>
 #include <winhttp.h>
@@ -41,9 +43,14 @@ struct ScopedFile {
     }
 };
 
-bool is_allowed_url(std::string_view url) {
-    return url.rfind("https://", 0) == 0 || url.rfind("http://127.0.0.1:", 0) == 0;
-}
+struct ScopedKernelHandle {
+    HANDLE handle = nullptr;
+    ~ScopedKernelHandle() {
+        if (handle != nullptr) {
+            CloseHandle(handle);
+        }
+    }
+};
 
 bool parse_url(std::string_view url, bool& secure, std::wstring& host, std::wstring& path,
                INTERNET_PORT& port) {
@@ -103,6 +110,41 @@ std::string winhttp_error(DWORD code) {
     return "WinHTTP error " + std::to_string(code);
 }
 
+std::string hex_digest(const std::uint8_t* digest, std::size_t size) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(size * 2);
+    for (std::size_t index = 0; index < size; ++index) {
+        result.push_back(kHex[digest[index] >> 4]);
+        result.push_back(kHex[digest[index] & 0x0f]);
+    }
+    return result;
+}
+
+std::string sha256_bytes(std::string_view bytes) {
+    HANDLE algorithm = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
+        algorithm == nullptr) {
+        return {};
+    }
+    HANDLE hash = nullptr;
+    if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) != 0 ||
+        hash == nullptr) {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        return {};
+    }
+    const bool hashed =
+        BCryptHashData(hash,
+                       reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())),
+                       static_cast<ULONG>(bytes.size()), 0) == 0;
+    std::uint8_t digest[32] = {};
+    const bool finalized =
+        hashed && BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    return finalized ? hex_digest(digest, sizeof(digest)) : std::string{};
+}
+
 std::string hash_file(const std::filesystem::path& path) {
     std::ifstream input(extended_path(path), std::ios::binary);
     if (!input) {
@@ -138,15 +180,113 @@ std::string hash_file(const std::filesystem::path& path) {
     if (!finalized) {
         return {};
     }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(sizeof(digest) * 2);
-    for (const std::uint8_t byte : digest) {
+    return hex_digest(digest, sizeof(digest));
+}
+
+std::wstring random_token() {
+    std::vector<unsigned char> random(16);
+    if (BCryptGenRandom(nullptr, random.data(),
+                        static_cast<ULONG>(random.size()),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        return {};
+    }
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    std::wstring result;
+    result.reserve(random.size() * 2);
+    for (const unsigned char byte : random) {
         result.push_back(kHex[byte >> 4]);
         result.push_back(kHex[byte & 0x0f]);
     }
     return result;
 }
+
+std::filesystem::path unique_side_path(const std::filesystem::path& target,
+                                       std::wstring_view suffix) {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const std::wstring token = random_token();
+        if (token.empty()) {
+            return {};
+        }
+        std::filesystem::path candidate = target;
+        candidate += suffix;
+        candidate += L".";
+        candidate += std::to_wstring(GetCurrentProcessId());
+        candidate += L".";
+        candidate += token;
+        std::error_code error;
+        const bool exists = std::filesystem::exists(extended_path(candidate), error);
+        if (!error && !exists) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+std::wstring normalized_lock_key(const std::filesystem::path& target) {
+    std::error_code error;
+    std::filesystem::path normalized =
+        std::filesystem::weakly_canonical(target, error);
+    if (error) {
+        normalized = std::filesystem::absolute(target, error);
+    }
+    if (error) {
+        normalized = target;
+    }
+    normalized = normalized.make_preferred().lexically_normal();
+    std::wstring text = normalized.native();
+    const int lowered_size = LCMapStringEx(
+        LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, text.data(),
+        static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr, 0);
+    if (lowered_size > 0) {
+        std::wstring lowered(static_cast<std::size_t>(lowered_size), L'\0');
+        if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, text.data(),
+                          static_cast<int>(text.size()), lowered.data(),
+                          lowered_size, nullptr, nullptr, 0) > 0) {
+            return lowered;
+        }
+    }
+    return text;
+}
+
+class ScopedTargetLock {
+public:
+    explicit ScopedTargetLock(const std::filesystem::path& target) {
+        const std::wstring key = normalized_lock_key(target);
+        const std::string key_bytes(
+            reinterpret_cast<const char*>(key.data()),
+            key.size() * sizeof(wchar_t));
+        const std::string digest = sha256_bytes(key_bytes);
+        if (digest.empty()) {
+            return;
+        }
+        std::wstring name = L"Local\\LeonidaRadio.PackDownload.";
+        name.reserve(name.size() + digest.size());
+        for (const char character : digest) {
+            name.push_back(static_cast<wchar_t>(character));
+        }
+        handle_.handle = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (handle_.handle == nullptr) {
+            return;
+        }
+        const DWORD wait = WaitForSingleObject(handle_.handle, INFINITE);
+        owned_ = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+    }
+
+    ScopedTargetLock(const ScopedTargetLock&) = delete;
+    ScopedTargetLock& operator=(const ScopedTargetLock&) = delete;
+
+    ~ScopedTargetLock() {
+        if (owned_ && handle_.handle != nullptr) {
+            ReleaseMutex(handle_.handle);
+        }
+    }
+
+    [[nodiscard]] bool acquired() const noexcept { return owned_; }
+
+private:
+    ScopedKernelHandle handle_;
+    bool owned_ = false;
+};
 
 DownloadResult fail(DownloadFailure error, std::string detail) {
     DownloadResult result;
@@ -161,9 +301,14 @@ bool query_content_length(HINTERNET request, DWORD& out) {
     return WinHttpQueryHeaders(request,
                                WINHTTP_QUERY_CONTENT_LENGTH |
                                    WINHTTP_QUERY_FLAG_NUMBER,
-                               L"Content-Length", &out, &size,
+                               WINHTTP_HEADER_NAME_BY_INDEX, &out, &size,
                                WINHTTP_NO_HEADER_INDEX) != FALSE;
 }
+
+enum class FetchTargetMode {
+    replace_existing,
+    create_unique_staging,
+};
 
 // Streams the release file to disk in bounded chunks and reports the running
 // byte count through on_progress so the caller can show live progress.
@@ -171,8 +316,13 @@ DownloadResult fetch_release_file(
     const std::string& url,
     const std::filesystem::path& target_path,
     const DownloadCancellation& cancellation,
-    const std::function<void(const DownloadProgress&)>& on_progress) {
-    if (!is_allowed_url(url) || target_path.empty()) {
+    const std::function<void(const DownloadProgress&)>& on_progress,
+    FetchTargetMode target_mode = FetchTargetMode::replace_existing,
+    std::filesystem::path* actual_target = nullptr) {
+    if (actual_target != nullptr) {
+        actual_target->clear();
+    }
+    if (!detail::is_allowed_release_url(url) || target_path.empty()) {
         return fail(DownloadFailure::invalid_input,
                     "HTTPS or local loopback URL and target path are required");
     }
@@ -253,11 +403,45 @@ DownloadResult fetch_release_file(
     }
     std::error_code error;
     std::filesystem::create_directories(extended_path(target_path.parent_path()), error);
+    std::filesystem::path output_path = target_path;
     ScopedFile file;
-    file.handle = CreateFileW(extended_path(target_path).c_str(), GENERIC_WRITE, 0, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (target_mode == FetchTargetMode::create_unique_staging) {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const std::wstring token = random_token();
+            if (token.empty()) {
+                break;
+            }
+            output_path = target_path;
+            output_path += L".partial.";
+            output_path += std::to_wstring(GetCurrentProcessId());
+            output_path += L".";
+            output_path += token;
+            file.handle = CreateFileW(
+                extended_path(output_path).c_str(), GENERIC_WRITE, 0, nullptr,
+                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file.handle != INVALID_HANDLE_VALUE) {
+                break;
+            }
+            const DWORD create_error = GetLastError();
+            if (create_error != ERROR_FILE_EXISTS &&
+                create_error != ERROR_ALREADY_EXISTS) {
+                return fail(DownloadFailure::write_failed,
+                            "cannot create a unique download staging file");
+            }
+        }
+    } else {
+        file.handle = CreateFileW(
+            extended_path(output_path).c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (file.handle == INVALID_HANDLE_VALUE) {
-        return fail(DownloadFailure::write_failed, "cannot create download target");
+        return fail(DownloadFailure::write_failed,
+                    target_mode == FetchTargetMode::create_unique_staging
+                        ? "cannot allocate a unique download staging file"
+                        : "cannot create download target");
+    }
+    if (actual_target != nullptr) {
+        *actual_target = output_path;
     }
 
     std::uint8_t buffer[65536];
@@ -316,6 +500,12 @@ void remove_quietly(const std::filesystem::path& path) {
     std::filesystem::remove(extended_path(path), error);
 }
 
+bool move_file(const std::filesystem::path& source,
+               const std::filesystem::path& destination) {
+    return MoveFileExW(extended_path(source).c_str(),
+                       extended_path(destination).c_str(), 0) != FALSE;
+}
+
 bool replace_file(const std::filesystem::path& source,
                   const std::filesystem::path& destination) {
     return MoveFileExW(extended_path(source).c_str(),
@@ -359,16 +549,22 @@ DownloadResult download_and_install_pack(
                     "download target, managed root, independent expected identities, "
                     "bundle size, bundle digest and subtitle revision are required");
     }
-    const std::filesystem::path partial_path = download_path;  // replaced below
-    std::filesystem::path staging_path = partial_path;
-    staging_path += L".partial";
-    remove_quietly(staging_path);
-
+    std::filesystem::path staging_path;
     const DownloadResult download =
-        fetch_release_file(pack.bundle.url, staging_path, cancellation, on_progress);
+        fetch_release_file(pack.bundle.url, download_path, cancellation, on_progress,
+                           FetchTargetMode::create_unique_staging, &staging_path);
     if (download.error != DownloadFailure::none) {
-        remove_quietly(staging_path);
+        if (!staging_path.empty()) {
+            remove_quietly(staging_path);
+        }
         return download;
+    }
+
+    ScopedTargetLock target_lock(download_path);
+    if (!target_lock.acquired()) {
+        remove_quietly(staging_path);
+        return fail(DownloadFailure::write_failed,
+                    "cannot serialize commits to the download target");
     }
     if (download.bytes_received != pack.bundle.bytes) {
         remove_quietly(staging_path);
@@ -392,10 +588,44 @@ DownloadResult download_and_install_pack(
         result.expected_bytes = pack.bundle.bytes;
         return result;
     }
-    if (!replace_file(staging_path, download_path)) {
+
+    std::error_code target_error;
+    const bool target_exists =
+        std::filesystem::exists(extended_path(download_path), target_error);
+    if (target_error) {
         remove_quietly(staging_path);
         return fail(DownloadFailure::write_failed,
-                    "cannot publish the verified download to the target path");
+                    "cannot inspect the existing download target");
+    }
+    if (target_exists) {
+        const bool is_regular =
+            std::filesystem::is_regular_file(extended_path(download_path),
+                                             target_error);
+        if (target_error || !is_regular) {
+            remove_quietly(staging_path);
+            return fail(DownloadFailure::write_failed,
+                        "existing download target is not a regular file");
+        }
+    }
+
+    std::filesystem::path backup_path;
+    if (target_exists) {
+        backup_path = unique_side_path(download_path, L".backup");
+        if (backup_path.empty() || !move_file(download_path, backup_path)) {
+            remove_quietly(staging_path);
+            return fail(DownloadFailure::write_failed,
+                        "cannot preserve the existing download target");
+        }
+    }
+    if (!move_file(staging_path, download_path)) {
+        const bool restored =
+            !target_exists || move_file(backup_path, download_path);
+        remove_quietly(staging_path);
+        return fail(DownloadFailure::write_failed,
+                    restored
+                        ? "cannot publish the verified download to the target path"
+                        : "cannot publish the verified download and cannot restore "
+                          "the previous download target");
     }
 
     OfflinePackImportRequest request;
@@ -405,12 +635,27 @@ DownloadResult download_and_install_pack(
     request.expected_subtitle_revision = pack.subtitle_revision;
     const OfflinePackImportResult imported = import_offline_pack(request);
     if (imported.error != OfflinePackImportError::none) {
+        bool rolled_back = false;
+        if (target_exists) {
+            rolled_back = replace_file(backup_path, download_path);
+        } else {
+            std::error_code rollback_error;
+            rolled_back =
+                std::filesystem::remove(extended_path(download_path), rollback_error) &&
+                !rollback_error;
+        }
         DownloadResult result = fail(map_import_error(imported.error),
-                                     "verified ZIP import failed: " + imported.detail);
+                                     "verified ZIP import failed: " + imported.detail +
+                                         (rolled_back
+                                              ? std::string{}
+                                              : "; download target rollback failed"));
         result.status_code = download.status_code;
         result.bytes_received = download.bytes_received;
         result.expected_bytes = pack.bundle.bytes;
         return result;
+    }
+    if (target_exists) {
+        remove_quietly(backup_path);
     }
     DownloadResult result;
     result.error = DownloadFailure::none;
