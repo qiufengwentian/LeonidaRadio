@@ -206,6 +206,13 @@ constexpr ULONGLONG kDownloadProgressIntervalMs = 100;
 constexpr std::size_t kMaxDiscoveryCandidates = 256;
 constexpr std::size_t kMaxDiscoveryVisits = 512;
 
+enum class ServiceLifecycle : std::uint8_t {
+    open,
+    active,
+    committing,
+    stopped,
+};
+
 std::wstring widen_error_message(const std::error_code& error) {
     const std::string message = error.message();
 #ifdef _WIN32
@@ -345,10 +352,11 @@ std::vector<std::filesystem::path> bounded_discovery_candidates(
     const std::filesystem::path& companion_directory,
     leonidaradio::settings::ResourceDiscoverySnapshot& discovery,
     std::size_t& visits,
-    const std::atomic<bool>& stopped) {
+    const std::atomic<ServiceLifecycle>& lifecycle) {
     std::vector<std::filesystem::path> candidates;
     const auto budget_exhausted = [&]() noexcept {
-        return stopped.load(std::memory_order_acquire) ||
+        return lifecycle.load(std::memory_order_acquire) ==
+                   ServiceLifecycle::stopped ||
                candidates.size() >= kMaxDiscoveryCandidates ||
                visits >= kMaxDiscoveryVisits;
     };
@@ -486,7 +494,7 @@ struct LanguageResourceService::Impl {
     std::mutex operation_mutex;
     mutable std::mutex state_mutex;
     mutable std::mutex observer_mutex;
-    std::atomic<bool> stopped{false};
+    std::atomic<ServiceLifecycle> lifecycle{ServiceLifecycle::open};
     std::optional<resources::LanguagePackManager> manager;
     settings::ResourceSnapshot published;
     std::weak_ptr<ObserverState> observer;
@@ -624,7 +632,7 @@ struct LanguageResourceService::Impl {
                 registered = observer.lock();
             }
             if (registered != nullptr && registered->wake &&
-                !stopped.load(std::memory_order_acquire)) {
+                !is_stopped()) {
                 // observer 锁已释放；局部强引用保证回调存续到本次调用返回。
                 registered->wake();
             }
@@ -643,7 +651,7 @@ struct LanguageResourceService::Impl {
                 std::make_shared<ObserverState>(ObserverState{std::move(wake)});
             {
                 std::lock_guard guard(observer_mutex);
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return {};
                 }
                 observer = state;
@@ -658,7 +666,7 @@ struct LanguageResourceService::Impl {
                 std::lock_guard guard(state_mutex);
                 completed = published.discovery_completed;
             }
-            if (completed && !stopped.load(std::memory_order_acquire)) {
+            if (completed && !is_stopped()) {
                 notify_observer();
             }
             return lease;
@@ -947,15 +955,18 @@ struct LanguageResourceService::Impl {
                     progress.expected_bytes != 0
                         ? static_cast<std::uint64_t>(progress.expected_bytes)
                         : static_cast<std::uint64_t>(pack->bundle.bytes);
-                const bool complete = expected != 0 && received >= expected;
+                const bool transfer_complete =
+                    received >= static_cast<std::uint64_t>(pack->bundle.bytes);
                 const ULONGLONG now = GetTickCount64();
-                if (!complete &&
+                if (!transfer_complete &&
                     (now - last_publish) < kDownloadProgressIntervalMs) {
                     return;
                 }
                 last_publish = now;
                 publish_download_progress(
-                    settings::ResourceDownloadStage::downloading_pack,
+                    transfer_complete
+                        ? settings::ResourceDownloadStage::installing
+                        : settings::ResourceDownloadStage::downloading_pack,
                     received,
                     expected);
             };
@@ -968,10 +979,14 @@ struct LanguageResourceService::Impl {
             detail = widen_ascii(result.detail);
             return false;
         }
-        publish_download_progress(
-            settings::ResourceDownloadStage::installing,
-            static_cast<std::uint64_t>(result.bytes_received),
-            static_cast<std::uint64_t>(result.expected_bytes));
+        ServiceLifecycle lifecycle_expected = ServiceLifecycle::active;
+        if (!lifecycle.compare_exchange_strong(
+                lifecycle_expected, ServiceLifecycle::committing,
+                std::memory_order_acq_rel)) {
+            reason = L"下载已取消。";
+            detail.clear();
+            return false;
+        }
         // 安装成功后关联并启用；两步都成功才改变当前选择。
         {
             std::lock_guard operation_guard(operation_mutex);
@@ -1054,6 +1069,14 @@ struct LanguageResourceService::Impl {
                 published.task.last_error = outcome.reason;
             }
         }
+        ServiceLifecycle lifecycle_expected =
+            lifecycle.load(std::memory_order_acquire);
+        if (lifecycle_expected == ServiceLifecycle::active ||
+            lifecycle_expected == ServiceLifecycle::committing) {
+            lifecycle.compare_exchange_strong(
+                lifecycle_expected, ServiceLifecycle::open,
+                std::memory_order_acq_rel);
+        }
         download_active.store(false, std::memory_order_release);
         notify_observer();
     }
@@ -1104,7 +1127,18 @@ struct LanguageResourceService::Impl {
         if (download_worker.joinable()) {
             download_worker.join();
         }
-        download_cancelled.store(false, std::memory_order_release);
+        ServiceLifecycle lifecycle_expected = ServiceLifecycle::open;
+        if (!lifecycle.compare_exchange_strong(
+                lifecycle_expected, ServiceLifecycle::active,
+                std::memory_order_acq_rel)) {
+            download_active.store(false, std::memory_order_release);
+            record_release_failure(
+                lifecycle_expected == ServiceLifecycle::stopped
+                    ? L"下载已取消。"
+                    : L"下载任务状态不可用。",
+                L"");
+            return false;
+        }
         {
             std::lock_guard guard(state_mutex);
             published.download.stage =
@@ -1123,6 +1157,10 @@ struct LanguageResourceService::Impl {
                 run_release_job(fetch_only, locale);
             });
         } catch (...) {
+            ServiceLifecycle lifecycle_failed = ServiceLifecycle::active;
+            lifecycle.compare_exchange_strong(
+                lifecycle_failed, ServiceLifecycle::open,
+                std::memory_order_acq_rel);
             download_active.store(false, std::memory_order_release);
             record_release_failure(L"下载任务创建失败。", L"");
             return false;
@@ -1133,7 +1171,7 @@ struct LanguageResourceService::Impl {
 
     void run_discovery() noexcept {
         try {
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             settings::ResourceDiscoverySnapshot discovery;
@@ -1141,12 +1179,13 @@ struct LanguageResourceService::Impl {
             std::size_t discovery_visits = 0;
             std::vector<std::filesystem::path> candidates =
                 bounded_discovery_candidates(
-                    companion_directory, discovery, discovery_visits, stopped);
-            if (stopped.load(std::memory_order_acquire)) {
+                    companion_directory, discovery, discovery_visits,
+                    lifecycle);
+            if (is_stopped()) {
                 return;
             }
             std::unique_lock operation_guard(operation_mutex);
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             bool preserve_current_selection = false;
@@ -1200,7 +1239,7 @@ struct LanguageResourceService::Impl {
                         break;
                     }
                     discovery.candidates_visited += 1;
-                    if (stopped.load(std::memory_order_acquire)) {
+                    if (is_stopped()) {
                         return;
                     }
                     if (!readable_manifest(candidate)) {
@@ -1214,7 +1253,7 @@ struct LanguageResourceService::Impl {
                     }
                 }
                 for (const auto& associated_path : associated) {
-                    if (stopped.load(std::memory_order_acquire)) {
+                    if (is_stopped()) {
                         return;
                     }
                     if (associated_path.empty() ||
@@ -1243,14 +1282,14 @@ struct LanguageResourceService::Impl {
                     }
                 }
             }
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             {
                 std::lock_guard state_guard(state_mutex);
                 published.discovery = discovery;
             }
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             const resources::ManagerSnapshot view = manager->snapshot();
@@ -1461,7 +1500,7 @@ struct LanguageResourceService::Impl {
     void submit(const settings::ResourceRequest& request) noexcept {
         bool accepted = false;
         try {
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 reject_stopped(request);
                 return;
             }
@@ -1476,7 +1515,7 @@ struct LanguageResourceService::Impl {
                 return;
             }
             std::lock_guard operation_guard(operation_mutex);
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 reject_stopped(request);
                 return;
             }
@@ -1530,14 +1569,14 @@ struct LanguageResourceService::Impl {
         if (!manager.has_value()) {
             return {false, {}, L"资源服务管理器不可用，已保留当前选择。"};
         }
-        if (stopped.load(std::memory_order_acquire)) {
+        if (is_stopped()) {
             return stopped_during_operation();
         }
 
         using leonidaradio::settings::ResourceRequestKind;
         switch (request.kind) {
             case ResourceRequestKind::refresh: {
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 return {true, L"已刷新语言包列表", {}};
@@ -1551,7 +1590,7 @@ struct LanguageResourceService::Impl {
                 if (requested.empty()) {
                     return invalid_request_path(L"目录路径");
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 const resources::ManagerError error =
@@ -1575,7 +1614,7 @@ struct LanguageResourceService::Impl {
                 if (archive.empty()) {
                     return invalid_request_path(L"ZIP 路径");
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 std::error_code error;
@@ -1597,7 +1636,7 @@ struct LanguageResourceService::Impl {
                     return {false, {},
                             import_error_detail(result.error, result.detail)};
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     // ZIP 校验与暂存已经完成，但停止后不改变持久化的关联/选择。
                     return stopped_during_operation();
                 }
@@ -1635,7 +1674,7 @@ struct LanguageResourceService::Impl {
                     return {false, {},
                             L"语言包不完整或存在被拒绝资源，不能选择。"};
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 const resources::ManagerError result =
@@ -1664,7 +1703,7 @@ struct LanguageResourceService::Impl {
                     return {false, {},
                             L"该包位于伴随目录内，仅支持解除外部目录关联。"};
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 const resources::ManagerError result =
@@ -1688,7 +1727,7 @@ struct LanguageResourceService::Impl {
     }
 
     void request_stop() noexcept {
-        stopped.store(true, std::memory_order_release);
+        lifecycle.store(ServiceLifecycle::stopped, std::memory_order_release);
         download_cancelled.store(true, std::memory_order_release);
         {
             std::lock_guard guard(observer_mutex);
@@ -1697,7 +1736,8 @@ struct LanguageResourceService::Impl {
     }
 
     [[nodiscard]] bool is_stopped() const noexcept {
-        return stopped.load(std::memory_order_acquire);
+        return lifecycle.load(std::memory_order_acquire) ==
+               ServiceLifecycle::stopped;
     }
 };
 
