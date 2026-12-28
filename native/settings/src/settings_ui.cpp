@@ -1010,6 +1010,10 @@ void paint_window(HWND window) noexcept {
                 online_action_for(rows, list_window.active_index);
             const std::string online_locale =
                 online_action_locale(resource_data, rows, list_window.active_index);
+            // 绘制观测：记录这一帧真正写出的列表内容，供公开诊断核对
+            // 引导卡片是否与语言包行叠绘。
+            std::size_t rows_drawn = 0;
+            bool pagination_drawn = false;
             const std::wstring status =
                 resource_status_line(language, resource_data);
             draw_ui_text(ui, *resources.ui_layouts,
@@ -1108,78 +1112,98 @@ void paint_window(HWND window) noexcept {
                     text.empty_list.data(),
                     12.0, list.left + 14.0, list.top + 30.0, 0xFF8D9BA4u);
             }
-            const double text_width = static_cast<double>(list.right - list.left) - 28.0;
-            for (std::size_t row = 0; row < list_window.visible; ++row) {
-                const std::size_t index = list_window.first_row + row;
-                const ResourceRowRef& row_ref = rows[index];
-                const LONG top = list.top + static_cast<LONG>(row * kResourceRowHeight);
-                const RECT row_rect{list.left + 1, top, list.right - 1,
-                    top + static_cast<LONG>(kResourceRowHeight)};
-                if (index == list_window.active_index) {
-                    fill_round(target, brush, row_rect, 0x208CE5E8u, 0.35, 6.0f);
-                }
-                if (row > 0) {
-                    fill_round(target, brush,
-                        RECT{row_rect.left + 8, top, row_rect.right - 8, top + 1},
-                        0x14FFFFFFu, 1.0, 0.0f);
-                }
-                if (row_ref.kind != ResourceRowKind::installed) {
-                    // 可下载完整包与索引入口行：只展示发行信息，不占用
-                    // 已安装包的选择、解除关联语义。
-                    std::wstring online_title;
-                    std::wstring online_meta;
-                    std::uint32_t online_color = 0xFF8CE5E8u;
-                    if (row_ref.kind == ResourceRowKind::release_pack) {
-                        const ResourceReleasePackSnapshot& release =
-                            resource_data.release_packs[row_ref.index];
-                        online_title = to_wide(release.locale) + L"  ·  " +
-                            std::wstring(text.release_row_available);
-                        online_meta = to_wide(release.subtitle_revision) +
-                            L"  ·  " + format_size(release.bundle_bytes);
-                    } else {
-                        online_title = std::wstring(text.release_row_fetch_title);
-                        online_meta = std::wstring(text.release_row_fetch_meta);
-                        online_color = 0xFF93C8C0u;
+            // 引导卡片独占列表区域：卡片可见时不能再画语言包行与分页指示，
+            // 否则失效占位行会压在引导正文与下载地址上。
+            if (!guidance_card) {
+                const double text_width =
+                    static_cast<double>(list.right - list.left) - 28.0;
+                for (std::size_t row = 0; row < list_window.visible; ++row) {
+                    const std::size_t index = list_window.first_row + row;
+                    const ResourceRowRef& row_ref = rows[index];
+                    const LONG top =
+                        list.top + static_cast<LONG>(row * kResourceRowHeight);
+                    const RECT row_rect{list.left + 1, top, list.right - 1,
+                        top + static_cast<LONG>(kResourceRowHeight)};
+                    if (index == list_window.active_index) {
+                        fill_round(target, brush, row_rect, 0x208CE5E8u, 0.35, 6.0f);
                     }
-                    draw_ui_text(ui, *resources.ui_layouts,
-                        fit_text(*resources.ui_layouts, online_title, 12.5, text_width).c_str(),
-                        12.5, list.left + 14.0, top + 20.0, online_color);
-                    draw_ui_text(ui, *resources.ui_layouts,
-                        fit_text(*resources.ui_layouts, online_meta, 10.0, text_width).c_str(),
-                        10.0, list.left + 14.0, top + 38.0, 0xFF98A8B1u);
-                    continue;
+                    if (row > 0) {
+                        fill_round(target, brush,
+                            RECT{row_rect.left + 8, top, row_rect.right - 8, top + 1},
+                            0x14FFFFFFu, 1.0, 0.0f);
+                    }
+                    if (row_ref.kind != ResourceRowKind::installed) {
+                        // 可下载完整包与索引入口行：只展示发行信息，不占用
+                        // 已安装包的选择、解除关联语义。
+                        std::wstring online_title;
+                        std::wstring online_meta;
+                        std::uint32_t online_color = 0xFF8CE5E8u;
+                        if (row_ref.kind == ResourceRowKind::release_pack) {
+                            const ResourceReleasePackSnapshot& release =
+                                resource_data.release_packs[row_ref.index];
+                            online_title = to_wide(release.locale) + L"  ·  " +
+                                std::wstring(text.release_row_available);
+                            online_meta = to_wide(release.subtitle_revision) +
+                                L"  ·  " + format_size(release.bundle_bytes);
+                        } else {
+                            online_title = std::wstring(text.release_row_fetch_title);
+                            online_meta = std::wstring(text.release_row_fetch_meta);
+                            online_color = 0xFF93C8C0u;
+                        }
+                        draw_ui_text(ui, *resources.ui_layouts,
+                            fit_text(*resources.ui_layouts, online_title, 12.5, text_width).c_str(),
+                            12.5, list.left + 14.0, top + 20.0, online_color);
+                        draw_ui_text(ui, *resources.ui_layouts,
+                            fit_text(*resources.ui_layouts, online_meta, 10.0, text_width).c_str(),
+                            10.0, list.left + 14.0, top + 38.0, 0xFF98A8B1u);
+                        ++rows_drawn;
+                        continue;
+                    }
+                    const ResourcePackSnapshot& pack =
+                        resource_data.packs[row_ref.index];
+                    const std::wstring title = fit_text(*resources.ui_layouts,
+                        to_wide(pack.locale) + L"  ·  v" + to_wide(pack.version) +
+                            (pack.selected ? L"  [✓]" : L""),
+                        12.5, text_width);
+                    draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 12.5,
+                        list.left + 14.0, top + 20.0,
+                        pack.selected ? 0xFF8CE5E8u : 0xFFE1E8EDu);
+                    std::wstring meta_text = std::wstring(text.coverage_label) + L" " +
+                        pack.coverage + L"  ·  " + format_size(pack.size_bytes) +
+                        L"  ·  " + pack.updated_at;
+                    if (pack.external_readonly) {
+                        meta_text += L"  ·  " + std::wstring(text.external_readonly);
+                    }
+                    const std::wstring meta = fit_text(*resources.ui_layouts,
+                        meta_text,
+                        10.0, text_width);
+                    draw_ui_text(ui, *resources.ui_layouts, meta.c_str(), 10.0,
+                        list.left + 14.0, top + 38.0, 0xFF98A8B1u);
+                    const std::wstring path = fit_text(*resources.ui_layouts,
+                        pack.path, 9.0, text_width);
+                    draw_ui_text(ui, *resources.ui_layouts, path.c_str(), 9.0,
+                        list.left + 14.0, top + 52.0, 0xFF7E8C97u);
+                    ++rows_drawn;
                 }
-                const ResourcePackSnapshot& pack =
-                    resource_data.packs[row_ref.index];
-                const std::wstring title = fit_text(*resources.ui_layouts,
-                    to_wide(pack.locale) + L"  ·  v" + to_wide(pack.version) +
-                        (pack.selected ? L"  [✓]" : L""),
-                    12.5, text_width);
-                draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 12.5,
-                    list.left + 14.0, top + 20.0,
-                    pack.selected ? 0xFF8CE5E8u : 0xFFE1E8EDu);
-                std::wstring meta_text = std::wstring(text.coverage_label) + L" " +
-                    pack.coverage + L"  ·  " + format_size(pack.size_bytes) +
-                    L"  ·  " + pack.updated_at;
-                if (pack.external_readonly) {
-                    meta_text += L"  ·  " + std::wstring(text.external_readonly);
+                if (total > kResourceVisibleRows) {
+                    const std::wstring page =
+                        std::to_wstring(list_window.first_row + 1) + L"–" +
+                        std::to_wstring(list_window.first_row + list_window.visible) +
+                        L" / " + std::to_wstring(total);
+                    draw_ui_right(ui, *resources.ui_layouts, page.c_str(), 9.0,
+                        list.right - 12.0, list.top + 18.0, 0xFF88B7BDu);
+                    pagination_drawn = true;
                 }
-                const std::wstring meta = fit_text(*resources.ui_layouts,
-                    meta_text,
-                    10.0, text_width);
-                draw_ui_text(ui, *resources.ui_layouts, meta.c_str(), 10.0,
-                    list.left + 14.0, top + 38.0, 0xFF98A8B1u);
-                const std::wstring path = fit_text(*resources.ui_layouts,
-                    pack.path, 9.0, text_width);
-                draw_ui_text(ui, *resources.ui_layouts, path.c_str(), 9.0,
-                    list.left + 14.0, top + 52.0, 0xFF7E8C97u);
             }
-            if (total > kResourceVisibleRows) {
-                const std::wstring page = std::to_wstring(list_window.first_row + 1) + L"–" +
-                    std::to_wstring(list_window.first_row + list_window.visible) + L" / " +
-                    std::to_wstring(total);
-                draw_ui_right(ui, *resources.ui_layouts, page.c_str(), 9.0,
-                    list.right - 12.0, list.top + 18.0, 0xFF88B7BDu);
+            {
+                std::lock_guard lock(control->mutex);
+                control->diagnostics.resource_page_paint_count += 1;
+                if (guidance_card) {
+                    control->diagnostics.resource_list_guidance_paint_count += 1;
+                }
+                control->diagnostics.resource_list_rows_drawn = rows_drawn;
+                control->diagnostics.resource_list_pagination_drawn =
+                    pagination_drawn;
             }
         } else {
             card(kPanelY + 158.0, 116.0);
@@ -1498,7 +1522,9 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         }
         const std::vector<ResourceRowRef> list_rows =
             resource_rows(d.resources);
-        if (hit(d.resource_list_rect, x, y) && !list_rows.empty()) {
+        // 引导卡片覆盖列表区域时，列表不再可选：点击不能改写当前选中的语言包行。
+        if (!resource_guidance_card_visible(d.resources) &&
+            hit(d.resource_list_rect, x, y) && !list_rows.empty()) {
             const ResourceListWindow list_window = resource_list_window(
                 ui_resources(control)->resource_active_index,
                 list_rows.size());
@@ -1532,7 +1558,8 @@ void scroll_resource_page(SettingsControl& control, int direction) noexcept {
     const std::size_t row_total =
         resource_rows(diagnostic.resources).size();
     if (diagnostic.page != SettingsPage::resources ||
-        row_total <= kResourceVisibleRows) {
+        row_total <= kResourceVisibleRows ||
+        resource_guidance_card_visible(diagnostic.resources)) {
         return;
     }
     const ResourceListWindow list_window = resource_list_window(

@@ -49,6 +49,7 @@ struct SettingsControl {
     std::uint64_t resource_wake_generation = 0;
     ResourceRequest pending_resource_request;
     ResourceSnapshot resource_snapshot_value;
+    ResourceObserverLease resource_observer_lease;
     // 资源缺失引导的会话内状态；只在内存中，不写入 settings.json。
     bool resource_guidance_deferred = false;
     std::wstring resource_guidance_status;

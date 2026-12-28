@@ -125,6 +125,15 @@ struct SettingsDiagnostics {
     bool resource_guidance_deferred = false;
     std::wstring resource_guidance_status;
     bool resource_guidance_status_error = false;
+    // 资源页绘制观测：全部来自生产绘制路径，不是引导布尔的再推导。
+    // paint_count 是资源页实际绘制次数；guidance_paint_count 是引导卡片可见时的绘制次数；
+    // rows_drawn 是最近一次资源页绘制画出的语言包行数；
+    // pagination_drawn 表示最近一次资源页绘制是否写出过分页指示。
+    // 用它们可以判断引导卡片是否与语言包行叠绘，而不必只看引导布尔。
+    std::uint64_t resource_page_paint_count = 0;
+    std::uint64_t resource_list_guidance_paint_count = 0;
+    std::size_t resource_list_rows_drawn = 0;
+    bool resource_list_pagination_drawn = false;
     RECT panel_rect{};
     RECT spacing_track_rect{};
     std::array<RECT, 6> nav_rects{};

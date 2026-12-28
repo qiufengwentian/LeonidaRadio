@@ -310,6 +310,13 @@ struct PinnedResourceWake {
     std::function<void()> wake;
 };
 
+// 返回给 Settings 的外层租约同时持有 service 内层租约和回调释放信号。
+// inner 声明在后，析构时先注销服务回调，再释放 signal 及其 pin。
+struct WrappedResourceObserverState {
+    std::shared_ptr<CallbackReleaseSignal> signal;
+    settings::ResourceObserverLease inner;
+};
+
 }  // namespace
 
 struct HudPresentationCoordinator::Impl {
@@ -729,16 +736,30 @@ struct HudPresentationCoordinator::Impl {
         if (port.observe) {
             auto observe = std::move(port.observe);
             guarded.observe = [signal, observe = std::move(observe)](
-                                  std::function<void()> wake) {
+                                  std::function<void()> wake)
+                -> settings::ResourceObserverLease {
+                settings::ResourceObserverLease outer;
+                if (!outer.module_pin.retain_from(signal->module_pin)) {
+                    return {};
+                }
                 PinnedResourceWake pinned{
                     signal,
                     std::move(wake),
                 };
-                observe([pinned = std::move(pinned)]() mutable {
+                settings::ResourceObserverLease inner = observe(
+                    [pinned = std::move(pinned)]() mutable {
                     if (pinned.wake) {
                         pinned.wake();
                     }
                 });
+                if (!inner) {
+                    return {};
+                }
+                auto state = std::make_shared<WrappedResourceObserverState>();
+                state->signal = signal;
+                state->inner = std::move(inner);
+                outer.state = std::move(state);
+                return outer;
             };
         }
         return guarded;

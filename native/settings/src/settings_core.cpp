@@ -652,11 +652,14 @@ bool try_request_resource(
 }
 
 void stop_resource_worker(SettingsControl& control) noexcept {
+    ResourceObserverLease released_observer;
     {
         std::lock_guard lock(control.mutex);
+        released_observer = std::move(control.resource_observer_lease);
         control.resource_stopped = true;
     }
     control.resource_changed.notify_all();
+    released_observer = {};
 }
 
 DWORD WINAPI resource_worker_entry(void* parameter) noexcept {
@@ -871,6 +874,7 @@ bool open_system_url(const std::wstring& url) noexcept {
 using namespace leonidaradio::hud;
 
 detail::SettingsControl::~SettingsControl() {
+    resource_observer_lease = {};
     if (ui_thread != nullptr) {
         // 析构只在调用方已经证明 UI 线程退出后发生；安全关闭遗留句柄。
         CloseHandle(ui_thread);
@@ -935,7 +939,8 @@ bool SettingsController::start(
                 const std::weak_ptr<detail::SettingsControl> weak_control =
                     control;
                 try {
-                    control->options.resource_port.observe(
+                    control->resource_observer_lease =
+                        control->options.resource_port.observe(
                         [weak_control]() noexcept {
                             const std::shared_ptr<detail::SettingsControl>
                                 active = weak_control.lock();
@@ -998,6 +1003,7 @@ bool SettingsController::start(
                 nullptr);
             if (worker_thread == nullptr) {
                 control->resource_worker_active = false;
+                detail::stop_resource_worker(*control);
                 return false;
             }
             worker_context.release();
@@ -1300,13 +1306,16 @@ void SettingsController::request_stop() noexcept {
     if (control_ == nullptr) {
         return;
     }
+    ResourceObserverLease released_observer;
     {
         std::lock_guard lock(control_->mutex);
+        released_observer = std::move(control_->resource_observer_lease);
         control_->shutting_down = true;
         control_->resource_stopped = true;
         detail::post_stop_message_locked(*control_);
     }
     control_->resource_changed.notify_all();
+    released_observer = {};
 }
 
 bool SettingsController::wait_until_exited(
@@ -1318,9 +1327,11 @@ bool SettingsController::wait_until_exited(
     if (!detail::wait_ui_thread(*control_, timeout_ms)) {
         return false;
     }
+    ResourceObserverLease released_observer;
     std::unique_ptr<HudOverlay> owned_overlay;
     {
         std::lock_guard lock(control_->mutex);
+        released_observer = std::move(control_->resource_observer_lease);
         control_->shutting_down = true;
         control_->resource_stopped = true;
         detail::post_stop_message_locked(*control_);
@@ -1330,6 +1341,7 @@ bool SettingsController::wait_until_exited(
         }
     }
     control_->resource_changed.notify_all();
+    released_observer = {};
     return detail::stop_owned_overlay(owned_overlay);
 }
 
