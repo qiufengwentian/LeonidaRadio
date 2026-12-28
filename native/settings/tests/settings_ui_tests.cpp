@@ -432,24 +432,32 @@ HWND own_settings_window() {
     return window;
 }
 
+bool send_mouse_message(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    DWORD_PTR result = 0;
+    const LRESULT sent = SendMessageTimeoutW(
+        window, message, wparam, lparam, SMTO_ABORTIFHUNG, 5000, &result);
+    CHECK(sent != 0);
+    return sent != 0;
+}
+
+// Keep synthetic input ahead of focus-loss messages already posted to the UI
+// thread; the production handler still accepts clicks only while visible.
 bool click(HWND window, const RECT& rect) {
     const LONG x = (rect.left + rect.right) / 2;
     const LONG y = (rect.top + rect.bottom) / 2;
-    const BOOL down =
-        PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
-    CHECK(down != FALSE);
-    const BOOL up = PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
-    CHECK(up != FALSE);
-    return down != FALSE && up != FALSE;
+    const bool down = send_mouse_message(
+        window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    const bool up = send_mouse_message(
+        window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    return down && up;
 }
 
 bool click_point(HWND window, LONG x, LONG y) {
-    const BOOL down =
-        PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
-    CHECK(down != FALSE);
-    const BOOL up = PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
-    CHECK(up != FALSE);
-    return down != FALSE && up != FALSE;
+    const bool down = send_mouse_message(
+        window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    const bool up = send_mouse_message(
+        window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    return down && up;
 }
 
 bool click_resource_action(
@@ -798,13 +806,13 @@ void test_resource_list_pages_reach_every_pack_by_path() {
                 *controller, window, SettingsPage::resources)) {
             return false;
         }
-        (void)PostMessageW(
+        const bool sent = send_mouse_message(
             window,
             WM_MOUSEWHEEL,
             MAKEWPARAM(0, static_cast<WORD>(delta)),
             MAKELPARAM(0, 0));
         pump_messages(20);
-        return true;
+        return sent;
     };
     auto wait_for_request = [&](std::size_t count) {
         return wait_until(2000, [&]() {
