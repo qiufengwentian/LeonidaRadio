@@ -1677,6 +1677,57 @@ void test_settings_window_recovers_after_focus_loss_during_open() {
 
 std::atomic<int> probe_window_clicks{0};
 
+// 关闭状态发布与 OS 隐藏的先后契约：控制器公开 open=false 时窗口必须已经隐藏。
+// 只走既有公共 seam（set_open/diagnostics）与 OS 可见性，紧自旋不泵消息，
+// 因为泵消息会让出线程、抹平待检测的顺序窗口。
+void test_close_publishes_open_false_only_after_window_hidden() {
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-close-hide-order");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    if (window != nullptr) {
+        // 界限：40 轮开合。返修前同一观测连续 200 轮全部违约，
+        // 该轮数足以稳定捕获顺序缺口而不依赖偶发调度。
+        constexpr int kCycles = 40;
+        constexpr std::uint32_t kCloseDeadlineMs = 2000;
+        int violations = 0;
+        for (int cycle = 0; cycle < kCycles; ++cycle) {
+            open_settings_window(*controller);
+            CHECK(controller->set_open(false));
+            const ULONGLONG deadline = GetTickCount64() + kCloseDeadlineMs;
+            for (;;) {
+                if (!controller->diagnostics().open) {
+                    if (IsWindowVisible(window) != FALSE) {
+                        ++violations;
+                        std::fprintf(
+                            stderr,
+                            "open=false already published while window still visible: cycle %d\n",
+                            cycle);
+                    }
+                    break;
+                }
+                if (GetTickCount64() >= deadline) {
+                    ++violations;
+                    std::fprintf(stderr, "close never published: cycle %d\n", cycle);
+                    break;
+                }
+            }
+        }
+        CHECK(violations == 0);
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 LRESULT CALLBACK probe_window_proc(
     HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_LBUTTONDOWN) {
@@ -1743,6 +1794,7 @@ int main() {
     test_resource_page_ui_language_texts();
     test_resource_status_localizes_runtime_service_messages();
     test_settings_window_recovers_after_focus_loss_during_open();
+    test_close_publishes_open_false_only_after_window_hidden();
     test_resource_click_stops_when_window_cannot_be_restored();
     if (failures != 0) {
         return 1;
