@@ -772,11 +772,16 @@ void scenario_bounded_reload_log(const fs::path& source_plugin) {
 void scenario_reload_resource_cleanup(const fs::path& source_plugin) {
     const InstallPaths paths = prepare_install(L"reload-resource-cleanup", source_plugin);
 
-    // Warm up loader and CRT allocations before taking the handle baseline.
-    for (int cycle = 0; cycle < 2; ++cycle) {
-        load_and_start(paths.plugin);
-        reload_and_wait();
-    }
+    // Windows initializes process-wide tracing, COM and window resources
+    // lazily on the first real overlay attempt. Wait for that attempt to
+    // report its own failure before sampling the cleanup baseline.
+    load_and_start(paths.plugin);
+    CHECK(wait_for_host_occurrences(kHudFontMissing, 1, 1200));
+    reload_and_wait();
+
+    // Keep the second warmup cycle for per-load loader and CRT allocations.
+    load_and_start(paths.plugin);
+    reload_and_wait();
     DWORD baseline = 0;
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &baseline) != 0);
 
