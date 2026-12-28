@@ -2,6 +2,8 @@
 
 #include "json.hpp"
 
+#include "leonidaradio/resources/windows_path.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -107,7 +109,7 @@ std::string json_string(std::string_view text) {
 }
 
 bool read_text_file(const std::filesystem::path& path, std::string& out) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(extended_path(path), std::ios::binary);
     if (!stream) {
         return false;
     }
@@ -212,7 +214,8 @@ bool write_all_bytes(HANDLE file, std::string_view text) {
 }
 
 bool remove_stale_temp_file(const std::filesystem::path& temp_path) {
-    const DWORD attributes = GetFileAttributesW(temp_path.c_str());
+    const std::wstring wide = extended_path(temp_path).wstring();
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         const DWORD error = GetLastError();
         return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
@@ -220,7 +223,7 @@ bool remove_stale_temp_file(const std::filesystem::path& temp_path) {
     if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
         return false;
     }
-    if (DeleteFileW(temp_path.c_str()) != 0) {
+    if (DeleteFileW(wide.c_str()) != 0) {
         return true;
     }
     return GetLastError() == ERROR_FILE_NOT_FOUND;
@@ -263,7 +266,7 @@ bool commit_state(
     }
     const std::string& text = *serialized;
     std::error_code error;
-    std::filesystem::create_directories(companion_directory, error);
+    std::filesystem::create_directories(extended_path(companion_directory), error);
     if (error) {
         return false;
     }
@@ -271,14 +274,14 @@ bool commit_state(
     const std::filesystem::path temp_path =
         companion_directory / ("." + std::string(kStateFileName) + ".tmp");
 #ifdef _WIN32
-    const std::wstring state_wide = state_path.wstring();
+    const std::wstring state_wide = extended_path(state_path).wstring();
     const DWORD existing_attributes = GetFileAttributesW(state_wide.c_str());
     if (existing_attributes != INVALID_FILE_ATTRIBUTES &&
         (existing_attributes &
          (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
         return false;
     }
-    const std::wstring temp_wide = temp_path.wstring();
+    const std::wstring temp_wide = extended_path(temp_path).wstring();
     if (!remove_stale_temp_file(temp_path)) {
         return false;
     }

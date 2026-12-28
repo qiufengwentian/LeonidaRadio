@@ -1,5 +1,7 @@
 #include "leonidaradio/resources/offline_archive.hpp"
 
+#include "leonidaradio/resources/windows_path.hpp"
+
 #include <Windows.h>
 
 #include <io.h>
@@ -174,15 +176,16 @@ bool is_symlink_entry(const mz_zip_archive_file_stat& stat) {
 }
 
 bool open_archive_file(const std::filesystem::path& path, ArchiveFile& archive) {
-    const std::wstring text = path.wstring();
+    const std::wstring text = extended_path(path).wstring();
     return _wfopen_s(&archive.stream, text.c_str(), L"rb") == 0 && archive.stream != nullptr;
 }
 
 OfflineArchiveError remove_staging(const std::filesystem::path& staging_directory) {
     std::error_code error;
-    std::filesystem::remove_all(staging_directory, error);
+    std::filesystem::remove_all(extended_path(staging_directory), error);
     std::error_code exists_error;
-    if (std::filesystem::exists(staging_directory, exists_error) || exists_error) {
+    if (std::filesystem::exists(extended_path(staging_directory), exists_error) ||
+        exists_error) {
         return OfflineArchiveError::cleanup_failed;
     }
     return OfflineArchiveError::none;
@@ -204,7 +207,8 @@ OfflineArchiveError extract_official_pack(
     }
 
     std::error_code exists_error;
-    if (std::filesystem::exists(staging_directory, exists_error) || exists_error) {
+    if (std::filesystem::exists(extended_path(staging_directory), exists_error) ||
+        exists_error) {
         return finish(OfflineArchiveError::staging_exists);
     }
 
@@ -276,7 +280,9 @@ OfflineArchiveError extract_official_pack(
     }
 
     std::error_code staging_error;
-    const bool created_staging = std::filesystem::create_directories(staging_directory, staging_error);
+    const bool created_staging =
+        std::filesystem::create_directories(extended_path(staging_directory),
+                                            staging_error);
     if (staging_error || !created_staging) {
         return finish(OfflineArchiveError::output_create_failed);
     }
@@ -291,7 +297,8 @@ OfflineArchiveError extract_official_pack(
             continue;
         }
         std::error_code error;
-        std::filesystem::create_directories(member_path(staging_directory, plan.name), error);
+        std::filesystem::create_directories(
+            extended_path(member_path(staging_directory, plan.name)), error);
         if (error) {
             return finish_with_cleanup(OfflineArchiveError::output_create_failed);
         }
@@ -307,13 +314,14 @@ OfflineArchiveError extract_official_pack(
         const std::filesystem::path& destination,
         const mz_zip_archive_file_stat& stat) -> OfflineArchiveError {
         std::error_code error;
-        std::filesystem::create_directories(destination.parent_path(), error);
+        std::filesystem::create_directories(
+            extended_path(destination.parent_path()), error);
         if (error) {
             return OfflineArchiveError::output_create_failed;
         }
 
         ArchiveFile output;
-        const std::wstring output_text = destination.wstring();
+        const std::wstring output_text = extended_path(destination).wstring();
         if (_wfopen_s(&output.stream, output_text.c_str(), L"wb") != 0 || output.stream == nullptr) {
             return OfflineArchiveError::output_create_failed;
         }
@@ -362,7 +370,8 @@ OfflineArchiveError extract_official_pack(
     }
 
     result.language = *language;
-    result.language_directory = member_path(staging_directory, *language);
+    result.language_directory =
+        plain_path(member_path(staging_directory, *language));
     result.resource_ids = std::move(resource_ids);
     std::sort(result.resource_ids.begin(), result.resource_ids.end());
     return OfflineArchiveError::none;

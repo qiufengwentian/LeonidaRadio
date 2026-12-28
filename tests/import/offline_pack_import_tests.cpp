@@ -4,6 +4,7 @@
 
 #include "leonidaradio/resources/offline_archive.hpp"
 #include "leonidaradio/resources/subtitle_pack.hpp"
+#include "leonidaradio/resources/windows_path.hpp"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -37,6 +38,7 @@
 namespace {
 
 using leonidaradio::resources::ExpectedIdentity;
+using leonidaradio::resources::extended_path;
 using leonidaradio::resources::JsonKind;
 using leonidaradio::resources::JsonValue;
 using leonidaradio::resources::LanguagePackCatalog;
@@ -44,6 +46,7 @@ using leonidaradio::resources::LanguagePackStatus;
 using leonidaradio::resources::OfflinePackImportError;
 using leonidaradio::resources::OfflinePackImportRequest;
 using leonidaradio::resources::OfflinePackImportResult;
+using leonidaradio::resources::plain_path;
 using leonidaradio::resources::QueryResult;
 using leonidaradio::resources::ResourceError;
 using leonidaradio::resources::SubtitlePack;
@@ -106,7 +109,7 @@ std::filesystem::path make_unique_run_root() {
     if (error || base.empty()) {
         return {};
     }
-    std::filesystem::create_directories(base, error);
+    std::filesystem::create_directories(extended_path(base), error);
     if (error) {
         return {};
     }
@@ -117,7 +120,8 @@ std::filesystem::path make_unique_run_root() {
         }
         const std::filesystem::path candidate =
             base / (L"r" + std::to_wstring(GetCurrentProcessId()) + L"-" + token);
-        if (std::filesystem::create_directory(candidate, error) && !error) {
+        if (std::filesystem::create_directory(extended_path(candidate), error) &&
+            !error) {
             return candidate;
         }
         error.clear();
@@ -137,9 +141,11 @@ bool remove_owned_run_root() {
         return false;
     }
     std::error_code error;
-    std::filesystem::remove_all(candidate, error);
+    std::filesystem::remove_all(extended_path(candidate), error);
     std::error_code exists_error;
-    return !error && !std::filesystem::exists(candidate, exists_error) && !exists_error;
+    return !error &&
+           !std::filesystem::exists(extended_path(candidate), exists_error) &&
+           !exists_error;
 }
 
 std::string sha256_file(const std::filesystem::path& path) {
@@ -154,7 +160,8 @@ std::string sha256_file(const std::filesystem::path& path) {
         }
         return {};
     }
-    HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ,
+    HANDLE file = CreateFileW(extended_path(path).wstring().c_str(), GENERIC_READ,
+                              FILE_SHARE_READ,
                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     bool ok = file != INVALID_HANDLE_VALUE;
     std::array<std::uint8_t, 65536> buffer{};
@@ -198,34 +205,58 @@ using TreeSnapshot = std::map<std::string, std::string>;
 TreeSnapshot capture_tree(const std::filesystem::path& root) {
     TreeSnapshot result;
     std::error_code error;
-    if (!std::filesystem::is_directory(root, error) || error) {
+    if (!std::filesystem::is_directory(extended_path(root), error) || error) {
         return result;
     }
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+    std::filesystem::recursive_directory_iterator iterator(
+        extended_path(root), std::filesystem::directory_options::skip_permission_denied,
+        error);
+    const std::filesystem::recursive_directory_iterator end;
+    while (!error && iterator != end) {
+        const auto& entry = *iterator;
+        const std::filesystem::path entry_path = plain_path(entry.path());
         const std::string relative =
-            std::filesystem::relative(entry.path(), root).generic_string();
-        if (entry.is_directory()) {
+            entry_path.lexically_relative(plain_path(root)).generic_string();
+        std::error_code entry_error;
+        if (std::filesystem::is_directory(extended_path(entry_path), entry_error) &&
+            !entry_error) {
             result.emplace(relative, "directory");
-        } else if (entry.is_regular_file()) {
-            result.emplace(relative,
-                           std::to_string(entry.file_size()) + ":" +
-                               sha256_file(entry.path()));
+        } else if (std::filesystem::is_regular_file(extended_path(entry_path),
+                                                    entry_error) &&
+                   !entry_error) {
+            const std::uintmax_t size =
+                std::filesystem::file_size(extended_path(entry_path), entry_error);
+            if (!entry_error) {
+                result.emplace(relative,
+                               std::to_string(size) + ":" +
+                                   sha256_file(entry_path));
+            } else {
+                result.emplace(relative, "other");
+            }
         } else {
             result.emplace(relative, "other");
         }
+        iterator.increment(error);
     }
+    expect(!error, "test fixture captures tree: " + root.string());
     return result;
 }
 
 std::string read_bytes(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(extended_path(path), std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(input),
                        std::istreambuf_iterator<char>());
 }
 
 void write_bytes(const std::filesystem::path& path, const std::string& bytes) {
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    std::error_code error;
+    std::filesystem::create_directories(extended_path(path.parent_path()), error);
+    expect(!error, "test fixture parent directory is created: " + path.string());
+    if (error) {
+        return;
+    }
+    std::ofstream output(extended_path(path),
+                         std::ios::binary | std::ios::trunc);
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     expect(static_cast<bool>(output), "test fixture is written: " + path.string());
 }
@@ -233,24 +264,27 @@ void write_bytes(const std::filesystem::path& path, const std::string& bytes) {
 bool create_directory_junction(const std::filesystem::path& link,
                                const std::filesystem::path& target) {
     std::error_code error;
-    std::filesystem::create_directories(link.parent_path(), error);
-    if (error || !std::filesystem::create_directory(link, error) || error) {
+    std::filesystem::create_directories(extended_path(link.parent_path()), error);
+    if (error ||
+        !std::filesystem::create_directory(extended_path(link), error) ||
+        error) {
         return false;
     }
     const std::filesystem::path resolved_target =
         std::filesystem::weakly_canonical(std::filesystem::absolute(target), error);
     if (error || resolved_target.empty()) {
-        RemoveDirectoryW(link.c_str());
+        RemoveDirectoryW(extended_path(link).wstring().c_str());
         return false;
     }
 
+    const std::wstring link_wide = extended_path(link).wstring();
     HANDLE directory = CreateFileW(
-        link.c_str(), GENERIC_READ | GENERIC_WRITE,
+        link_wide.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (directory == INVALID_HANDLE_VALUE) {
-        RemoveDirectoryW(link.c_str());
+        RemoveDirectoryW(link_wide.c_str());
         return false;
     }
 
@@ -293,7 +327,7 @@ bool create_directory_junction(const std::filesystem::path& link,
         static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
     CloseHandle(directory);
     if (applied == FALSE) {
-        RemoveDirectoryW(link.c_str());
+        RemoveDirectoryW(link_wide.c_str());
         return false;
     }
     return true;
@@ -308,7 +342,7 @@ public:
 
     ~DirectoryJunctionGuard() {
         if (created_) {
-            RemoveDirectoryW(link_.c_str());
+            RemoveDirectoryW(extended_path(link_).wstring().c_str());
         }
     }
 
@@ -470,9 +504,9 @@ PackFixture make_fixture(const std::filesystem::path& case_name,
                          std::size_t sqlite_padding = 0) {
     PackFixture fixture;
     fixture.root = run_root() / case_name;
-    std::filesystem::create_directories(fixture.root);
+    std::filesystem::create_directories(extended_path(fixture.root));
     fixture.managed_root = fixture.root / "managed" / "resources";
-    std::filesystem::create_directories(fixture.managed_root);
+    std::filesystem::create_directories(extended_path(fixture.managed_root));
     fixture.radio_bytes = read_bytes(
         resources_root() / "tests" / "fixtures" / "official_demo_native_identity.sqlite");
     fixture.music_bytes = read_bytes(
@@ -492,6 +526,45 @@ PackFixture make_fixture(const std::filesystem::path& case_name,
     fixture.zip_path = fixture.root / ("pack." + locale + ".zip");
     write_bytes(fixture.zip_path, fixture.zip_bytes);
     return fixture;
+}
+
+void test_windows_path_io_forms() {
+#ifdef _WIN32
+    const std::filesystem::path drive_path = L"C:\\字幕资源\\pack.json";
+    const std::filesystem::path drive_io = extended_path(drive_path);
+    expect(drive_io == std::filesystem::path(L"\\\\?\\C:\\字幕资源\\pack.json"),
+           "absolute Chinese path converts to a drive extended path");
+    expect(plain_path(drive_io) == drive_path,
+           "drive extended path round-trips to the plain public path");
+
+    const std::filesystem::path unc_path =
+        L"\\\\server\\share\\字幕资源\\pack.json";
+    const std::filesystem::path unc_io = extended_path(unc_path);
+    expect(unc_io ==
+               std::filesystem::path(
+                   L"\\\\?\\UNC\\server\\share\\字幕资源\\pack.json"),
+           "UNC path converts to the UNC extended form");
+    expect(plain_path(unc_io) == unc_path,
+           "UNC extended path round-trips to the plain UNC path");
+
+    const std::filesystem::path existing_extended =
+        L"\\\\?\\C:\\already-extended\\pack.json";
+    const std::filesystem::path device_path = L"\\\\.\\pipe\\pack";
+    expect(extended_path(existing_extended) == existing_extended,
+           "existing extended path is not prefixed twice");
+    expect(extended_path(device_path) == device_path,
+           "device path is preserved");
+    expect(plain_path(device_path) == device_path,
+           "device path is not mistaken for an extended path");
+
+    const std::filesystem::path relative_io =
+        extended_path(std::filesystem::path(L"relative") / L"pack.sqlite");
+    const std::filesystem::path relative_plain = plain_path(relative_io);
+    expect(relative_plain.is_absolute() &&
+               relative_plain.parent_path().filename() == "relative" &&
+               relative_plain.filename() == "pack.sqlite",
+           "relative path is resolved for Win32 I/O without changing its tail");
+#endif
 }
 
 void test_import_real_official_shape_and_query() {
@@ -580,7 +653,7 @@ void test_first_import_returns_final_queryable_resource_paths() {
         expect(resource.path == expected_path,
                "first import resource path is final for " +
                    resource.resource_id + ": " + resource.path.string());
-        expect(std::filesystem::is_regular_file(resource.path),
+        expect(std::filesystem::is_regular_file(extended_path(resource.path)),
                "first import resource path exists for " +
                    resource.resource_id);
 
@@ -640,17 +713,116 @@ void test_first_import_returns_final_queryable_resource_paths() {
     }
 }
 
+// 构造一个让资源文件路径刚刚越过 Win32 MAX_PATH 的受管根。嵌套深度按当前
+// 运行根长度计算，因此与构建目录位于何处无关。
+std::filesystem::path make_long_path_managed_root() {
+    const std::wstring resource_suffix =
+        L"languages\\snapshots\\" + std::wstring(64, L'0') +
+        L"\\es-419\\radio.sqlite";
+    for (std::size_t filler = 1; filler < 240; ++filler) {
+        const std::filesystem::path candidate =
+            run_root() / "long-path" / std::wstring(filler, L'x') /
+            "managed" / "resources";
+        if (candidate.wstring().size() + 1 + resource_suffix.size() >= 260) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+void test_import_into_long_path_managed_root() {
+    const std::filesystem::path managed_root = make_long_path_managed_root();
+    expect(!managed_root.empty(),
+           "long path managed root is constructed past the Win32 MAX_PATH limit");
+    if (managed_root.empty()) {
+        return;
+    }
+    std::error_code error;
+    std::filesystem::create_directories(extended_path(managed_root), error);
+    expect(!error, "long path managed root directory is created");
+
+    PackFixture fixture;
+    fixture.root = run_root() / "long-path";
+    fixture.managed_root = managed_root;
+    fixture.radio_bytes = read_bytes(
+        resources_root() / "tests" / "fixtures" / "official_demo_native_identity.sqlite");
+    fixture.music_bytes = read_bytes(
+        resources_root() / "tests" / "fixtures" / "official_demo_music_identity.sqlite");
+    fixture.zip_bytes = fixture.build_zip({
+        {"es-419/pack.json", demo_manifest("es-419")},
+        {"es-419/radio.sqlite", fixture.radio_bytes},
+        {"es-419/music.sqlite", fixture.music_bytes},
+    });
+    fixture.zip_path = fixture.root / "pack.es-419.zip";
+    write_bytes(fixture.zip_path, fixture.zip_bytes);
+
+    const OfflinePackImportRequest request{
+        fixture.zip_path, managed_root, demo_expected()};
+    const OfflinePackImportResult result =
+        leonidaradio::resources::import_offline_pack(request);
+    expect(result.error == OfflinePackImportError::none,
+           "official pack imports into a long managed root: " + result.detail);
+    if (result.error != OfflinePackImportError::none) {
+        return;
+    }
+
+    const auto expected = demo_expected();
+    for (const auto& resource : result.pack.resources) {
+        const std::size_t length = resource.path.wstring().size();
+        expect(length > 259,
+               "imported resource path really exceeds the Win32 MAX_PATH limit (" +
+                   std::to_string(length) + " characters)");
+        expect(std::filesystem::is_regular_file(extended_path(resource.path)),
+               "imported resource file is reachable at its long path for " +
+                   resource.resource_id);
+
+        const auto identity = expected.find(resource.resource_id);
+        expect(identity != expected.end(),
+               "resource identity exists for " + resource.resource_id);
+        if (identity == expected.end()) {
+            continue;
+        }
+        std::optional<SubtitlePack> subtitle;
+        expect(SubtitlePack::open(resource.path, identity->second, subtitle) ==
+                   ResourceError::none &&
+                   subtitle.has_value(),
+               "public SubtitlePack opens the imported resource at its long path for " +
+                   resource.resource_id);
+        if (!subtitle.has_value()) {
+            continue;
+        }
+        QueryResult query;
+        const std::string audio_id = resource.resource_id == "music"
+                                         ? "fictional_demo_music_01"
+                                         : "fictional_demo_radio_01";
+        const std::string cue_id = resource.resource_id == "music"
+                                       ? "demo_music_01_c001"
+                                       : "demo_radio_01_c001";
+        expect(subtitle->query_by_cue_id(audio_id, cue_id, query) ==
+                   ResourceError::none &&
+                   query.ok() && !query.cue->translated_text.empty(),
+               "actual query answers from the long path resource for " +
+                   resource.resource_id);
+    }
+
+    const OfflinePackImportResult repeated =
+        leonidaradio::resources::import_offline_pack(request);
+    expect(repeated.error == OfflinePackImportError::none && repeated.already_installed,
+           "repeated import verifies the existing long path snapshot: " + repeated.detail);
+}
+
 std::size_t count_snapshots(const std::filesystem::path& managed_root) {
     const std::filesystem::path snapshots = managed_root / "languages" / "snapshots";
     std::error_code error;
-    if (!std::filesystem::is_directory(snapshots, error)) {
+    if (!std::filesystem::is_directory(extended_path(snapshots), error)) {
         return 0;
     }
     std::size_t count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(snapshots, error)) {
-        if (!error) {
-            ++count;
-        }
+    std::filesystem::directory_iterator iterator(extended_path(snapshots), error);
+    const std::filesystem::directory_iterator end;
+    while (!error && iterator != end) {
+        ++count;
+        iterator.increment(error);
     }
     return count;
 }
@@ -659,13 +831,14 @@ std::vector<std::filesystem::path> list_staging(const std::filesystem::path& man
     const std::filesystem::path staging = managed_root / "languages" / ".staging";
     std::vector<std::filesystem::path> result;
     std::error_code error;
-    if (!std::filesystem::is_directory(staging, error)) {
+    if (!std::filesystem::is_directory(extended_path(staging), error)) {
         return result;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(staging, error)) {
-        if (!error) {
-            result.push_back(entry.path());
-        }
+    std::filesystem::directory_iterator iterator(extended_path(staging), error);
+    const std::filesystem::directory_iterator end;
+    while (!error && iterator != end) {
+        result.push_back(plain_path(iterator->path()));
+        iterator.increment(error);
     }
     return result;
 }
@@ -707,9 +880,11 @@ std::filesystem::path copy_snapshot_for_protection_test(
     const std::filesystem::path snapshot_root =
         managed_root / "languages" / "snapshots" / seed.archive_sha256;
     std::error_code error;
-    std::filesystem::create_directories(snapshot_root.parent_path(), error);
+    std::filesystem::create_directories(extended_path(snapshot_root.parent_path()),
+                                        error);
     if (!error) {
-        std::filesystem::copy(seed.snapshot_path.parent_path(), snapshot_root,
+        std::filesystem::copy(extended_path(seed.snapshot_path.parent_path()),
+                              extended_path(snapshot_root),
                               std::filesystem::copy_options::recursive, error);
     }
     expect(!error, label + " protection snapshot copied: " + error.message());
@@ -732,8 +907,10 @@ void test_partial_import_and_query() {
            "partial resource pack keeps only its valid resource");
     expect(result.pack.expected_by_resource.size() == 2,
            "caller may supply expected identities beyond the partial pack");
-    expect(std::filesystem::exists(result.snapshot_path / "radio.sqlite") &&
-               !std::filesystem::exists(result.snapshot_path / "music.sqlite"),
+    expect(std::filesystem::exists(
+               extended_path(result.snapshot_path / "radio.sqlite")) &&
+               !std::filesystem::exists(
+                   extended_path(result.snapshot_path / "music.sqlite")),
            "partial snapshot contains only members from the ZIP");
     expect(read_bytes(fixture.zip_path) == source_before,
            "partial import leaves source ZIP unchanged");
@@ -770,7 +947,7 @@ void test_chinese_paths_and_no_cwd_dependency() {
     const std::string source_before = read_bytes(fixture.zip_path);
     const std::filesystem::path working_directory =
         fixture.root / L"empty 工作目录";
-    std::filesystem::create_directories(working_directory);
+    std::filesystem::create_directories(extended_path(working_directory));
     const TreeSnapshot cwd_before = capture_tree(working_directory);
 
     OfflinePackImportResult result;
@@ -829,7 +1006,7 @@ void test_failure_cleanup_preserves_other_staging() {
     expect(count_snapshots(fixture.managed_root) == 0,
            "identity failure installs no snapshot");
     expect(list_staging(fixture.managed_root).size() == 1 &&
-               std::filesystem::exists(sentinel / "keep.txt") &&
+               std::filesystem::exists(extended_path(sentinel / "keep.txt")) &&
                read_bytes(sentinel / "keep.txt") == "keep this staging",
            "failure cleanup removes only this call's staging");
     expect(read_bytes(fixture.zip_path) == source_before,
@@ -946,14 +1123,16 @@ void test_existing_bad_snapshots_are_preserved() {
 
     const std::filesystem::path missing_manifest_managed =
         fixture.root / "m" / "resources";
-    std::filesystem::create_directories(missing_manifest_managed);
+    std::filesystem::create_directories(extended_path(missing_manifest_managed));
     const std::filesystem::path missing_root =
         copy_snapshot_for_protection_test(seed, missing_manifest_managed,
                                           "missing manifest");
     const std::filesystem::path missing_language = missing_root / "es-419";
     std::error_code remove_error;
-    std::filesystem::remove(missing_language / "pack.json", remove_error);
-    std::filesystem::remove(missing_language / "music.sqlite", remove_error);
+    std::filesystem::remove(extended_path(missing_language / "pack.json"),
+                            remove_error);
+    std::filesystem::remove(extended_path(missing_language / "music.sqlite"),
+                            remove_error);
     const TreeSnapshot missing_before = capture_tree(missing_root);
     const OfflinePackImportResult missing_result =
         leonidaradio::resources::import_offline_pack(
@@ -973,7 +1152,7 @@ void test_existing_bad_snapshots_are_preserved() {
 
     const std::filesystem::path stray_managed =
         fixture.root / "s" / "resources";
-    std::filesystem::create_directories(stray_managed);
+    std::filesystem::create_directories(extended_path(stray_managed));
     const std::filesystem::path stray_root =
         copy_snapshot_for_protection_test(seed, stray_managed, "stray root entry");
     write_bytes(stray_root / "unexpected.txt", "must not be ignored");
@@ -992,7 +1171,7 @@ void test_existing_bad_snapshots_are_preserved() {
 
     const std::filesystem::path corrupt_managed =
         fixture.root / "c" / "resources";
-    std::filesystem::create_directories(corrupt_managed);
+    std::filesystem::create_directories(extended_path(corrupt_managed));
     const std::filesystem::path corrupt_root =
         copy_snapshot_for_protection_test(seed, corrupt_managed,
                                           "corrupt SQLite snapshot");
@@ -1033,8 +1212,8 @@ void test_junction_paths_are_rejected_without_touching_outside() {
         const PackFixture fixture =
             make_fixture("junction-" + test_case.name);
         if (test_case.name != "languages") {
-            std::filesystem::create_directories(
-                fixture.managed_root / "languages");
+            std::filesystem::create_directories(extended_path(
+                fixture.managed_root / "languages"));
         }
         const std::filesystem::path outside = fixture.root / "outside";
         write_bytes(outside / "unknown.txt", "outside content must survive");
@@ -1077,7 +1256,7 @@ void test_thread_concurrency_converges() {
     for (int round = 0; round < 2; ++round) {
         const std::filesystem::path managed_root =
             fixture.root / ("shared-managed-" + std::to_string(round)) / "resources";
-        std::filesystem::create_directories(managed_root);
+        std::filesystem::create_directories(extended_path(managed_root));
         const OfflinePackImportRequest request{
             fixture.zip_path, managed_root, demo_expected()};
         std::latch start(static_cast<std::ptrdiff_t>(kThreads));
@@ -1195,9 +1374,9 @@ void test_process_concurrency_converges() {
         make_fixture("processes", "es-419", true, 4 * 1024 * 1024);
     const std::filesystem::path managed_root =
         fixture.root / "shared-managed" / "resources";
-    std::filesystem::create_directories(managed_root);
+    std::filesystem::create_directories(extended_path(managed_root));
     const std::filesystem::path worker_cwd = fixture.root / "worker-cwd";
-    std::filesystem::create_directories(worker_cwd);
+    std::filesystem::create_directories(extended_path(worker_cwd));
     const std::string source_before = read_bytes(fixture.zip_path);
     const auto executable = current_executable_path();
     expect(executable.has_value(), "test can locate its own executable");
@@ -1541,12 +1720,13 @@ void test_real_upstream_v142_zip_read_only() {
     const std::filesystem::path index_path = std::filesystem::path(*index_argument);
     const std::filesystem::path managed_root =
         run_root() / L"r142" / "resources";
-    std::filesystem::create_directories(managed_root);
+    std::filesystem::create_directories(extended_path(managed_root));
 
     constexpr std::string_view kExpectedIndexSha256 =
         "408958f4f9f8945d91608278428fa3662b774b8689a1c6d1f72a28374acb0bfb";
     constexpr std::uintmax_t kExpectedIndexSize = 21651;
-    const std::uintmax_t index_size = std::filesystem::file_size(index_path);
+    const std::uintmax_t index_size =
+        std::filesystem::file_size(extended_path(index_path));
     const std::string index_sha_before = sha256_file(index_path);
     expect(index_size == kExpectedIndexSize,
            "fixed independent index size is unchanged");
@@ -1561,7 +1741,8 @@ void test_real_upstream_v142_zip_read_only() {
     if (expected.size() != 4) {
         return;
     }
-    const std::uintmax_t zip_size = std::filesystem::file_size(zip_path);
+    const std::uintmax_t zip_size =
+        std::filesystem::file_size(extended_path(zip_path));
     expect(zip_size == 133460581, "real official ZIP size matches fixed release index");
     expect(expected_sha->size() == 64, "real official expected SHA256 has exact length 64");
     const std::string zip_sha_before = sha256_file(zip_path);
@@ -1594,7 +1775,7 @@ void test_real_upstream_v142_zip_read_only() {
            "real official coverage totals match index approved counts");
     expect(list_staging(managed_root).empty(),
            "real import leaves no staging directory");
-    expect(std::filesystem::file_size(zip_path) == zip_size,
+    expect(std::filesystem::file_size(extended_path(zip_path)) == zip_size,
            "real official ZIP source is unchanged");
     expect(sha256_file(zip_path) == *expected_sha,
            "real official ZIP SHA256 is unchanged after import");
@@ -1671,10 +1852,11 @@ void test_real_upstream_v142_zip_read_only() {
                "actual time query returns the same official cue for " +
                    sample.resource_id);
     }
-    expect(std::filesystem::file_size(zip_path) == zip_size &&
+    expect(std::filesystem::file_size(extended_path(zip_path)) == zip_size &&
                sha256_file(zip_path) == *expected_sha,
            "real official ZIP remains read-only through all queries");
-    expect(std::filesystem::file_size(index_path) == kExpectedIndexSize &&
+    expect(std::filesystem::file_size(extended_path(index_path)) ==
+                   kExpectedIndexSize &&
                sha256_file(index_path) == index_sha_before,
            "fixed official index remains read-only through import and queries");
 }
@@ -1691,8 +1873,10 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "FAIL: cannot create isolated per-run test output root\n";
         return 2;
     }
+    test_windows_path_io_forms();
     test_import_real_official_shape_and_query();
     test_first_import_returns_final_queryable_resource_paths();
+    test_import_into_long_path_managed_root();
     test_repeated_import_is_idempotent();
     test_repeated_import_rejects_changed_snapshot_content();
     test_partial_import_and_query();
