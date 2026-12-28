@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.24)
 
+# CMP0141 显式取 NEW：让 CMAKE_MSVC_DEBUG_INFORMATION_FORMAT 由
+# CMAKE_<LANG>_FLAGS_DEBUG 初始化，避免不同 CMake 版本下 /Zi 与 /Z7 混用。
+set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
+
+# 这些设置必须在 project() 之前生效，使编译器探测同样使用 /Z7 且不产生 PDB；
+# 否则 /Zi 在探测阶段会触发 C1902（程序数据库管理器不匹配）。沿用
+# tests/isolated-service-module-pin 的既有做法。CMAKE_C_FLAGS/CMAKE_CXX_FLAGS
+# 保持 CMake 默认值（含 /EHsc），否则 /W4 /WX 下 C4530 会升级为错误。
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
+set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
+set(CMAKE_C_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
+
 project(LeonidaRadio VERSION 0.1.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -9,7 +24,6 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(LEONIDARADIO_VICEHOOK_SDK "" CACHE PATH "ViceHook SDK directory containing inc/ and lib/")
 if(NOT LEONIDARADIO_VICEHOOK_SDK)
@@ -396,6 +410,7 @@ if(BUILD_TESTING)
   set_tests_properties("LeonidaRadio.Capability.legacy-031" PROPERTIES TIMEOUT 30)
 
   add_subdirectory(tests/isolated-service-module-pin)
+  add_subdirectory(tests/download)
 endif()
 
 # The standalone packaging project owns its build directory and manifest checks.
