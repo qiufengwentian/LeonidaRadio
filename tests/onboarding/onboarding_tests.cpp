@@ -34,22 +34,12 @@ using leonidaradio::runtime::LanguageResourceServiceOptions;
 
 int failures = 0;
 
-template <typename Port>
-concept HasResourceObserver = requires(Port& port, std::function<void()> wake) {
-    { port.observe(wake) };
-};
-
-template <typename Port, typename Wake>
-    requires HasResourceObserver<Port>
-bool register_resource_observer(Port& port, Wake wake) {
-    port.observe(std::function<void()>(std::move(wake)));
-    return true;
-}
-
-template <typename Port, typename Wake>
-    requires(!HasResourceObserver<Port>)
-bool register_resource_observer(Port&, Wake) {
-    return false;
+bool register_resource_observer(
+    ResourceServicePort& port,
+    std::function<void()> wake,
+    ResourceObserverLease& lease) {
+    lease = port.observe(std::move(wake));
+    return static_cast<bool>(lease);
 }
 
 void check(bool condition, const char* expression, int line) {
@@ -272,11 +262,13 @@ void test_discovery_notifies_observer_without_user_request() {
     ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
     CHECK(port.submit != nullptr);
     std::atomic<int> wake_count{0};
+    ResourceObserverLease observer_lease;
     const bool observed = register_resource_observer(
         port,
         [&]() {
             wake_count.fetch_add(1, std::memory_order_release);
-        });
+        },
+        observer_lease);
     CHECK(observed);
     if (observed) {
         CHECK(wait_until(10000, [&]() {
@@ -287,6 +279,7 @@ void test_discovery_notifies_observer_without_user_request() {
         CHECK(snapshot.discovery.stage == ResourceDiscoveryStage::completed);
     }
     service.request_stop();
+    observer_lease = {};
 }
 
 const ResourcePackSnapshot* selected_pack(const ResourceSnapshot& snapshot) {

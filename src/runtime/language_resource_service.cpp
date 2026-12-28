@@ -444,6 +444,10 @@ struct LanguageResourceService::Impl {
         std::wstring error;
     };
 
+    struct ObserverState {
+        std::function<void()> wake;
+    };
+
     LanguageResourceServiceOptions options;
     std::filesystem::path companion_directory;
     std::filesystem::path managed_resources_root;
@@ -455,7 +459,7 @@ struct LanguageResourceService::Impl {
     std::atomic<bool> stopped{false};
     std::optional<resources::LanguagePackManager> manager;
     settings::ResourceSnapshot published;
-    std::function<void()> observer;
+    std::weak_ptr<ObserverState> observer;
     std::thread discovery_worker;
 
     Impl(LanguageResourceServiceOptions input)
@@ -574,47 +578,52 @@ struct LanguageResourceService::Impl {
 
     void notify_observer() noexcept {
         try {
-            std::function<void()> callback;
+            std::shared_ptr<ObserverState> registered;
             {
                 std::lock_guard guard(observer_mutex);
-                callback = observer;
+                registered = observer.lock();
             }
-            if (callback && !stopped.load(std::memory_order_acquire)) {
-                callback();
+            if (registered != nullptr && registered->wake &&
+                !stopped.load(std::memory_order_acquire)) {
+                // observer 锁已释放；局部强引用保证回调存续到本次调用返回。
+                registered->wake();
             }
         } catch (...) {
         }
     }
 
-    void set_observer(std::function<void()> wake) noexcept {
+    [[nodiscard]] settings::ResourceObserverLease observe(
+        std::function<void()> wake,
+        hud::detail::PortModulePin module_pin) noexcept {
         try {
-            std::function<void()> replaced;
+            if (!wake) {
+                return {};
+            }
+            const std::shared_ptr<ObserverState> state =
+                std::make_shared<ObserverState>(ObserverState{std::move(wake)});
             {
                 std::lock_guard guard(observer_mutex);
-                replaced = std::move(observer);
-                if (!stopped.load(std::memory_order_acquire)) {
-                    observer = std::move(wake);
+                if (stopped.load(std::memory_order_acquire)) {
+                    return {};
                 }
+                observer = state;
             }
-            replaced = {};
+
+            // 租约持有回调和模块 pin；service 只留弱引用，停止时无需等待回调。
+            settings::ResourceObserverLease lease(
+                std::move(module_pin), state);
 
             bool completed = false;
             {
                 std::lock_guard guard(state_mutex);
                 completed = published.discovery_completed;
             }
-            if (!completed || stopped.load(std::memory_order_acquire)) {
-                return;
+            if (completed && !stopped.load(std::memory_order_acquire)) {
+                notify_observer();
             }
-            std::function<void()> callback;
-            {
-                std::lock_guard guard(observer_mutex);
-                callback = observer;
-            }
-            if (callback && !stopped.load(std::memory_order_acquire)) {
-                callback();
-            }
+            return lease;
         } catch (...) {
+            return {};
         }
     }
 
@@ -1148,10 +1157,9 @@ struct LanguageResourceService::Impl {
 
     void request_stop() noexcept {
         stopped.store(true, std::memory_order_release);
-        std::function<void()> released;
         {
             std::lock_guard guard(observer_mutex);
-            released = std::move(observer);
+            observer.reset();
         }
     }
 
@@ -1184,8 +1192,20 @@ settings::ResourceServicePort LanguageResourceService::create_port(HMODULE modul
         implementation->submit(request);
     };
     port.snapshot = [implementation]() { return implementation->snapshot(); };
-    port.observe = [implementation](std::function<void()> wake) noexcept {
-        implementation->set_observer(std::move(wake));
+    port.observe = [implementation, retained](
+                       std::function<void()> wake) noexcept
+        -> settings::ResourceObserverLease {
+        HMODULE observer_module = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(retained),
+                &observer_module) == FALSE ||
+            observer_module == nullptr) {
+            return {};
+        }
+        return implementation->observe(
+            std::move(wake),
+            hud::detail::PortModulePin(observer_module));
     };
     return port;
 }

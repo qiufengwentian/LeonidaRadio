@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <concepts>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -23,20 +24,35 @@ int failures = 0;
 
 template <typename Port>
 concept HasResourceObserver = requires(Port& port, std::function<void()> wake) {
-    { port.observe(wake) };
+    { port.observe(wake) } -> std::convertible_to<ResourceObserverLease>;
+};
+
+struct ResourceObserverLeaseLifetime {
+    std::atomic<bool>* released = nullptr;
+
+    ~ResourceObserverLeaseLifetime() noexcept {
+        if (released != nullptr) {
+            released->store(true, std::memory_order_release);
+        }
+    }
 };
 
 template <typename Port>
     requires HasResourceObserver<Port>
 void install_reentrant_resource_observer(
     Port& port,
-    std::function<void()>& wake_observer) {
-    port.observe = [&](std::function<void()> wake) {
+    std::function<void()>& wake_observer,
+    std::atomic<bool>& lease_released) {
+    port.observe = [&](std::function<void()> wake) -> ResourceObserverLease {
         wake_observer = std::move(wake);
         // observe 注册时同步回调，覆盖启动阶段的重入与代次处理。
         if (wake_observer) {
             wake_observer();
         }
+        auto lifetime =
+            std::make_shared<ResourceObserverLeaseLifetime>();
+        lifetime->released = &lease_released;
+        return ResourceObserverLease(std::move(lifetime));
     };
 }
 
@@ -44,7 +60,8 @@ template <typename Port>
     requires(!HasResourceObserver<Port>)
 void install_reentrant_resource_observer(
     Port&,
-    std::function<void()>&) {}
+    std::function<void()>&,
+    std::atomic<bool>&) {}
 
 void check(bool condition, const char* expression, int line) {
     if (!condition) {
@@ -249,6 +266,7 @@ void test_background_snapshot_refresh_without_user_request() {
     published.discovery.stage = ResourceDiscoveryStage::pending;
     std::atomic<int> snapshot_calls{0};
     std::atomic<int> reentrant_wake_once{1};
+    std::atomic<bool> observer_lease_released{false};
     std::function<void()> wake_observer;
     options.resource_port.submit = [](const ResourceRequest&) {};
     options.resource_port.snapshot = [&]() {
@@ -267,7 +285,8 @@ void test_background_snapshot_refresh_without_user_request() {
     };
     install_reentrant_resource_observer(
         options.resource_port,
-        wake_observer);
+        wake_observer,
+        observer_lease_released);
     CHECK(HasResourceObserver<ResourceServicePort>);
     if constexpr (!HasResourceObserver<ResourceServicePort>) {
         return;
@@ -278,6 +297,7 @@ void test_background_snapshot_refresh_without_user_request() {
         if (controller == nullptr) {
             return;
         }
+        CHECK(!observer_lease_released.load(std::memory_order_acquire));
         CHECK(wait_until(2500, [&]() {
             const auto diagnostics = controller->diagnostics();
             return diagnostics.running &&
@@ -351,6 +371,7 @@ void test_background_snapshot_refresh_without_user_request() {
         CHECK(snapshot_calls.load(std::memory_order_acquire) == 4);
 
         controller->request_stop();
+        CHECK(observer_lease_released.load(std::memory_order_acquire));
         CHECK(controller->wait_until_exited(3000));
         wake_observer();
         Sleep(80);
