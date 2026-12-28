@@ -70,7 +70,18 @@ std::wstring resource_status_line(
         if (message == core_text.unavailable) {
             return std::wstring(text.unavailable);
         }
-        return message;
+        const std::wstring_view message_view = message;
+        const std::wstring_view translated =
+            resource_status_translation(language, message_view);
+        if (!translated.empty()) {
+            return std::wstring(translated);
+        }
+        if (language == UiLanguage::english &&
+            message.find(L"cues ") != std::wstring::npos &&
+            message.find(L"missing ") != std::wstring::npos) {
+            return message;
+        }
+        return localized_service_message(language, message_view);
     };
     if (resources.task.running) {
         return std::wstring(text.processing);
@@ -82,6 +93,71 @@ std::wstring resource_status_line(
         return localize(resources.status_message);
     }
     return std::wstring(text.ready);
+}
+
+std::wstring localized_service_message(
+    UiLanguage language,
+    std::wstring_view message) {
+    constexpr std::wstring_view kSimplifiedPathSuffix =
+        L"必须是完整绝对路径，不能依赖 CWD。";
+    constexpr std::wstring_view kTraditionalPathSuffix =
+        L"必須是完整絕對路徑，不能依賴 CWD。";
+    constexpr std::wstring_view kEnglishPathSuffix =
+        L" must be a complete absolute path and cannot depend on CWD.";
+    constexpr std::array<InvalidPathAffix, kInvalidPathPrefixCount> affixes{{
+        {L"目录路径", L"目錄路徑", L"The directory path"},
+        {L"ZIP 路径", L"ZIP 路徑", L"The ZIP path"},
+        {L"语言包路径", L"語言包路徑", L"The language pack path"},
+    }};
+    for (const auto& affix : affixes) {
+        if (!message.ends_with(kSimplifiedPathSuffix)) {
+            continue;
+        }
+        const std::wstring_view prefix =
+            message.substr(0, message.size() - kSimplifiedPathSuffix.size());
+        if (prefix != affix.simplified_prefix) {
+            continue;
+        }
+        if (language == UiLanguage::english) {
+            std::wstring result;
+            result.reserve(affix.english_prefix.size() + kEnglishPathSuffix.size());
+            result.append(affix.english_prefix);
+            result.append(kEnglishPathSuffix);
+            return result;
+        }
+        if (language == UiLanguage::traditional_chinese) {
+            std::wstring result;
+            result.reserve(affix.traditional_prefix.size() +
+                kTraditionalPathSuffix.size());
+            result.append(affix.traditional_prefix);
+            result.append(kTraditionalPathSuffix);
+            return result;
+        }
+    }
+    constexpr std::wstring_view kImportDetailSeparator = L": ";
+    for (const auto& entry : kResourceStatusTranslations) {
+        if (!message.starts_with(entry.producer)) {
+            continue;
+        }
+        const std::wstring_view tail = message.substr(entry.producer.size());
+        if (!tail.starts_with(kImportDetailSeparator)) {
+            continue;
+        }
+        const std::wstring_view localized_prefix =
+            resource_status_translation(language, entry.producer);
+        if (localized_prefix.empty()) {
+            return std::wstring(message);
+        }
+        const std::wstring_view detail = tail.substr(kImportDetailSeparator.size());
+        std::wstring result;
+        result.reserve(localized_prefix.size() + kImportDetailSeparator.size() +
+            detail.size());
+        result.append(localized_prefix);
+        result.append(kImportDetailSeparator);
+        result.append(detail);
+        return result;
+    }
+    return std::wstring(message);
 }
 
 namespace {

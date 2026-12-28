@@ -1267,6 +1267,241 @@ void test_resource_page_ui_language_texts() {
     check_status(UiLanguage::english, "english", english);
 }
 
+struct ExpectedServiceStatus {
+    std::wstring_view simplified;
+    std::wstring_view traditional;
+    std::wstring_view english;
+};
+
+struct ServiceStatusCase {
+    std::wstring_view producer;
+    ExpectedServiceStatus expected;
+};
+
+void test_resource_status_localizes_runtime_service_messages() {
+    const std::array<ServiceStatusCase, 7> successes{{
+        {L"已刷新语言包列表",
+            {L"已刷新语言包列表", L"已重新整理語言包清單", L"Language pack list refreshed"}},
+        {L"已关联并选择语言包",
+            {L"已关联并选择语言包", L"已關聯並選擇語言包", L"Language pack associated and selected"}},
+        {L"已导入并切换语言包",
+            {L"已导入并切换语言包", L"已匯入並切換語言包", L"Language pack imported and selected"}},
+        {L"已复用已验证快照并切换选择",
+            {L"已复用已验证快照并切换选择", L"已重用已驗證快照並切換選擇",
+                L"Verified snapshot reused and selected"}},
+        {L"已切换语言包",
+            {L"已切换语言包", L"已切換語言包", L"Language pack selected"}},
+        {L"已解除外部目录关联（外部文件保持只读未改）",
+            {L"已解除外部目录关联（外部文件保持只读未改）",
+                L"已解除外部目錄關聯（外部檔案保持唯讀未改）",
+                L"External directory unlinked (external files left read-only)"}},
+        {L"initial refresh", {L"初始刷新", L"初始重新整理", L"initial refresh"}},
+    }};
+    const std::array<ServiceStatusCase, 10> stops_and_configuration{{
+        {L"resource service is stopped",
+            {L"资源服务已停止", L"資源服務已停止", L"resource service is stopped"}},
+        {L"resource service is stopped; 未应用本次操作，已保留当前选择。",
+            {L"资源服务已停止；未应用本次操作，已保留当前选择。",
+                L"資源服務已停止；未套用本次操作，已保留目前選擇。",
+                L"resource service is stopped; the operation was not applied and the current selection was kept."}},
+        {L"资源服务发生未预期异常，已保留当前选择。",
+            {L"资源服务发生未预期异常，已保留当前选择。",
+                L"資源服務發生未預期例外，已保留目前選擇。",
+                L"The resource service encountered an unexpected error. The current selection was kept."}},
+        {L"资源服务管理器不可用，已保留当前选择。",
+            {L"资源服务管理器不可用，已保留当前选择。",
+                L"資源服務管理員不可用，已保留目前選擇。",
+                L"The resource service manager is unavailable. The current selection was kept."}},
+        {L"资源管理器初始化失败；未修改既有伴随状态，当前服务不可用。",
+            {L"资源管理器初始化失败；未修改既有伴随状态，当前服务不可用。",
+                L"資源管理員初始化失敗；未修改既有伴隨狀態，目前服務不可用。",
+                L"The resource manager failed to initialize; the companion state was left untouched and the service is unavailable."}},
+        {L"独立 ExpectedIdentity 缺失，无法验证已安装语言包；请提供独立身份来源。",
+            {L"独立 ExpectedIdentity 缺失，无法验证已安装语言包；请提供独立身份来源。",
+                L"獨立 ExpectedIdentity 缺失，無法驗證已安裝語言包；請提供獨立身分來源。",
+                L"Independent ExpectedIdentity is missing; installed language packs cannot be verified. Provide an independent identity source."}},
+        {L"独立 ExpectedIdentity 缺失，无法验证语言包；不从待验证数据库自填。",
+            {L"独立 ExpectedIdentity 缺失，无法验证语言包；不从待验证数据库自填。",
+                L"獨立 ExpectedIdentity 缺失，無法驗證語言包；不從待驗證資料庫自填。",
+                L"Independent ExpectedIdentity is missing; language packs cannot be verified and are not filled from the unverified database."}},
+        {L"companion_directory 不能为空；必须提供绝对伴随目录。",
+            {L"companion_directory 不能为空；必须提供绝对伴随目录。",
+                L"companion_directory 不得為空；必須提供絕對伴隨目錄。",
+                L"companion_directory cannot be empty; an absolute companion directory is required."}},
+        {L"companion_directory 必须是完整绝对目录路径，不能依赖 CWD。",
+            {L"companion_directory 必须是完整绝对目录路径，不能依赖 CWD。",
+                L"companion_directory 必須是完整絕對目錄路徑，不能依賴 CWD。",
+                L"companion_directory must be a complete absolute directory path and cannot depend on CWD."}},
+        {L"companion_directory 指向现有非目录文件，无法作为伴随目录。",
+            {L"companion_directory 指向现有非目录文件，无法作为伴随目录。",
+                L"companion_directory 指向現有非目錄檔案，無法作為伴隨目錄。",
+                L"companion_directory points to an existing non-directory file and cannot be used as a companion directory."}},
+    }};
+    const std::array<ServiceStatusCase, 24> known_errors{{
+        {L"manager state is invalid",
+            {L"资源管理器状态无效", L"資源管理員狀態無效", L"manager state is invalid"}},
+        {L"directory rejected: pack.json, SQLite identity or independent ExpectedIdentity failed",
+            {L"目录被拒绝：pack.json、SQLite 身份或独立 ExpectedIdentity 验证失败",
+                L"目錄被拒絕：pack.json、SQLite 身分或獨立 ExpectedIdentity 驗證失敗",
+                L"directory rejected: pack.json, SQLite identity or independent ExpectedIdentity failed"}},
+        {L"language pack is not associated",
+            {L"语言包未关联", L"語言包未關聯", L"language pack is not associated"}},
+        {L"language pack is incomplete or has rejected resources",
+            {L"语言包不完整或存在被拒绝资源", L"語言包不完整或存在被拒絕資源",
+                L"language pack is incomplete or has rejected resources"}},
+        {L"subtitle query failed",
+            {L"字幕查询失败", L"字幕查詢失敗", L"subtitle query failed"}},
+        {L"companion state persistence failed",
+            {L"伴随状态保存失败", L"伴隨狀態儲存失敗",
+                L"companion state persistence failed"}},
+        {L"unknown manager error",
+            {L"未知的资源管理器错误", L"未知的資源管理員錯誤", L"unknown manager error"}},
+        {L"invalid ZIP or managed resource root",
+            {L"无效的 ZIP 或受管理资源根", L"無效的 ZIP 或受管理資源根",
+                L"invalid ZIP or managed resource root"}},
+        {L"official ZIP extraction failed",
+            {L"官方 ZIP 解压失败", L"官方 ZIP 解壓縮失敗",
+                L"official ZIP extraction failed"}},
+        {L"pack.json is missing or invalid",
+            {L"pack.json 缺失或无效", L"pack.json 缺失或無效",
+                L"pack.json is missing or invalid"}},
+        {L"SQLite metadata disagrees with manifest",
+            {L"SQLite 元数据与清单不一致", L"SQLite 中繼資料與清單不一致",
+                L"SQLite metadata disagrees with manifest"}},
+        {L"language pack catalog rejected the snapshot",
+            {L"语言包目录清单拒绝了该快照", L"語言包目錄清單拒絕了該快照",
+                L"language pack catalog rejected the snapshot"}},
+        {L"independent ExpectedIdentity is missing or mismatch",
+            {L"独立 ExpectedIdentity 缺失或不匹配", L"獨立 ExpectedIdentity 缺失或不匹配",
+                L"independent ExpectedIdentity is missing or mismatch"}},
+        {L"existing snapshot failed verification",
+            {L"现有快照验证失败", L"現有快照驗證失敗",
+                L"existing snapshot failed verification"}},
+        {L"managed snapshot installation failed",
+            {L"受管理快照安装失败", L"受管理快照安裝失敗",
+                L"managed snapshot installation failed"}},
+        {L"staging cleanup failed",
+            {L"暂存清理失败", L"暫存清理失敗", L"staging cleanup failed"}},
+        {L"requested language pack path is not associated",
+            {L"请求的语言包路径未关联", L"請求的語言包路徑未關聯",
+                L"requested language pack path is not associated"}},
+        {L"language pack path is required; locale alone is ambiguous",
+            {L"必须提供语言包路径；仅凭 locale 无法唯一确定",
+                L"必須提供語言包路徑；僅憑 locale 無法唯一確定",
+                L"language pack path is required; locale alone is ambiguous"}},
+        {L"目录路径为空；请选择语言包目录。",
+            {L"目录路径为空；请选择语言包目录。", L"目錄路徑為空；請選擇語言包目錄。",
+                L"The directory path is empty; choose a language pack directory."}},
+        {L"ZIP 路径为空；请选择离线语言包。",
+            {L"ZIP 路径为空；请选择离线语言包。", L"ZIP 路徑為空；請選擇離線語言包。",
+                L"The ZIP path is empty; choose an offline language pack."}},
+        {L"无法创建受管理资源根，已保留当前选择。",
+            {L"无法创建受管理资源根，已保留当前选择。",
+                L"無法建立受管理資源根，已保留目前選擇。",
+                L"Could not create the managed resource root. The current selection was kept."}},
+        {L"语言包不完整或存在被拒绝资源，不能选择。",
+            {L"语言包不完整或存在被拒绝资源，不能选择。",
+                L"語言包不完整或存在被拒絕資源，不能選擇。",
+                L"The language pack is incomplete or contains rejected resources and cannot be selected."}},
+        {L"该包位于伴随目录内，仅支持解除外部目录关联。",
+            {L"该包位于伴随目录内，仅支持解除外部目录关联。",
+                L"該包位於伴隨目錄內，僅支援解除外部目錄關聯。",
+                L"This pack is inside the companion directory; only external directory unlinking is supported."}},
+        {L"未知资源请求类型",
+            {L"未知资源请求类型", L"未知資源請求類型", L"unknown resource request kind"}},
+    }};
+
+    const auto check_case = [&](std::wstring_view producer_message,
+                                const ExpectedServiceStatus& expected,
+                                const char* label,
+                                int line) {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::failed;
+        snapshot.task.last_error = std::wstring(producer_message);
+        check_resource_ui_text(
+            leonidaradio::settings::detail::resource_status_line(
+                UiLanguage::simplify_chinese, snapshot),
+            expected.simplified, label, "simplified", line);
+        check_resource_ui_text(
+            leonidaradio::settings::detail::resource_status_line(
+                UiLanguage::traditional_chinese, snapshot),
+            expected.traditional, label, "traditional", line);
+        check_resource_ui_text(
+            leonidaradio::settings::detail::resource_status_line(
+                UiLanguage::english, snapshot),
+            expected.english, label, "english", line);
+        snapshot.task.last_error.clear();
+        snapshot.status_message = std::wstring(producer_message);
+        check_resource_ui_text(
+            leonidaradio::settings::detail::resource_status_line(
+                UiLanguage::traditional_chinese, snapshot),
+            expected.traditional, label, "status.traditional", line);
+        check_resource_ui_text(
+            leonidaradio::settings::detail::resource_status_line(
+                UiLanguage::english, snapshot),
+            expected.english, label, "status.english", line);
+    };
+
+    int index = 0;
+    for (const auto& item : successes) {
+        check_case(item.producer, item.expected, "success", __LINE__ + index);
+        ++index;
+    }
+    index = 0;
+    for (const auto& item : stops_and_configuration) {
+        check_case(item.producer, item.expected, "stop_or_config", __LINE__ + index);
+        ++index;
+    }
+    index = 0;
+    for (const auto& item : known_errors) {
+        check_case(item.producer, item.expected, "known_error", __LINE__ + index);
+        ++index;
+    }
+
+    const std::array<std::pair<std::wstring, ExpectedServiceStatus>, 7> dynamic_cases{{
+        {L"目录路径必须是完整绝对路径，不能依赖 CWD。",
+            {L"目录路径必须是完整绝对路径，不能依赖 CWD。",
+                L"目錄路徑必須是完整絕對路徑，不能依賴 CWD。",
+                L"The directory path must be a complete absolute path and cannot depend on CWD."}},
+        {L"ZIP 路径必须是完整绝对路径，不能依赖 CWD。",
+            {L"ZIP 路径必须是完整绝对路径，不能依赖 CWD。",
+                L"ZIP 路徑必須是完整絕對路徑，不能依賴 CWD。",
+                L"The ZIP path must be a complete absolute path and cannot depend on CWD."}},
+        {L"语言包路径必须是完整绝对路径，不能依赖 CWD。",
+            {L"语言包路径必须是完整绝对路径，不能依赖 CWD。",
+                L"語言包路徑必須是完整絕對路徑，不能依賴 CWD。",
+                L"The language pack path must be a complete absolute path and cannot depend on CWD."}},
+        {L"no associated language pack matches locale zh-TW",
+            {L"no associated language pack matches locale zh-TW",
+                L"no associated language pack matches locale zh-TW",
+                L"no associated language pack matches locale zh-TW"}},
+        {L"ambiguous locale zh-TW: multiple associated directories; select by exact path",
+            {L"ambiguous locale zh-TW: multiple associated directories; select by exact path",
+                L"ambiguous locale zh-TW: multiple associated directories; select by exact path",
+                L"ambiguous locale zh-TW: multiple associated directories; select by exact path"}},
+        {L"pack.json is missing or invalid: C:\\mods\\broken\\pack.json",
+            {L"pack.json 缺失或无效: C:\\mods\\broken\\pack.json",
+                L"pack.json 缺失或無效: C:\\mods\\broken\\pack.json",
+                L"pack.json is missing or invalid: C:\\mods\\broken\\pack.json"}},
+        {L"official ZIP extraction failed: 0x80070005",
+            {L"官方 ZIP 解压失败: 0x80070005",
+                L"官方 ZIP 解壓縮失敗: 0x80070005",
+                L"official ZIP extraction failed: 0x80070005"}},
+    }};
+    index = 0;
+    for (const auto& [producer_message, expected] : dynamic_cases) {
+        check_case(producer_message, expected, "dynamic", __LINE__ + index);
+        ++index;
+    }
+
+    ResourceSnapshot coverage;
+    coverage.status_message = L"cues 12/12";
+    check_resource_ui_text(
+        leonidaradio::settings::detail::resource_status_line(
+            UiLanguage::english, coverage),
+        L"cues 12/12", "coverage", "english", __LINE__);
+}
+
 }  // namespace
 
 int main() {
@@ -1280,6 +1515,7 @@ int main() {
     test_resource_failure_retry_preserves_packs_and_guards_running();
     test_resource_page_keeps_unavailable_actions_closed();
     test_resource_page_ui_language_texts();
+    test_resource_status_localizes_runtime_service_messages();
     if (failures != 0) {
         return 1;
     }
