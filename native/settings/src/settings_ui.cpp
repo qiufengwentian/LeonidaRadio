@@ -1525,12 +1525,40 @@ bool create_settings_window(SettingsControl& control) {
     }
     resources->ui_layouts = std::make_unique<TextLayoutCache>(*control.font, 512);
     layout_rects(control);
+    HMODULE icon_module = nullptr;
+    const bool icon_module_found = GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&settings_ui_thread),
+        &icon_module) != FALSE &&
+        icon_module != nullptr;
+    const HICON module_icon = icon_module_found
+        ? static_cast<HICON>(LoadImageW(
+            icon_module,
+            MAKEINTRESOURCEW(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED))
+        : nullptr;
+    const HICON module_small_icon = icon_module_found
+        ? static_cast<HICON>(LoadImageW(
+            icon_module,
+            MAKEINTRESOURCEW(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED))
+        : nullptr;
     WNDCLASSEXW window_class{};
     window_class.cbSize = sizeof(window_class);
     window_class.lpfnWndProc = &window_proc;
     window_class.hInstance = GetModuleHandleW(nullptr);
     window_class.lpszClassName = kWindowClass;
-    window_class.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    window_class.hIcon = module_icon != nullptr
+        ? module_icon
+        : LoadIconW(nullptr, IDI_APPLICATION);
+    window_class.hIconSm = module_small_icon;
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (RegisterClassExW(&window_class) == 0 &&
         GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {

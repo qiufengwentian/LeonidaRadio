@@ -38,6 +38,7 @@ endif()
 
 add_library(LeonidaRadio SHARED
   src/asi_entry.cpp
+  native/settings/settings.rc
   src/runtime/hud_owner.cpp
   src/runtime/hud_presentation_coordinator.cpp
   src/runtime/language_resource_service.cpp
@@ -47,6 +48,9 @@ add_library(LeonidaRadio SHARED
   src/platform/hook_version.cpp
   src/platform/monotonic_clock.cpp
   src/runtime/plugin_runtime.cpp)
+# 资源脚本按仓库根解析相对路径，图标路径不依赖构建目录或 include 目录深度。
+set_source_files_properties(native/settings/settings.rc PROPERTIES
+  INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/CMakeLists.txt")
   add_subdirectory(native/hud)
 endif()
