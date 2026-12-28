@@ -155,14 +155,16 @@ struct ScenarioRoot {
         std::error_code error;
         root = fs::weakly_canonical(output_root(), error) /
                ("onboarding-" + name + "-" + std::to_string(GetCurrentProcessId()));
-        fs::remove_all(root, error);
-        fs::create_directories(root, error);
+        const fs::path io_root =
+            leonidaradio::resources::extended_path(root);
+        fs::remove_all(io_root, error);
+        fs::create_directories(io_root, error);
         root = fs::weakly_canonical(root, error);
     }
 
     ~ScenarioRoot() {
         std::error_code error;
-        fs::remove_all(root, error);
+        fs::remove_all(leonidaradio::resources::extended_path(root), error);
     }
 };
 
@@ -517,14 +519,16 @@ void test_stop_is_nonblocking_and_worker_joins_with_port_lifetime() {
     const fs::path resources = companion / "resources";
     for (int index = 0; index < 240; ++index) {
         fs::create_directories(
-            resources / ("scan-locale-" + std::to_string(index)));
+            leonidaradio::resources::extended_path(
+                resources / ("scan-locale-" + std::to_string(index))));
     }
     const fs::path digests = resources / "languages" / "snapshots";
     for (int index = 0; index < 160; ++index) {
         std::string digest(64, 'a');
         digest[0] = static_cast<char>('0' + (index % 10));
         digest[1] = static_cast<char>('a' + (index / 10) % 6);
-        fs::create_directories(digests / digest / "es-419");
+        fs::create_directories(leonidaradio::resources::extended_path(
+            digests / digest / "es-419"));
     }
 
     auto service = std::make_unique<LanguageResourceService>(
