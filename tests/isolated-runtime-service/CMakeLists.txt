@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded CACHE STRING "" FORCE)
 
 project(leonidaradio_language_resource_service_tests LANGUAGES C CXX)
 
@@ -18,7 +19,6 @@ set(LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT
     "含 .tmp 官方输入的主仓库根；自动识别主根与 .worktrees 布局，也可显式覆盖")
 get_filename_component(REPO_ROOT "${LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT}" ABSOLUTE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
 set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
 set(CMAKE_C_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
