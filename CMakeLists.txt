@@ -257,7 +257,9 @@ if(BUILD_TESTING)
       port-copy-pin-retain-failure
       slow-settings-stop
       timeline-runtime-port
-      start-failure-cleanup)
+      start-failure-cleanup
+      preferred-locale
+      resource-guidance-semantics)
     add_test(
       NAME "LeonidaRadio.Coordinator.${coordinator_scenario}"
       COMMAND "$<TARGET_FILE:leonidaradio_hud_presentation_coordinator_tests>"

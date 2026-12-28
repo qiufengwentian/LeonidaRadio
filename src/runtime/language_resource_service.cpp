@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -151,6 +152,8 @@ std::wstring import_error_detail(leonidaradio::resources::OfflinePackImportError
         case OfflinePackImportError::archive_failed: text = L"official ZIP extraction failed"; break;
         case OfflinePackImportError::invalid_manifest: text = L"pack.json is missing or invalid"; break;
         case OfflinePackImportError::metadata_mismatch: text = L"SQLite metadata disagrees with manifest"; break;
+        case OfflinePackImportError::version_mismatch:
+            text = L"subtitle revision is incompatible with the required version"; break;
         case OfflinePackImportError::catalog_rejected: text = L"language pack catalog rejected the snapshot"; break;
         case OfflinePackImportError::identity_unavailable:
             text = L"independent ExpectedIdentity is missing or mismatch"; break;
@@ -441,6 +444,10 @@ struct LanguageResourceService::Impl {
         std::wstring error;
     };
 
+    struct ObserverState {
+        std::function<void()> wake;
+    };
+
     LanguageResourceServiceOptions options;
     std::filesystem::path companion_directory;
     std::filesystem::path managed_resources_root;
@@ -448,9 +455,11 @@ struct LanguageResourceService::Impl {
     std::wstring configuration_error;
     std::mutex operation_mutex;
     mutable std::mutex state_mutex;
+    mutable std::mutex observer_mutex;
     std::atomic<bool> stopped{false};
     std::optional<resources::LanguagePackManager> manager;
     settings::ResourceSnapshot published;
+    std::weak_ptr<ObserverState> observer;
     std::thread discovery_worker;
 
     Impl(LanguageResourceServiceOptions input)
@@ -554,15 +563,68 @@ struct LanguageResourceService::Impl {
         settings::ResourceDiscoverySnapshot discovery,
         const std::wstring& status) {
         settings::ResourceSnapshot next = build_snapshot(status);
-        std::lock_guard guard(state_mutex);
-        preserve_previous_selection(next, published);
-        published.availability = next.availability;
-        published.packs = std::move(next.packs);
-        published.selected_locale = std::move(next.selected_locale);
-        published.status_message = next.status_message;
-        published.discovery = std::move(discovery);
-        published.discovery_completed = true;
-        published.guidance = guidance_snapshot();
+        {
+            std::lock_guard guard(state_mutex);
+            preserve_previous_selection(next, published);
+            published.availability = next.availability;
+            published.packs = std::move(next.packs);
+            published.selected_locale = std::move(next.selected_locale);
+            published.status_message = next.status_message;
+            published.discovery = std::move(discovery);
+            published.discovery_completed = true;
+            published.guidance = guidance_snapshot();
+        }
+    }
+
+    void notify_observer() noexcept {
+        try {
+            std::shared_ptr<ObserverState> registered;
+            {
+                std::lock_guard guard(observer_mutex);
+                registered = observer.lock();
+            }
+            if (registered != nullptr && registered->wake &&
+                !stopped.load(std::memory_order_acquire)) {
+                // observer 锁已释放；局部强引用保证回调存续到本次调用返回。
+                registered->wake();
+            }
+        } catch (...) {
+        }
+    }
+
+    [[nodiscard]] settings::ResourceObserverLease observe(
+        std::function<void()> wake,
+        hud::detail::PortModulePin module_pin) noexcept {
+        try {
+            if (!wake) {
+                return {};
+            }
+            const std::shared_ptr<ObserverState> state =
+                std::make_shared<ObserverState>(ObserverState{std::move(wake)});
+            {
+                std::lock_guard guard(observer_mutex);
+                if (stopped.load(std::memory_order_acquire)) {
+                    return {};
+                }
+                observer = state;
+            }
+
+            // 租约持有回调和模块 pin；service 只留弱引用，停止时无需等待回调。
+            settings::ResourceObserverLease lease(
+                std::move(module_pin), state);
+
+            bool completed = false;
+            {
+                std::lock_guard guard(state_mutex);
+                completed = published.discovery_completed;
+            }
+            if (completed && !stopped.load(std::memory_order_acquire)) {
+                notify_observer();
+            }
+            return lease;
+        } catch (...) {
+            return {};
+        }
     }
 
     void run_discovery() noexcept {
@@ -579,7 +641,7 @@ struct LanguageResourceService::Impl {
             if (stopped.load(std::memory_order_acquire)) {
                 return;
             }
-            std::lock_guard operation_guard(operation_mutex);
+            std::unique_lock operation_guard(operation_mutex);
             if (stopped.load(std::memory_order_acquire)) {
                 return;
             }
@@ -700,20 +762,13 @@ struct LanguageResourceService::Impl {
                 !preserve_current_selection &&
                 !hold_existing_state) {
                 const resources::ManagedPack* preferred = nullptr;
-                for (const auto& pack : view.packs) {
-                    if (!pack.selectable || pack.path.empty()) {
-                        continue;
-                    }
-                    if (!options.preferred_locale.empty() &&
-                        pack.locale == options.preferred_locale) {
-                        preferred = &pack;
-                        break;
-                    }
-                    if (preferred == nullptr ||
-                        pack.locale < preferred->locale ||
-                        (pack.locale == preferred->locale &&
-                         pack.path < preferred->path)) {
-                        preferred = &pack;
+                if (!options.preferred_locale.empty()) {
+                    for (const auto& pack : view.packs) {
+                        if (pack.selectable && !pack.path.empty() &&
+                            pack.locale == options.preferred_locale) {
+                            preferred = &pack;
+                            break;
+                        }
                     }
                 }
                 if (preferred != nullptr) {
@@ -740,11 +795,14 @@ struct LanguageResourceService::Impl {
             const std::wstring status =
                 discover_status_message(has_usable_library);
             merge_discovery_into_published(std::move(discovery), status);
+            operation_guard.unlock();
+            notify_observer();
         } catch (...) {
             settings::ResourceDiscoverySnapshot discovery;
             discovery.stage = settings::ResourceDiscoveryStage::failed;
             discovery.last_error = L"后台资源发现异常";
             merge_discovery_into_published(std::move(discovery), L"后台资源发现异常");
+            notify_observer();
         }
     }
 
@@ -1099,6 +1157,10 @@ struct LanguageResourceService::Impl {
 
     void request_stop() noexcept {
         stopped.store(true, std::memory_order_release);
+        {
+            std::lock_guard guard(observer_mutex);
+            observer.reset();
+        }
     }
 
     [[nodiscard]] bool is_stopped() const noexcept {
@@ -1130,6 +1192,21 @@ settings::ResourceServicePort LanguageResourceService::create_port(HMODULE modul
         implementation->submit(request);
     };
     port.snapshot = [implementation]() { return implementation->snapshot(); };
+    port.observe = [implementation, retained](
+                       std::function<void()> wake) noexcept
+        -> settings::ResourceObserverLease {
+        HMODULE observer_module = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(retained),
+                &observer_module) == FALSE ||
+            observer_module == nullptr) {
+            return {};
+        }
+        return implementation->observe(
+            std::move(wake),
+            hud::detail::PortModulePin(observer_module));
+    };
     return port;
 }
 

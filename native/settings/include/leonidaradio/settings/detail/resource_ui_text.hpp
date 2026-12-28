@@ -11,6 +11,7 @@ namespace leonidaradio::settings::detail {
 
 struct ResourceUiText {
     std::array<std::wstring_view, 4> actions;
+    std::array<std::wstring_view, 4> guidance_actions;
     std::wstring_view resources_nav;
     std::wstring_view resources_description;
     std::wstring_view processing;
@@ -24,6 +25,13 @@ struct ResourceUiText {
     std::wstring_view folder_dialog_title;
     std::wstring_view archive_dialog_title;
     std::wstring_view zip_filter_label;
+    std::wstring_view guidance_title;
+    std::wstring_view guidance_body;
+    std::wstring_view guidance_deferred_title;
+    std::wstring_view guidance_deferred_body;
+    std::wstring_view download_url_label;
+    std::wstring_view download_opened;
+    std::wstring_view download_failed;
 };
 
 struct ResourceStatusTranslation {
@@ -179,6 +187,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
     UiLanguage language) noexcept {
     constexpr ResourceUiText simplified{
         .actions = {L"选择目录", L"导入 ZIP", L"选择包", L"解除外部关联"},
+        .guidance_actions = {L"下载官方资源", L"选择目录", L"导入 ZIP", L"稍后设置"},
         .resources_nav = L"资源管理",
         .resources_description = L"查看已安装语言包，选择目录或导入离线 ZIP。",
         .processing = L"正在处理资源请求…",
@@ -192,9 +201,19 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .folder_dialog_title = L"选择语言包目录",
         .archive_dialog_title = L"导入离线语言包",
         .zip_filter_label = L"ZIP 压缩包 (*.zip)",
+        .guidance_title = L"未找到可用的语言包",
+        .guidance_body =
+            L"下载官方 v1.4.2 资源包，或选择已有目录、导入离线 ZIP。",
+        .guidance_deferred_title = L"本次会话已跳过资源设置",
+        .guidance_deferred_body =
+            L"重启后若仍缺少资源会再次引导；游戏可照常启动。",
+        .download_url_label = L"下载地址",
+        .download_opened = L"已打开下载页面。",
+        .download_failed = L"无法打开下载页面，请手动访问下方地址。",
     };
     constexpr ResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
+        .guidance_actions = {L"下載官方資源", L"選擇目錄", L"匯入 ZIP", L"稍後設定"},
         .resources_nav = L"資源管理",
         .resources_description = L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
         .processing = L"正在處理資源請求…",
@@ -208,9 +227,23 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .folder_dialog_title = L"選擇語言包目錄",
         .archive_dialog_title = L"匯入離線語言包",
         .zip_filter_label = L"ZIP 壓縮檔 (*.zip)",
+        .guidance_title = L"找不到可用的語言包",
+        .guidance_body =
+            L"下載官方 v1.4.2 資源包，或選擇既有目錄、匯入離線 ZIP。",
+        .guidance_deferred_title = L"本次工作階段已略過資源設定",
+        .guidance_deferred_body =
+            L"重新啟動後若仍缺少資源會再次引導；遊戲可照常啟動。",
+        .download_url_label = L"下載網址",
+        .download_opened = L"已開啟下載頁面。",
+        .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
     };
     constexpr ResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
+        .guidance_actions = {
+            L"Download official pack",
+            L"Select folder",
+            L"Import ZIP",
+            L"Set up later"},
         .resources_nav = L"Resources",
         .resources_description =
             L"Inspect installed language packs, choose a directory, or import an offline ZIP.",
@@ -228,6 +261,16 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .folder_dialog_title = L"Select language pack folder",
         .archive_dialog_title = L"Import offline language pack",
         .zip_filter_label = L"ZIP archives (*.zip)",
+        .guidance_title = L"No usable language pack found",
+        .guidance_body =
+            L"Download the official v1.4.2 pack, or choose an existing folder or import an offline ZIP.",
+        .guidance_deferred_title = L"Resource setup skipped for this session",
+        .guidance_deferred_body =
+            L"After a restart the guidance returns if resources are still missing; the game can start as usual.",
+        .download_url_label = L"Download page",
+        .download_opened = L"Opened the download page.",
+        .download_failed =
+            L"Could not open the download page. Open the address below manually.",
     };
     if (language == UiLanguage::english) {
         return english;
@@ -236,6 +279,43 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         return traditional;
     }
     return simplified;
+}
+
+// 引导卡片是否可见：先排除仍然有效的已选语言包；否则只服务明确报告
+// 缺库/失败时引导。失效占位可以留在 packs 中，不能再用 packs.empty 代替语义。
+[[nodiscard]] constexpr bool resource_guidance_card_visible(
+    const ResourceSnapshot& resources) noexcept {
+    bool has_usable_selection = false;
+    if (resources.selected_locale.has_value() &&
+        !resources.selected_locale->empty()) {
+        for (const ResourcePackSnapshot& pack : resources.packs) {
+            if (pack.selected && !pack.locale.empty() &&
+                !pack.path.empty() &&
+                pack.locale == *resources.selected_locale) {
+                has_usable_selection = true;
+                break;
+            }
+        }
+    }
+    if (has_usable_selection) {
+        return false;
+    }
+    if (resources.availability == ResourceServiceAvailability::failed) {
+        return true;
+    }
+    if (resources.availability != ResourceServiceAvailability::ready ||
+        !resources.discovery_completed) {
+        return false;
+    }
+    return resources.discovery.stage == ResourceDiscoveryStage::missing ||
+        resources.discovery.stage == ResourceDiscoveryStage::failed;
+}
+
+// 四项引导动作是否处于激活状态：本会话尚未选择“稍后设置”。
+[[nodiscard]] constexpr bool resource_guidance_active(
+    const ResourceSnapshot& resources,
+    bool deferred) noexcept {
+    return !deferred && resource_guidance_card_visible(resources);
 }
 
 [[nodiscard]] std::wstring resource_status_line(

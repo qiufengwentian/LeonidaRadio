@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -91,10 +92,65 @@ struct ResourceRequest {
     std::string locale;
 };
 
+// 一块已注册观察者的生命周期令牌。state 在 service 内仅被弱持有；
+// module_pin 必须比 state 晚销毁，确保 host 释放最后一块令牌时先销毁回调和
+// 跨模块控制块，再由 host 代码释放最后一个 loader 引用。
+struct ResourceObserverLease {
+    hud::detail::PortModulePin module_pin;
+    std::shared_ptr<void> state;
+
+    ResourceObserverLease() = default;
+    explicit ResourceObserverLease(std::shared_ptr<void> owned_state) noexcept
+        : state(std::move(owned_state)) {}
+    ResourceObserverLease(
+        hud::detail::PortModulePin retained_pin,
+        std::shared_ptr<void> owned_state) noexcept
+        : module_pin(std::move(retained_pin)),
+          state(std::move(owned_state)) {}
+    ResourceObserverLease(const ResourceObserverLease& other) {
+        if (!module_pin.retain_from(other.module_pin)) {
+            throw std::runtime_error("resource observer module pin retain failed");
+        }
+        state = other.state;
+    }
+    ResourceObserverLease(ResourceObserverLease&& other) noexcept
+        : module_pin(std::move(other.module_pin)),
+          state(std::move(other.state)) {}
+    ResourceObserverLease& operator=(const ResourceObserverLease& other) {
+        if (this != &other) {
+            ResourceObserverLease temp(other);
+            swap(temp);
+        }
+        return *this;
+    }
+    ResourceObserverLease& operator=(ResourceObserverLease&& other) noexcept {
+        if (this != &other) {
+            state.reset();
+            module_pin.release_handle();
+            module_pin = std::move(other.module_pin);
+            state = std::move(other.state);
+        }
+        return *this;
+    }
+    void swap(ResourceObserverLease& other) noexcept {
+        std::swap(module_pin.handle, other.module_pin.handle);
+        state.swap(other.state);
+    }
+    ~ResourceObserverLease() = default;
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return state != nullptr;
+    }
+};
+
+using ResourceObserverRegistration = std::function<
+    ResourceObserverLease(std::function<void()>)>;
+
 struct ResourceServicePort {
     hud::detail::PortModulePin module_pin;
     std::function<void(const ResourceRequest&)> submit;
     std::function<ResourceSnapshot()> snapshot;
+    ResourceObserverRegistration observe;
 
     ResourceServicePort() = default;
     ResourceServicePort(const ResourceServicePort& other) {
@@ -103,11 +159,13 @@ struct ResourceServicePort {
         }
         submit = other.submit;
         snapshot = other.snapshot;
+        observe = other.observe;
     }
     ResourceServicePort(ResourceServicePort&& other) noexcept
         : module_pin(std::move(other.module_pin)),
           submit(std::move(other.submit)),
-          snapshot(std::move(other.snapshot)) {}
+          snapshot(std::move(other.snapshot)),
+          observe(std::move(other.observe)) {}
     ResourceServicePort& operator=(const ResourceServicePort& other) {
         if (this != &other) {
             ResourceServicePort temp(other);
@@ -119,10 +177,12 @@ struct ResourceServicePort {
         if (this != &other) {
             submit = {};
             snapshot = {};
+            observe = {};
             module_pin.release_handle();
             module_pin = std::move(other.module_pin);
             submit = std::move(other.submit);
             snapshot = std::move(other.snapshot);
+            observe = std::move(other.observe);
         }
         return *this;
     }
@@ -130,8 +190,10 @@ struct ResourceServicePort {
         std::swap(module_pin.handle, other.module_pin.handle);
         submit.swap(other.submit);
         snapshot.swap(other.snapshot);
+        observe.swap(other.observe);
     }
     ~ResourceServicePort() {
+        observe = {};
         submit = {};
         snapshot = {};
         module_pin.release_handle();

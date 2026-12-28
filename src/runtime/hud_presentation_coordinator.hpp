@@ -8,8 +8,16 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace leonidaradio::runtime {
+
+// 把系统 locale 名（zh-Hans-CN、zh-TW、ko-KR…）映射到官方语言包 locale；
+// 映射不到时返回空字符串，服务不会按稳定顺序猜测无关语言包。
+[[nodiscard]] std::string preferred_locale_from_locale_name(
+    std::wstring_view locale_name) noexcept;
+// 字幕语言自动选择的系统偏好；取不到时返回空字符串。
+[[nodiscard]] std::string preferred_locale_from_system() noexcept;
 
 struct CoordinatorDiagnostics {
     bool running = false;

@@ -1,9 +1,12 @@
 #include "leonidaradio/settings/settings.hpp"
 
 #include "leonidaradio/settings/detail/runtime_control.hpp"
+#include "leonidaradio/settings/detail/resource_ui_text.hpp"
 
 #include "leonidaradio/hud/font.hpp"
 #include "leonidaradio/hud/layout.hpp"
+
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -281,6 +284,15 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.capture_active = control.capture_active;
     diag.state = control.state_snapshot;
     diag.resources = control.resource_snapshot_value;
+    diag.resource_guidance_deferred = control.resource_guidance_deferred;
+    diag.resource_guidance_visible =
+        detail::resource_guidance_card_visible(diag.resources);
+    diag.resource_guidance_active = detail::resource_guidance_active(
+        diag.resources,
+        control.resource_guidance_deferred);
+    diag.resource_guidance_status = control.resource_guidance_status;
+    diag.resource_guidance_status_error =
+        control.resource_guidance_status_error;
     if (control.shutting_down) {
         post_stop_message_locked(control);
     }
@@ -288,7 +300,7 @@ void publish_locked(SettingsControl& control) noexcept {
 
 void post_resource_update(SettingsControl& control) noexcept {
     const HWND window = control.window.load(std::memory_order_acquire);
-    if (window != nullptr) {
+    if (window != nullptr && IsWindowVisible(window)) {
         (void)PostMessageW(window, kMessageResourceUpdate, 0, 0);
     }
 }
@@ -330,6 +342,49 @@ struct ResourceWorkerContext {
     ResourceServicePort resource_port;
 };
 
+bool same_resource_pack(
+    const ResourcePackSnapshot& left,
+    const ResourcePackSnapshot& right) noexcept {
+    return left.locale == right.locale &&
+        left.version == right.version &&
+        left.path == right.path &&
+        left.size_bytes == right.size_bytes &&
+        left.updated_at == right.updated_at &&
+        left.coverage == right.coverage &&
+        left.external_readonly == right.external_readonly &&
+        left.selected == right.selected;
+}
+
+bool same_resource_payload(
+    const ResourceSnapshot& left,
+    const ResourceSnapshot& right) noexcept {
+    if (left.availability != right.availability ||
+        left.selected_locale != right.selected_locale ||
+        left.status_message != right.status_message ||
+        left.discovery_completed != right.discovery_completed ||
+        left.discovery.stage != right.discovery.stage ||
+        left.discovery.candidates_visited !=
+            right.discovery.candidates_visited ||
+        left.discovery.links_skipped != right.discovery.links_skipped ||
+        left.discovery.errors_ignored != right.discovery.errors_ignored ||
+        left.discovery.last_error != right.discovery.last_error ||
+        left.guidance.download_url != right.guidance.download_url ||
+        left.guidance.allow_select_directory !=
+            right.guidance.allow_select_directory ||
+        left.guidance.allow_offline_import !=
+            right.guidance.allow_offline_import ||
+        left.guidance.allow_later != right.guidance.allow_later ||
+        left.packs.size() != right.packs.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.packs.size(); ++index) {
+        if (!same_resource_pack(left.packs[index], right.packs[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 const wchar_t* resource_failure_message() noexcept {
     return L"资源服务请求失败，已保留当前选择。";
 }
@@ -339,90 +394,137 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
     ResourceServicePort& port = context.resource_port;
     for (;;) {
         ResourceRequest request;
+        bool user_request = false;
         {
             std::unique_lock lock(control.mutex);
             control.resource_changed.wait(lock, [&]() {
                 return control.resource_stopped ||
-                       control.resource_task_running;
+                       control.resource_task_running ||
+                       control.resource_refresh_pending;
             });
             if (control.resource_stopped) {
                 break;
             }
-            request = control.pending_resource_request;
-            control.pending_resource_request = {};
+            if (control.resource_task_running) {
+                user_request = true;
+                request = control.pending_resource_request;
+                control.pending_resource_request = {};
+            }
+            // 用户请求会在 submit 后读取最新 snapshot；后台唤醒只读取一次
+            // snapshot 并合并，不把发现通知伪装成一次用户资源操作。
+            control.resource_refresh_pending = false;
         }
 
         ResourceSnapshot result;
-        bool submitted = false;
+        bool snapshot_read = false;
         try {
-            if (port.submit && port.snapshot) {
-                port.submit(request);
+            if (port.snapshot) {
+                if (user_request && port.submit) {
+                    port.submit(request);
+                }
                 result = port.snapshot();
-                submitted = true;
+                snapshot_read = true;
             }
         } catch (...) {
-            submitted = false;
+            snapshot_read = false;
             result = {};
         }
-        const bool failed =
-            !submitted ||
-            result.availability != ResourceServiceAvailability::ready;
-        if (failed) {
-            result.availability = ResourceServiceAvailability::failed;
-            if (result.status_message.empty()) {
-                result.status_message = resource_failure_message();
-            }
-        }
 
-        bool stopped = false;
-        {
-            std::lock_guard lock(control.mutex);
-            stopped = control.resource_stopped;
-            ResourceTaskSnapshot task = control.resource_snapshot_value.task;
-            task.running = false;
-            task.completed_count += 1;
-            if (failed) {
-                task.failed_count += 1;
+        if (!user_request) {
+            bool stopped = false;
+            bool changed = false;
+            {
+                std::lock_guard lock(control.mutex);
+                stopped = control.resource_stopped;
+                if (!stopped) {
+                    const ResourceSnapshot previous =
+                        control.resource_snapshot_value;
+                    if (!snapshot_read) {
+                        result = previous;
+                        result.availability =
+                            ResourceServiceAvailability::failed;
+                        if (result.status_message.empty()) {
+                            result.status_message = resource_failure_message();
+                        }
+                    }
+                    result.task = previous.task;
+                    if (!same_resource_payload(previous, result)) {
+                        control.resource_snapshot_value = std::move(result);
+                        control.resource_update_pending = true;
+                        publish_locked(control);
+                        changed = true;
+                    }
+                }
             }
-            task.last_action = action_name(request.kind);
+            control.resource_changed.notify_all();
             if (stopped) {
-                if (failed) {
-                    task.last_error = result.status_message;
-                } else {
-                    task.last_error.clear();
-                }
-                control.resource_snapshot_value.task = std::move(task);
-                control.resource_task_running = false;
-                control.resource_update_pending = false;
-                publish_locked(control);
-            } else {
-                const ResourceSnapshot previous =
-                    control.resource_snapshot_value;
-                if (failed) {
-                    result.packs = previous.packs;
-                    result.selected_locale = previous.selected_locale;
-                    task.last_error = result.status_message;
-                } else {
-                    task.last_error.clear();
-                }
-                result.task = std::move(task);
-                control.resource_snapshot_value = std::move(result);
-                control.resource_task_running = false;
-                control.resource_update_pending = true;
-                publish_locked(control);
+                break;
             }
+            if (changed) {
+                post_resource_update(control);
+            }
+        } else {
+            const bool failed =
+                !snapshot_read ||
+                result.availability != ResourceServiceAvailability::ready;
+            if (failed) {
+                result.availability = ResourceServiceAvailability::failed;
+                if (result.status_message.empty()) {
+                    result.status_message = resource_failure_message();
+                }
+            }
+
+            bool stopped = false;
+            {
+                std::lock_guard lock(control.mutex);
+                stopped = control.resource_stopped;
+                ResourceTaskSnapshot task = control.resource_snapshot_value.task;
+                task.running = false;
+                task.completed_count += 1;
+                if (failed) {
+                    task.failed_count += 1;
+                }
+                task.last_action = action_name(request.kind);
+                if (stopped) {
+                    if (failed) {
+                        task.last_error = result.status_message;
+                    } else {
+                        task.last_error.clear();
+                    }
+                    control.resource_snapshot_value.task = std::move(task);
+                    control.resource_task_running = false;
+                    control.resource_update_pending = false;
+                    publish_locked(control);
+                } else {
+                    const ResourceSnapshot previous =
+                        control.resource_snapshot_value;
+                    if (failed) {
+                        result.packs = previous.packs;
+                        result.selected_locale = previous.selected_locale;
+                        task.last_error = result.status_message;
+                    } else {
+                        task.last_error.clear();
+                    }
+                    result.task = std::move(task);
+                    control.resource_snapshot_value = std::move(result);
+                    control.resource_task_running = false;
+                    control.resource_update_pending = true;
+                    publish_locked(control);
+                }
+            }
+            control.resource_changed.notify_all();
+            if (stopped) {
+                break;
+            }
+            post_resource_update(control);
         }
-        control.resource_changed.notify_all();
-        if (stopped) {
-            break;
-        }
-        post_resource_update(control);
     }
 
     {
         std::lock_guard lock(control.mutex);
         control.resource_worker_active = false;
         control.resource_update_pending = false;
+        control.resource_refresh_pending = false;
         control.resource_snapshot_value.task.running = false;
         if (control.resource_task_running) {
             control.resource_task_running = false;
@@ -485,11 +587,14 @@ bool try_request_resource(
 }
 
 void stop_resource_worker(SettingsControl& control) noexcept {
+    ResourceObserverLease released_observer;
     {
         std::lock_guard lock(control.mutex);
+        released_observer = std::move(control.resource_observer_lease);
         control.resource_stopped = true;
     }
     control.resource_changed.notify_all();
+    released_observer = {};
 }
 
 DWORD WINAPI resource_worker_entry(void* parameter) noexcept {
@@ -665,11 +770,46 @@ const wchar_t* unavailable_message() noexcept {
     return L"资源服务尚未接入，请在资源管理后续接线完成后使用。";
 }
 
+bool is_web_url(std::wstring_view url) noexcept {
+    constexpr std::wstring_view kHttpPrefix = L"http://";
+    constexpr std::wstring_view kHttpsPrefix = L"https://";
+    if (url.size() <= kHttpsPrefix.size()) {
+        return false;
+    }
+    const bool http = url.substr(0, kHttpPrefix.size()) == kHttpPrefix;
+    const bool https = url.substr(0, kHttpsPrefix.size()) == kHttpsPrefix;
+    if (!http && !https) {
+        return false;
+    }
+    // 只允许 http/https，避免把 file:// 或可执行路径交给系统打开。
+    for (const wchar_t character : url) {
+        if (character < 0x20 || character == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool open_system_url(const std::wstring& url) noexcept {
+    if (!is_web_url(url)) {
+        return false;
+    }
+    const HINSTANCE result = ShellExecuteW(
+        nullptr,
+        L"open",
+        url.c_str(),
+        nullptr,
+        nullptr,
+        SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(result) > 32;
+}
+
 }  // namespace detail
 
 using namespace leonidaradio::hud;
 
 detail::SettingsControl::~SettingsControl() {
+    resource_observer_lease = {};
     if (ui_thread != nullptr) {
         // 析构只在调用方已经证明 UI 线程退出后发生；安全关闭遗留句柄。
         CloseHandle(ui_thread);
@@ -707,6 +847,10 @@ bool SettingsController::start(
     try {
         control = std::make_shared<detail::SettingsControl>();
         control->options = options;
+        // 系统 URL 打开边界缺省时安装 ShellExecuteW 实现；测试可注入替身。
+        if (!control->options.open_url) {
+            control->options.open_url = &detail::open_system_url;
+        }
         control->diagnostics.load_status =
             load_settings_file(options.config_path, control->state_snapshot);
         control->state_snapshot = sanitize(control->state_snapshot);
@@ -726,6 +870,42 @@ bool SettingsController::start(
         control->diagnostics.hud_scene = detail::make_hud_scene(
             control->state_snapshot, options.font_path);
         if (options.resource_port.submit && options.resource_port.snapshot) {
+            if (options.resource_port.observe) {
+                const std::weak_ptr<detail::SettingsControl> weak_control =
+                    control;
+                try {
+                    control->resource_observer_lease =
+                        control->options.resource_port.observe(
+                        [weak_control]() noexcept {
+                            const std::shared_ptr<detail::SettingsControl>
+                                active = weak_control.lock();
+                            if (active == nullptr) {
+                                return;
+                            }
+                            bool notify = false;
+                            {
+                                std::lock_guard lock(active->mutex);
+                                if (!active->resource_stopped &&
+                                    !active->shutting_down) {
+                                    active->resource_refresh_pending = true;
+                                    active->resource_wake_generation += 1;
+                                    notify = true;
+                                }
+                            }
+                            if (notify) {
+                                active->resource_changed.notify_all();
+                            }
+                        });
+                } catch (...) {
+                    // 注入端口可以拒绝观察者；显式资源请求仍按既有路径工作。
+                }
+            }
+            std::uint64_t wake_baseline = 0;
+            {
+                std::lock_guard lock(control->mutex);
+                wake_baseline = control->resource_wake_generation;
+                control->resource_refresh_pending = false;
+            }
             try {
                 control->resource_snapshot_value =
                     control->options.resource_port.snapshot();
@@ -737,6 +917,12 @@ bool SettingsController::start(
                     L"资源快照读取失败。";
             }
             control->resource_snapshot_value.task.running = false;
+            {
+                std::lock_guard lock(control->mutex);
+                if (control->resource_wake_generation != wake_baseline) {
+                    control->resource_refresh_pending = true;
+                }
+            }
             auto worker_context =
                 std::make_unique<detail::ResourceWorkerContext>();
             worker_context->control = control;
@@ -752,6 +938,7 @@ bool SettingsController::start(
                 nullptr);
             if (worker_thread == nullptr) {
                 control->resource_worker_active = false;
+                detail::stop_resource_worker(*control);
                 return false;
             }
             worker_context.release();
@@ -1054,13 +1241,16 @@ void SettingsController::request_stop() noexcept {
     if (control_ == nullptr) {
         return;
     }
+    ResourceObserverLease released_observer;
     {
         std::lock_guard lock(control_->mutex);
+        released_observer = std::move(control_->resource_observer_lease);
         control_->shutting_down = true;
         control_->resource_stopped = true;
         detail::post_stop_message_locked(*control_);
     }
     control_->resource_changed.notify_all();
+    released_observer = {};
 }
 
 bool SettingsController::wait_until_exited(
@@ -1072,9 +1262,11 @@ bool SettingsController::wait_until_exited(
     if (!detail::wait_ui_thread(*control_, timeout_ms)) {
         return false;
     }
+    ResourceObserverLease released_observer;
     std::unique_ptr<HudOverlay> owned_overlay;
     {
         std::lock_guard lock(control_->mutex);
+        released_observer = std::move(control_->resource_observer_lease);
         control_->shutting_down = true;
         control_->resource_stopped = true;
         detail::post_stop_message_locked(*control_);
@@ -1084,6 +1276,7 @@ bool SettingsController::wait_until_exited(
         }
     }
     control_->resource_changed.notify_all();
+    released_observer = {};
     return detail::stop_owned_overlay(owned_overlay);
 }
 

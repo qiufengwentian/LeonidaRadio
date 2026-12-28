@@ -346,8 +346,12 @@ std::wstring format_size(std::uint64_t bytes) {
     return decimal2(bytes * 100u / kGib) + L" GB";
 }
 
-const wchar_t* resource_action_label(UiLanguage language, std::size_t index) noexcept {
-    return resource_ui_text(language).actions[index].data();
+const wchar_t* resource_action_label(
+    UiLanguage language,
+    std::size_t index,
+    bool guidance) noexcept {
+    const ResourceUiText text = resource_ui_text(language);
+    return (guidance ? text.guidance_actions[index] : text.actions[index]).data();
 }
 
 std::wstring pick_windows_path(HWND window, bool folder, UiLanguage language) {
@@ -884,9 +888,17 @@ void paint_window(HWND window) noexcept {
         } else if (active_page == SettingsPage::resources) {
             const ResourceSnapshot& resource_data = d.resources;
             const ResourceUiText text = resource_ui_text(language);
+            const bool guidance_card =
+                resource_guidance_card_visible(resource_data);
+            const bool guidance_active =
+                resource_guidance_active(resource_data, d.resource_guidance_deferred);
             const std::size_t total = resource_data.packs.size();
             const ResourceListWindow list_window =
                 resource_list_window(ui.resource_active_index, total);
+            // 绘制观测：记录这一帧真正写出的列表内容，供公开诊断核对
+            // 引导卡片是否与语言包行叠绘。
+            std::size_t rows_drawn = 0;
+            bool pagination_drawn = false;
             const std::wstring status =
                 resource_status_line(language, resource_data);
             draw_ui_text(ui, *resources.ui_layouts,
@@ -895,13 +907,34 @@ void paint_window(HWND window) noexcept {
                 resource_data.task.last_error.empty() ? 0xFF93C8C0u : 0xFFFF9B8Eu);
             for (std::size_t index = 0; index < 4; ++index) {
                 const bool available = resource_actions_available(resource_data);
-                const bool enabled = available &&
+                bool enabled = available &&
                     (index != 2 ||
                         (list_window.active_index < total)) &&
                     (index != 3 ||
                         (list_window.active_index < total &&
                             resource_data.packs[list_window.active_index].external_readonly));
-                const wchar_t* label = resource_action_label(language, index);
+                if (guidance_active) {
+                    // 缺失引导：下载官方资源 / 选择目录 / 导入 ZIP / 稍后设置。
+                    switch (index) {
+                        case 0:
+                            enabled = available &&
+                                is_web_url(resource_data.guidance.download_url);
+                            break;
+                        case 1:
+                            enabled = available &&
+                                resource_data.guidance.allow_select_directory;
+                            break;
+                        case 2:
+                            enabled = available &&
+                                resource_data.guidance.allow_offline_import;
+                            break;
+                        default:
+                            enabled = available &&
+                                resource_data.guidance.allow_later;
+                            break;
+                    }
+                }
+                const wchar_t* label = resource_action_label(language, index, guidance_active);
                 fill_round(target, brush, d.resource_action_rects[index],
                     enabled ? 0x10FFFFFFu : 0x06FFFFFFu, enabled ? 0.8 : 0.5, 6.0f);
                 stroke_round(target, brush, d.resource_action_rects[index],
@@ -916,55 +949,104 @@ void paint_window(HWND window) noexcept {
             const RECT& list = d.resource_list_rect;
             fill_round(target, brush, list, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, list, 0x16FFFFFFu, 10.0f);
-            if (list_window.visible == 0) {
+            if (guidance_card) {
+                const double card_width =
+                    static_cast<double>(list.right - list.left) - 28.0;
+                const std::wstring title = d.resource_guidance_deferred
+                    ? std::wstring(text.guidance_deferred_title)
+                    : std::wstring(text.guidance_title);
+                draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 13.0,
+                    list.left + 14.0, list.top + 30.0, 0xFF8CE5E8u);
+                const std::wstring body = d.resource_guidance_deferred
+                    ? std::wstring(text.guidance_deferred_body)
+                    : std::wstring(text.guidance_body);
+                draw_ui_text(ui, *resources.ui_layouts,
+                    fit_text(*resources.ui_layouts, body, 11.0, card_width).c_str(),
+                    11.0, list.left + 14.0, list.top + 54.0, 0xFFC2CDD4u);
+                if (!resource_data.guidance.download_url.empty()) {
+                    const std::wstring url_line =
+                        std::wstring(text.download_url_label) + L"  " +
+                        resource_data.guidance.download_url;
+                    draw_ui_text(ui, *resources.ui_layouts,
+                        fit_text(*resources.ui_layouts, url_line, 9.5, card_width).c_str(),
+                        9.5, list.left + 14.0, list.top + 78.0, 0xFF8D9BA4u);
+                }
+                if (!d.resource_guidance_status.empty()) {
+                    draw_ui_text(ui, *resources.ui_layouts,
+                        fit_text(*resources.ui_layouts, d.resource_guidance_status, 11.0, card_width).c_str(),
+                        11.0, list.left + 14.0, list.top + 104.0,
+                        d.resource_guidance_status_error
+                            ? 0xFFFF9B8Eu
+                            : 0xFF93C8C0u);
+                }
+            } else if (list_window.visible == 0) {
                 draw_ui_text(ui, *resources.ui_layouts,
                     text.empty_list.data(),
                     12.0, list.left + 14.0, list.top + 30.0, 0xFF8D9BA4u);
             }
-            const double text_width = static_cast<double>(list.right - list.left) - 28.0;
-            for (std::size_t row = 0; row < list_window.visible; ++row) {
-                const std::size_t index = list_window.first_row + row;
-                const ResourcePackSnapshot& pack = resource_data.packs[index];
-                const LONG top = list.top + static_cast<LONG>(row * kResourceRowHeight);
-                const RECT row_rect{list.left + 1, top, list.right - 1,
-                    top + static_cast<LONG>(kResourceRowHeight)};
-                if (index == list_window.active_index) {
-                    fill_round(target, brush, row_rect, 0x208CE5E8u, 0.35, 6.0f);
+            // 引导卡片独占列表区域：卡片可见时不能再画语言包行与分页指示，
+            // 否则失效占位行会压在引导正文与下载地址上。
+            if (!guidance_card) {
+                const double text_width =
+                    static_cast<double>(list.right - list.left) - 28.0;
+                for (std::size_t row = 0; row < list_window.visible; ++row) {
+                    const std::size_t index = list_window.first_row + row;
+                    const ResourcePackSnapshot& pack = resource_data.packs[index];
+                    const LONG top =
+                        list.top + static_cast<LONG>(row * kResourceRowHeight);
+                    const RECT row_rect{list.left + 1, top, list.right - 1,
+                        top + static_cast<LONG>(kResourceRowHeight)};
+                    if (index == list_window.active_index) {
+                        fill_round(target, brush, row_rect, 0x208CE5E8u, 0.35, 6.0f);
+                    }
+                    if (row > 0) {
+                        fill_round(target, brush,
+                            RECT{row_rect.left + 8, top, row_rect.right - 8, top + 1},
+                            0x14FFFFFFu, 1.0, 0.0f);
+                    }
+                    const std::wstring title = fit_text(*resources.ui_layouts,
+                        to_wide(pack.locale) + L"  ·  v" + to_wide(pack.version) +
+                            (pack.selected ? L"  [✓]" : L""),
+                        12.5, text_width);
+                    draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 12.5,
+                        list.left + 14.0, top + 20.0,
+                        pack.selected ? 0xFF8CE5E8u : 0xFFE1E8EDu);
+                    std::wstring meta_text = std::wstring(text.coverage_label) + L" " +
+                        pack.coverage + L"  ·  " + format_size(pack.size_bytes) +
+                        L"  ·  " + pack.updated_at;
+                    if (pack.external_readonly) {
+                        meta_text += L"  ·  " + std::wstring(text.external_readonly);
+                    }
+                    const std::wstring meta = fit_text(*resources.ui_layouts,
+                        meta_text,
+                        10.0, text_width);
+                    draw_ui_text(ui, *resources.ui_layouts, meta.c_str(), 10.0,
+                        list.left + 14.0, top + 38.0, 0xFF98A8B1u);
+                    const std::wstring path = fit_text(*resources.ui_layouts,
+                        pack.path, 9.0, text_width);
+                    draw_ui_text(ui, *resources.ui_layouts, path.c_str(), 9.0,
+                        list.left + 14.0, top + 52.0, 0xFF7E8C97u);
+                    ++rows_drawn;
                 }
-                if (row > 0) {
-                    fill_round(target, brush,
-                        RECT{row_rect.left + 8, top, row_rect.right - 8, top + 1},
-                        0x14FFFFFFu, 1.0, 0.0f);
+                if (total > kResourceVisibleRows) {
+                    const std::wstring page =
+                        std::to_wstring(list_window.first_row + 1) + L"–" +
+                        std::to_wstring(list_window.first_row + list_window.visible) +
+                        L" / " + std::to_wstring(total);
+                    draw_ui_right(ui, *resources.ui_layouts, page.c_str(), 9.0,
+                        list.right - 12.0, list.top + 18.0, 0xFF88B7BDu);
+                    pagination_drawn = true;
                 }
-                const std::wstring title = fit_text(*resources.ui_layouts,
-                    to_wide(pack.locale) + L"  ·  v" + to_wide(pack.version) +
-                        (pack.selected ? L"  [✓]" : L""),
-                    12.5, text_width);
-                draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 12.5,
-                    list.left + 14.0, top + 20.0,
-                    pack.selected ? 0xFF8CE5E8u : 0xFFE1E8EDu);
-                std::wstring meta_text = std::wstring(text.coverage_label) + L" " +
-                    pack.coverage + L"  ·  " + format_size(pack.size_bytes) +
-                    L"  ·  " + pack.updated_at;
-                if (pack.external_readonly) {
-                    meta_text += L"  ·  " + std::wstring(text.external_readonly);
-                }
-                const std::wstring meta = fit_text(*resources.ui_layouts,
-                    meta_text,
-                    10.0, text_width);
-                draw_ui_text(ui, *resources.ui_layouts, meta.c_str(), 10.0,
-                    list.left + 14.0, top + 38.0, 0xFF98A8B1u);
-                const std::wstring path = fit_text(*resources.ui_layouts,
-                    pack.path, 9.0, text_width);
-                draw_ui_text(ui, *resources.ui_layouts, path.c_str(), 9.0,
-                    list.left + 14.0, top + 52.0, 0xFF7E8C97u);
             }
-            if (total > kResourceVisibleRows) {
-                const std::wstring page = std::to_wstring(list_window.first_row + 1) + L"–" +
-                    std::to_wstring(list_window.first_row + list_window.visible) + L" / " +
-                    std::to_wstring(total);
-                draw_ui_right(ui, *resources.ui_layouts, page.c_str(), 9.0,
-                    list.right - 12.0, list.top + 18.0, 0xFF88B7BDu);
+            {
+                std::lock_guard lock(control->mutex);
+                control->diagnostics.resource_page_paint_count += 1;
+                if (guidance_card) {
+                    control->diagnostics.resource_list_guidance_paint_count += 1;
+                }
+                control->diagnostics.resource_list_rows_drawn = rows_drawn;
+                control->diagnostics.resource_list_pagination_drawn =
+                    pagination_drawn;
             }
         } else {
             card(kPanelY + 158.0, 116.0);
@@ -1035,6 +1117,37 @@ void drag_spacing(SettingsControl& control, LONG x) {
     apply_mutation(control,
         [percent](SettingsState& state) { state.han_spacing_percent = percent; },
         SettingsPage::appearance, std::nullopt, true);
+}
+
+std::wstring pick_resource_path(
+    SettingsControl& control,
+    bool folder,
+    UiLanguage language) {
+    bool previous_suppress_focus_loss = false;
+    {
+        std::lock_guard lock(control.mutex);
+        previous_suppress_focus_loss = control.suppress_focus_loss;
+        control.suppress_focus_loss = true;
+    }
+    struct FocusLossRestore {
+        SettingsControl& control;
+        bool previous;
+        ~FocusLossRestore() {
+            std::lock_guard lock(control.mutex);
+            control.suppress_focus_loss = previous;
+        }
+    } focus_loss_restore{control, previous_suppress_focus_loss};
+    std::function<std::wstring(bool folder)> test_pick_path;
+    {
+        std::lock_guard lock(ui_test_picker_mutex());
+        test_pick_path = ui_test_picker_handler();
+    }
+    return test_pick_path
+        ? test_pick_path(folder)
+        : pick_windows_path(
+            control.window.load(std::memory_order_acquire),
+            folder,
+            language);
 }
 
 void on_press(SettingsControl& control, LONG x, LONG y) {
@@ -1121,6 +1234,9 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             return;
         }
     } else if (d.page == SettingsPage::resources) {
+        const bool guidance_active = resource_guidance_active(
+            d.resources,
+            d.resource_guidance_deferred);
         for (std::size_t index = 0; index < 4; ++index) {
             if (!hit(d.resource_action_rects[index], x, y)) {
                 continue;
@@ -1129,32 +1245,65 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             if (!resource_actions_available(resources)) {
                 return;
             }
-            if (index == 0 || index == 1) {
-                bool previous_suppress_focus_loss = false;
+            if (guidance_active) {
+                const ResourceUiText text = resource_ui_text(d.state.ui_language);
+                if (index == 0) {
+                    // 下载官方资源：交给系统 URL 边界，失败时给出可见反馈。
+                    const std::wstring url = resources.guidance.download_url;
+                    bool opened = false;
+                    if (is_web_url(url) && control.options.open_url) {
+                        opened = control.options.open_url(url);
+                    }
+                    {
+                        std::lock_guard lock(control.mutex);
+                        control.resource_guidance_status = opened
+                            ? std::wstring(text.download_opened)
+                            : std::wstring(text.download_failed);
+                        control.resource_guidance_status_error = !opened;
+                        publish_locked(control);
+                    }
+                    const HWND ui_window =
+                        control.window.load(std::memory_order_acquire);
+                    if (ui_window != nullptr) {
+                        InvalidateRect(ui_window, nullptr, FALSE);
+                    }
+                    return;
+                }
+                if (index == 1 || index == 2) {
+                    const std::wstring path = pick_resource_path(
+                        control,
+                        index == 1,
+                        d.state.ui_language);
+                    if (path.empty()) {
+                        return;
+                    }
+                    const ResourceRequestKind kind = index == 1
+                        ? ResourceRequestKind::select_directory
+                        : ResourceRequestKind::import_archive;
+                    (void)try_request_resource(
+                        control, ResourceRequest{kind, path, ""});
+                    return;
+                }
+                // 稍后设置：只跳过本会话，重启后仍会再次引导。
                 {
                     std::lock_guard lock(control.mutex);
-                    previous_suppress_focus_loss = control.suppress_focus_loss;
-                    control.suppress_focus_loss = true;
+                    control.resource_guidance_deferred = true;
+                    control.resource_guidance_status.clear();
+                    control.resource_guidance_status_error = false;
+                    publish_locked(control);
                 }
-                struct FocusLossRestore {
-                    SettingsControl& control;
-                    bool previous;
-                    ~FocusLossRestore() {
-                        std::lock_guard lock(control.mutex);
-                        control.suppress_focus_loss = previous;
-                    }
-                } focus_loss_restore{control, previous_suppress_focus_loss};
-                std::function<std::wstring(bool folder)> test_pick_path;
-                {
-                    std::lock_guard lock(ui_test_picker_mutex());
-                    test_pick_path = ui_test_picker_handler();
+                const HWND ui_window =
+                    control.window.load(std::memory_order_acquire);
+                if (ui_window != nullptr) {
+                    InvalidateRect(ui_window, nullptr, FALSE);
                 }
-                const std::wstring path = test_pick_path
-                    ? test_pick_path(index == 0)
-                    : pick_windows_path(
-                        control.window.load(std::memory_order_acquire),
-                        index == 0,
-                        d.state.ui_language);
+                return;
+            }
+            if (index == 0 || index == 1) {
+                const std::wstring path = pick_resource_path(
+                    control,
+                    index == 0,
+                    d.state.ui_language);
                 if (path.empty()) {
                     return;
                 }
@@ -1183,7 +1332,9 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 control, ResourceRequest{kind, pack.path, pack.locale});
             return;
         }
-        if (hit(d.resource_list_rect, x, y) && !d.resources.packs.empty()) {
+        // 引导卡片覆盖列表区域时，列表不再可选：点击不能改写当前选中的语言包行。
+        if (!resource_guidance_card_visible(d.resources) &&
+            hit(d.resource_list_rect, x, y) && !d.resources.packs.empty()) {
             const ResourceListWindow list_window = resource_list_window(
                 ui_resources(control)->resource_active_index,
                 d.resources.packs.size());
@@ -1215,7 +1366,8 @@ void scroll_resource_page(SettingsControl& control, int direction) noexcept {
         diagnostic = control.diagnostics;
     }
     if (diagnostic.page != SettingsPage::resources ||
-        diagnostic.resources.packs.size() <= kResourceVisibleRows) {
+        diagnostic.resources.packs.size() <= kResourceVisibleRows ||
+        resource_guidance_card_visible(diagnostic.resources)) {
         return;
     }
     const ResourceListWindow list_window = resource_list_window(
@@ -1342,7 +1494,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     const bool local_focus = GetGUIThreadInfo(thread, &info) != FALSE &&
                         info.hwndActive == window && info.hwndFocus == window;
                     std::lock_guard lock(control->mutex);
-                    control->suppress_focus_loss = false;
                     control->focused = local_focus;
                     publish_locked(*control);
                 }
@@ -1387,7 +1538,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     control->resource_update_pending = false;
                 }
                 if (pending) {
-                    InvalidateRect(window, nullptr, FALSE);
+                    if (IsWindowVisible(window)) {
+                        InvalidateRect(window, nullptr, FALSE);
+                    }
                 }
                 return 0;
             }
