@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace leonidaradio::settings::detail {
 
@@ -43,6 +44,10 @@ struct SettingsControl {
     bool resource_update_pending = false;
     ResourceRequest pending_resource_request;
     ResourceSnapshot resource_snapshot_value;
+    // 资源缺失引导的会话内状态；只在内存中，不写入 settings.json。
+    bool resource_guidance_deferred = false;
+    std::wstring resource_guidance_status;
+    bool resource_guidance_status_error = false;
 
     SettingsOptions options;
     std::unique_ptr<leonidaradio::hud::MapleFont> font;
@@ -116,6 +121,9 @@ void post_stop_message_locked(SettingsControl& control) noexcept;
 void layout_rects(SettingsControl& control) noexcept;
 void configure_ui_test_picker(
     std::function<std::wstring(bool folder)> handler) noexcept;
+// 系统 URL 打开边界：只接受 http/https，失败时返回 false。
+[[nodiscard]] bool is_web_url(std::wstring_view url) noexcept;
+[[nodiscard]] bool open_system_url(const std::wstring& url) noexcept;
 
 bool create_settings_window(SettingsControl& control);
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept;

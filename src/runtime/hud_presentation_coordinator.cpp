@@ -6,7 +6,9 @@
 #include "leonidaradio/resources/subtitle_pack.hpp"
 
 #include <windows.h>
+#include <winnls.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +21,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace leonidaradio::runtime {
 
@@ -102,6 +105,147 @@ std::string wide_to_utf8(const std::wstring& value) noexcept {
     } catch (...) {
         return {};
     }
+}
+
+std::wstring lowercase_wide(std::wstring_view value) {
+    std::wstring result;
+    result.reserve(value.size());
+    for (const wchar_t character : value) {
+        result.push_back(static_cast<wchar_t>(
+            (character >= L'A' && character <= L'Z')
+                ? character - L'A' + L'a'
+                : character));
+    }
+    return result;
+}
+
+std::wstring uppercase_wide(std::wstring_view value) {
+    std::wstring result;
+    result.reserve(value.size());
+    for (const wchar_t character : value) {
+        result.push_back(static_cast<wchar_t>(
+            (character >= L'a' && character <= L'z')
+                ? character - L'a' + L'A'
+                : character));
+    }
+    return result;
+}
+
+std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
+    std::vector<std::wstring> tokens;
+    std::size_t start = 0;
+    while (start <= locale_name.size()) {
+        const std::size_t separator = locale_name.find(L'-', start);
+        const std::size_t end =
+            separator == std::wstring_view::npos ? locale_name.size() : separator;
+        if (end > start) {
+            tokens.emplace_back(locale_name.substr(start, end - start));
+        }
+        if (separator == std::wstring_view::npos) {
+            break;
+        }
+        start = separator + 1;
+    }
+    return tokens;
+}
+
+}  // namespace
+
+std::string preferred_locale_for_ui_language(
+    settings::UiLanguage language) noexcept {
+    switch (language) {
+        case settings::UiLanguage::simplify_chinese:
+            return "zh-Hans";
+        case settings::UiLanguage::traditional_chinese:
+            return "zh-Hant";
+        case settings::UiLanguage::english:
+            // 官方 v1.4.2 目录没有英文语言包，不虚构英文 locale。
+            return {};
+    }
+    return {};
+}
+
+std::string preferred_locale_from_locale_name(
+    std::wstring_view locale_name) noexcept {
+    if (locale_name.empty()) {
+        return {};
+    }
+    const std::vector<std::wstring> tokens = split_locale_name(locale_name);
+    if (tokens.empty()) {
+        return {};
+    }
+    const std::wstring language = lowercase_wide(tokens.front());
+    std::wstring script;
+    std::wstring region;
+    for (std::size_t index = 1; index < tokens.size(); ++index) {
+        const std::wstring token = tokens[index];
+        const bool alpha = !token.empty() &&
+            std::all_of(token.begin(), token.end(), [](wchar_t character) {
+                return (character >= L'a' && character <= L'z') ||
+                    (character >= L'A' && character <= L'Z');
+            });
+        if (alpha && token.size() == 4 && script.empty()) {
+            script = uppercase_wide(token);
+            continue;
+        }
+        if (alpha && token.size() == 2 && region.empty()) {
+            region = uppercase_wide(token);
+            continue;
+        }
+    }
+    if (language == L"zh") {
+        // script 与 region 都按全大写归一，判定必须使用同一形式，
+        // 否则显式 script 会被忽略（例如 zh-Hant-CN 会落到 zh-Hans）。
+        if (script == L"HANT") {
+            return "zh-Hant";
+        }
+        if (script == L"HANS") {
+            return "zh-Hans";
+        }
+        if (region == L"TW" || region == L"HK" || region == L"MO") {
+            return "zh-Hant";
+        }
+        return "zh-Hans";
+    }
+    if (language == L"ko") {
+        return "ko";
+    }
+    if (language == L"ru") {
+        return "ru";
+    }
+    return {};
+}
+
+std::string preferred_locale_from_system() noexcept {
+    wchar_t buffer[LOCALE_NAME_MAX_LENGTH]{};
+    const int length = GetUserDefaultLocaleName(
+        buffer,
+        static_cast<int>(LOCALE_NAME_MAX_LENGTH));
+    if (length <= 1) {
+        return {};
+    }
+    return preferred_locale_from_locale_name(
+        std::wstring_view(buffer, static_cast<std::size_t>(length - 1)));
+}
+
+namespace {
+
+// 生产首选 locale：先用实际已存设置，没有可用映射时退回系统用户 locale。
+std::string production_preferred_locale(
+    const std::filesystem::path& config_path) noexcept {
+    try {
+        settings::SettingsState state;
+        if (settings::load_settings_file(config_path, state) ==
+            settings::LoadStatus::loaded) {
+            const std::string locale =
+                preferred_locale_for_ui_language(state.ui_language);
+            if (!locale.empty()) {
+                return locale;
+            }
+        }
+    } catch (...) {
+    }
+    return preferred_locale_from_system();
 }
 
 std::string quoted_log_value(std::string_view value) {
@@ -639,6 +783,9 @@ struct HudPresentationCoordinator::Impl {
                     std::filesystem::path(companion);
                 resource_options.expected_by_resource =
                     supported_v142_expected_identities();
+                resource_options.preferred_locale =
+                    production_preferred_locale(
+                        std::filesystem::path(config));
                 service = std::make_shared<LanguageResourceService>(
                     std::move(resource_options));
             } catch (...) {

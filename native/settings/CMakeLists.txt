@@ -11,7 +11,7 @@ target_include_directories(leonidaradio_settings PUBLIC
 target_compile_features(leonidaradio_settings PUBLIC cxx_std_20)
 if(WIN32)
     target_link_libraries(leonidaradio_settings PUBLIC
-        leonidaradio_hud d2d1 dwrite dwmapi windowscodecs ole32)
+        leonidaradio_hud d2d1 dwrite dwmapi windowscodecs ole32 shell32)
     target_compile_definitions(leonidaradio_settings PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(leonidaradio_settings PRIVATE /W4 /WX /utf-8)

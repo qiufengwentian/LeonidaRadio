@@ -1421,6 +1421,44 @@ void test_start_failure_cleanup(const std::string& dll_argument) {
 
 }  // namespace
 
+// 生产首选 locale 必须来自实际已存设置或系统 locale，
+// 并且只映射到官方语言包真实使用的 locale，不虚构英文包。
+void test_preferred_locale_selection() {
+    using leonidaradio::runtime::preferred_locale_for_ui_language;
+    using leonidaradio::runtime::preferred_locale_from_locale_name;
+    using leonidaradio::runtime::preferred_locale_from_system;
+    using leonidaradio::settings::UiLanguage;
+
+    CHECK(preferred_locale_for_ui_language(UiLanguage::simplify_chinese) ==
+        "zh-Hans");
+    CHECK(preferred_locale_for_ui_language(UiLanguage::traditional_chinese) ==
+        "zh-Hant");
+    CHECK(preferred_locale_for_ui_language(UiLanguage::english).empty());
+
+    CHECK(preferred_locale_from_locale_name(L"zh-CN") == "zh-Hans");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hans-CN") == "zh-Hans");
+    // 显式 script 必须优先于地区段：这两条是与实现无关的固定字面。
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant-CN") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hans-TW") == "zh-Hans");
+    // 只给 script 的字面同样固定，避免把 script 判定藏进地区分支。
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hans") == "zh-Hans");
+    CHECK(preferred_locale_from_locale_name(L"zh-SG") == "zh-Hans");
+    CHECK(preferred_locale_from_locale_name(L"zh-TW") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant-HK") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant-MO") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"ko-KR") == "ko");
+    CHECK(preferred_locale_from_locale_name(L"ru-RU") == "ru");
+    CHECK(preferred_locale_from_locale_name(L"en-US").empty());
+    CHECK(preferred_locale_from_locale_name(L"").empty());
+
+    // 系统 locale 取不到或不在官方目录内时不得编造 locale。
+    const std::string system_locale = preferred_locale_from_system();
+    CHECK(system_locale.empty() || system_locale == "zh-Hans" ||
+        system_locale == "zh-Hant" || system_locale == "ko" ||
+        system_locale == "ru");
+}
+
 int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #ifdef _DEBUG
@@ -1466,6 +1504,8 @@ int main(int argc, char** argv) {
             test_timeline_runtime_port();
         } else if (scenario == "start-failure-cleanup") {
             test_start_failure_cleanup(dll_argument);
+        } else if (scenario == "preferred-locale") {
+            test_preferred_locale_selection();
         } else {
             std::cerr << "unknown scenario: " << scenario << "\n";
             return 2;

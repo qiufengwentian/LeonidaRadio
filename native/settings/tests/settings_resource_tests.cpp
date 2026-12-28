@@ -1,5 +1,7 @@
 #include "leonidaradio/settings/settings.hpp"
 
+#include "leonidaradio/settings/detail/runtime_control.hpp"
+
 #include <windows.h>
 
 #include <atomic>
@@ -101,6 +103,18 @@ struct CallbackLifetime {
         }
     }
 };
+
+// 系统 URL 边界只接受网页地址，避免把本地路径或脚本交给系统打开。
+void test_only_web_urls_are_opened() {
+    using leonidaradio::settings::detail::is_web_url;
+    CHECK(is_web_url(L"https://github.com/owner/repo/releases/tag/v1.4.2"));
+    CHECK(is_web_url(L"http://127.0.0.1:8080/pack.zip"));
+    CHECK(!is_web_url(L"file:///C:/Windows/System32/cmd.exe"));
+    CHECK(!is_web_url(L"cmd.exe /c dir"));
+    CHECK(!is_web_url(L"https://"));
+    CHECK(!is_web_url(L""));
+    CHECK(!is_web_url(L"https://example.com/\nmalicious"));
+}
 
 // 第一个纵切：未注入资源服务时，公共端口必须在诊断与快照中诚实报告不可用。
 void test_unconfigured_resource_service_reports_unavailable() {
@@ -530,6 +544,8 @@ void test_worker_module_pin_survives_controller_during_inflight_task() {
 
 int main() {
     std::fprintf(stderr, "RUN settings-resource\n");
+    std::fprintf(stderr, "STEP web-url\n");
+    test_only_web_urls_are_opened();
     std::fprintf(stderr, "STEP unconfigured\n");
     test_unconfigured_resource_service_reports_unavailable();
     std::fprintf(stderr, "STEP injected\n");

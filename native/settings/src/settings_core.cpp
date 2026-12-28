@@ -1,9 +1,12 @@
 #include "leonidaradio/settings/settings.hpp"
 
 #include "leonidaradio/settings/detail/runtime_control.hpp"
+#include "leonidaradio/settings/detail/resource_ui_text.hpp"
 
 #include "leonidaradio/hud/font.hpp"
 #include "leonidaradio/hud/layout.hpp"
+
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -281,6 +284,15 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.capture_active = control.capture_active;
     diag.state = control.state_snapshot;
     diag.resources = control.resource_snapshot_value;
+    diag.resource_guidance_deferred = control.resource_guidance_deferred;
+    diag.resource_guidance_visible =
+        detail::resource_guidance_card_visible(diag.resources);
+    diag.resource_guidance_active = detail::resource_guidance_active(
+        diag.resources,
+        control.resource_guidance_deferred);
+    diag.resource_guidance_status = control.resource_guidance_status;
+    diag.resource_guidance_status_error =
+        control.resource_guidance_status_error;
     if (control.shutting_down) {
         post_stop_message_locked(control);
     }
@@ -665,6 +677,40 @@ const wchar_t* unavailable_message() noexcept {
     return L"资源服务尚未接入，请在资源管理后续接线完成后使用。";
 }
 
+bool is_web_url(std::wstring_view url) noexcept {
+    constexpr std::wstring_view kHttpPrefix = L"http://";
+    constexpr std::wstring_view kHttpsPrefix = L"https://";
+    if (url.size() <= kHttpsPrefix.size()) {
+        return false;
+    }
+    const bool http = url.substr(0, kHttpPrefix.size()) == kHttpPrefix;
+    const bool https = url.substr(0, kHttpsPrefix.size()) == kHttpsPrefix;
+    if (!http && !https) {
+        return false;
+    }
+    // 只允许 http/https，避免把 file:// 或可执行路径交给系统打开。
+    for (const wchar_t character : url) {
+        if (character < 0x20 || character == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool open_system_url(const std::wstring& url) noexcept {
+    if (!is_web_url(url)) {
+        return false;
+    }
+    const HINSTANCE result = ShellExecuteW(
+        nullptr,
+        L"open",
+        url.c_str(),
+        nullptr,
+        nullptr,
+        SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(result) > 32;
+}
+
 }  // namespace detail
 
 using namespace leonidaradio::hud;
@@ -707,6 +753,10 @@ bool SettingsController::start(
     try {
         control = std::make_shared<detail::SettingsControl>();
         control->options = options;
+        // 系统 URL 打开边界缺省时安装 ShellExecuteW 实现；测试可注入替身。
+        if (!control->options.open_url) {
+            control->options.open_url = &detail::open_system_url;
+        }
         control->diagnostics.load_status =
             load_settings_file(options.config_path, control->state_snapshot);
         control->state_snapshot = sanitize(control->state_snapshot);

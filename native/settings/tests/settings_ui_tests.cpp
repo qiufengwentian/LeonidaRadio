@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -411,7 +413,7 @@ RECT rect_at(const SettingsDiagnostics& diag, int index) {
     return diag.resource_action_rects[static_cast<std::size_t>(index)];
 }
 
-BOOL CALLBACK find_own_settings_window(HWND window, LPARAM context) {
+BOOL CALLBACK find_first_own_settings_window(HWND window, LPARAM context) {
     DWORD process_id = 0;
     GetWindowThreadProcessId(window, &process_id);
     if (process_id != GetCurrentProcessId()) {
@@ -428,14 +430,135 @@ BOOL CALLBACK find_own_settings_window(HWND window, LPARAM context) {
 
 HWND own_settings_window() {
     HWND window = nullptr;
-    (void)EnumWindows(&find_own_settings_window, reinterpret_cast<LPARAM>(&window));
+    (void)EnumWindows(&find_first_own_settings_window, reinterpret_cast<LPARAM>(&window));
     return window;
+}
+
+// 公开 seam 可证伪诊断：同一进程内可能存在多个设置窗口，
+// 单看一个 HWND 无法区分“目标窗口已死”“窗口仍可见但控制器已关闭”
+// 与“拿到的是上一个控制器遗留的窗口”。这里一次性列出全部窗口、
+// 可见性、所属线程与前台窗口归属，用于把红日志收敛到具体成因。
+struct OwnWindowInfo {
+    HWND window = nullptr;
+    bool valid = false;
+    bool visible = false;
+    bool enabled = false;
+    DWORD thread_id = 0;
+    DWORD process_id = 0;
+};
+
+std::vector<OwnWindowInfo> own_settings_windows() {
+    struct Context {
+        DWORD process_id = 0;
+        std::vector<OwnWindowInfo> windows;
+    } context;
+    context.process_id = GetCurrentProcessId();
+    struct Enumerator {
+        static BOOL CALLBACK callback(HWND window, LPARAM parameter) {
+            auto* ctx = reinterpret_cast<Context*>(parameter);
+            DWORD process_id = 0;
+            GetWindowThreadProcessId(window, &process_id);
+            if (process_id != ctx->process_id) {
+                return TRUE;
+            }
+            wchar_t class_name[128]{};
+            if (GetClassNameW(window, class_name, 128) == 0 ||
+                std::wcscmp(
+                    class_name,
+                    leonidaradio::settings::detail::kWindowClass) != 0) {
+                return TRUE;
+            }
+            OwnWindowInfo info;
+            info.window = window;
+            info.valid = IsWindow(window) != FALSE;
+            info.visible = IsWindowVisible(window) != FALSE;
+            info.enabled = IsWindowEnabled(window) != FALSE;
+            info.thread_id = GetWindowThreadProcessId(window, &info.process_id);
+            ctx->windows.push_back(info);
+            return TRUE;
+        }
+    };
+    (void)EnumWindows(
+        &Enumerator::callback,
+        reinterpret_cast<LPARAM>(&context));
+    return context.windows;
+}
+
+void dump_window_state(
+    const char* stage,
+    HWND window,
+    const SettingsController* controller) {
+    if (controller != nullptr) {
+        const auto diag = controller->diagnostics();
+        std::fprintf(
+            stderr,
+            "DIAG stage=%s controller{open=%d focused=%d page=%d revision=%llu}\r\n",
+            stage,
+            diag.open ? 1 : 0,
+            diag.focused ? 1 : 0,
+            static_cast<int>(diag.page),
+            static_cast<unsigned long long>(diag.state_revision));
+    } else {
+        std::fprintf(stderr, "DIAG stage=%s controller=none\r\n", stage);
+    }
+    const auto windows = own_settings_windows();
+    std::fprintf(
+        stderr,
+        "DIAG stage=%s target=%p target_valid=%d target_visible=%d own_windows=%zu\r\n",
+        stage,
+        static_cast<void*>(window),
+        (window != nullptr && IsWindow(window) != FALSE) ? 1 : 0,
+        (window != nullptr && IsWindowVisible(window) != FALSE) ? 1 : 0,
+        windows.size());
+    for (const auto& info : windows) {
+        std::fprintf(
+            stderr,
+            "DIAG stage=%s own_window=%p valid=%d visible=%d enabled=%d tid=%lu\r\n",
+            stage,
+            static_cast<void*>(info.window),
+            info.valid ? 1 : 0,
+            info.visible ? 1 : 0,
+            info.enabled ? 1 : 0,
+            static_cast<unsigned long>(info.thread_id));
+    }
+    const HWND foreground = GetForegroundWindow();
+    DWORD foreground_process = 0;
+    GetWindowThreadProcessId(foreground, &foreground_process);
+    wchar_t foreground_class[128]{};
+    if (foreground != nullptr) {
+        (void)GetClassNameW(foreground, foreground_class, 128);
+    }
+    std::fprintf(
+        stderr,
+        "DIAG stage=%s foreground=%p foreground_pid=%lu foreground_class=%ls\r\n",
+        stage,
+        static_cast<void*>(foreground),
+        static_cast<unsigned long>(foreground_process),
+        foreground_class);
 }
 
 bool send_mouse_message(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     DWORD_PTR result = 0;
+    SetLastError(ERROR_SUCCESS);
     const LRESULT sent = SendMessageTimeoutW(
         window, message, wparam, lparam, SMTO_ABORTIFHUNG, 5000, &result);
+    if (sent == 0) {
+        // 分类证据：1400 表示窗口已失效，1460 表示超时/无响应。
+        const unsigned long last_error =
+            static_cast<unsigned long>(GetLastError());
+        std::fprintf(
+            stderr,
+            "DIAG send failed hwnd=%p message=%u last_error=%lu\r\n",
+            static_cast<void*>(window),
+            static_cast<unsigned>(message),
+            last_error);
+        dump_window_state(
+            last_error == ERROR_INVALID_WINDOW_HANDLE
+                ? "send-window-dead"
+                : "send-timeout",
+            window,
+            nullptr);
+    }
     CHECK(sent != 0);
     return sent != 0;
 }
@@ -1195,6 +1318,7 @@ void test_resource_page_keeps_unavailable_actions_closed() {
 
 struct ExpectedResourceUiText {
     std::array<std::wstring_view, 4> actions;
+    std::array<std::wstring_view, 4> guidance_actions;
     std::wstring_view resources_nav;
     std::wstring_view resources_description;
     std::wstring_view processing;
@@ -1208,6 +1332,13 @@ struct ExpectedResourceUiText {
     std::wstring_view folder_dialog_title;
     std::wstring_view archive_dialog_title;
     std::wstring_view zip_filter_label;
+    std::wstring_view guidance_title;
+    std::wstring_view guidance_body;
+    std::wstring_view guidance_deferred_title;
+    std::wstring_view guidance_deferred_body;
+    std::wstring_view download_url_label;
+    std::wstring_view download_opened;
+    std::wstring_view download_failed;
 };
 
 void check_resource_ui_text(
@@ -1227,9 +1358,291 @@ void check_resource_ui_text(
     }
 }
 
+// 资源缺失时的引导快照：服务可用、发现已结束、没有任何可用语言包。
+ResourceSnapshot missing_resource_snapshot() {
+    ResourceSnapshot snapshot;
+    snapshot.availability = ResourceServiceAvailability::ready;
+    snapshot.discovery_completed = true;
+    snapshot.discovery.stage = ResourceDiscoveryStage::missing;
+    snapshot.guidance.download_url =
+        L"https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.4.2";
+    snapshot.guidance.allow_select_directory = true;
+    snapshot.guidance.allow_offline_import = true;
+    snapshot.guidance.allow_later = true;
+    return snapshot;
+}
+
+// 阶段标记：一旦复现卡死，最后一条 DIAG 与公开诊断快照即可定位阶段。
+void dump_guidance_diagnostics(
+    const SettingsController& controller,
+    const char* stage) {
+    const auto diag = controller.diagnostics();
+    std::fprintf(
+        stderr,
+        "DIAG stage=%s revision=%llu visible=%d active=%d deferred=%d status=%ls\r\n",
+        stage,
+        static_cast<unsigned long long>(diag.state_revision),
+        diag.resource_guidance_visible ? 1 : 0,
+        diag.resource_guidance_active ? 1 : 0,
+        diag.resource_guidance_deferred ? 1 : 0,
+        diag.resource_guidance_status.c_str());
+}
+
+// 阶段标记：一旦复现卡死，最后一条 DIAG 与公开诊断快照即可定位阶段。
+void dump_guidance_diagnostics(
+    const SettingsController& controller,
+    HWND window,
+    const char* stage) {
+    dump_guidance_diagnostics(controller, stage);
+    dump_window_state(stage, window, &controller);
+}
+
+// 缺失引导提供下载官方资源、选择目录、导入 ZIP 与稍后设置四项；
+// 稍后设置只跳过本会话，重新启动后仍会再次引导。
+void test_resource_guidance_offers_download_and_later() {
+    std::mutex service_mutex;
+    std::vector<std::wstring> opened_urls;
+    std::vector<ResourceRequest> requests;
+    ResourceSnapshot snapshot = missing_resource_snapshot();
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-guidance");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return snapshot;
+    };
+    options.open_url = [&](const std::wstring& url) {
+        std::lock_guard lock(service_mutex);
+        opened_urls.push_back(url);
+        return true;
+    };
+    std::mutex picker_mutex;
+    std::vector<std::wstring> picked_paths = {L"C:\\custom\\packs", L"C:\\offline\\pack.zip"};
+    leonidaradio::settings::detail::configure_ui_test_picker(
+        [&](bool) -> std::wstring {
+            std::lock_guard lock(picker_mutex);
+            if (picked_paths.empty()) {
+                return {};
+            }
+            std::wstring path = picked_paths.front();
+            picked_paths.erase(picked_paths.begin());
+            return path;
+        });
+    struct PickerGuard {
+        ~PickerGuard() {
+            leonidaradio::settings::detail::configure_ui_test_picker({});
+        }
+    } picker_guard;
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 2500, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resource_guidance_visible && diag.resource_guidance_active &&
+            !diag.resource_guidance_deferred && diag.resources.packs.empty();
+    }));
+
+    // 下载官方资源：交给系统 URL 边界，地址必须来自资源服务的引导快照。
+    dump_guidance_diagnostics(*controller, window, "before-download-click");
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return opened_urls.size() == 1;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(opened_urls.front() == snapshot.guidance.download_url);
+    }
+
+    // 选择目录与导入 ZIP 沿用既有 picker 与资源服务请求。
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 1)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 1 &&
+            !controller->diagnostics().resources.task.running;
+    }));
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 2)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 2 &&
+            !controller->diagnostics().resources.task.running;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests[0].kind == ResourceRequestKind::select_directory);
+        CHECK(requests[0].request_path == L"C:\\custom\\packs");
+        CHECK(requests[1].kind == ResourceRequestKind::import_archive);
+        CHECK(requests[1].request_path == L"C:\\offline\\pack.zip");
+    }
+
+    // 稍后设置：只在本会话跳过引导。
+    dump_guidance_diagnostics(*controller, window, "before-later-click");
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 3)));
+    CHECK(wait_until(2000, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resource_guidance_deferred && !diag.resource_guidance_active;
+    }));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+
+    // 重新启动（新的控制器实例）后仍缺少资源，引导必须再次出现。
+    std::fprintf(stderr, "DIAG stage=restart-controller-start\r\n");
+    dump_guidance_diagnostics(*controller, window, "before-restart-controller");
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    if (!restarted) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return restarted->diagnostics().running; }));
+    const HWND restarted_window = own_settings_window();
+    open_settings_window(*restarted);
+    CHECK(restarted->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *restarted, restarted_window, SettingsPage::resources, 2500, [&]() {
+        const auto diag = restarted->diagnostics();
+        return diag.resource_guidance_visible && diag.resource_guidance_active &&
+            !diag.resource_guidance_deferred;
+    }));
+    restarted->request_stop();
+    CHECK(restarted->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 下载失败必须可见：打开失败或地址不是网页时给出明确反馈。
+void test_resource_guidance_download_failure_is_visible() {
+    std::mutex service_mutex;
+    std::vector<std::wstring> opened_urls;
+    ResourceSnapshot snapshot = missing_resource_snapshot();
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-guidance-failure");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [&](const ResourceRequest&) {};
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return snapshot;
+    };
+    options.open_url = [&](const std::wstring& url) {
+        std::lock_guard lock(service_mutex);
+        opened_urls.push_back(url);
+        return false;
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 2500, [&]() {
+        return controller->diagnostics().resource_guidance_active;
+    }));
+
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().resource_guidance_status_error;
+    }));
+    {
+        const auto diag = controller->diagnostics();
+        CHECK(diag.resource_guidance_status ==
+            std::wstring(leonidaradio::settings::detail::resource_ui_text(
+                UiLanguage::simplify_chinese).download_failed));
+    }
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(opened_urls.size() == 1);
+        CHECK(opened_urls.front() == snapshot.guidance.download_url);
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+
+    // 非网页地址必须被拒绝，不交给系统打开。
+    std::mutex refused_mutex;
+    std::vector<std::wstring> refused_urls;
+    ResourceSnapshot refused_snapshot = missing_resource_snapshot();
+    refused_snapshot.guidance.download_url =
+        L"file:///C:/Windows/System32/cmd.exe";
+    SettingsOptions refused_options;
+    refused_options.config_path = test_config(L"ui-resource-guidance-refused");
+    refused_options.font_path = font_path();
+    refused_options.register_hotkey = false;
+    refused_options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    refused_options.resource_port.submit = [&](const ResourceRequest&) {};
+    refused_options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(refused_mutex);
+        return refused_snapshot;
+    };
+    refused_options.open_url = [&](const std::wstring& url) {
+        std::lock_guard lock(refused_mutex);
+        refused_urls.push_back(url);
+        return true;
+    };
+    std::unique_ptr<SettingsController> refused_controller;
+    CHECK(SettingsController::start(refused_options, refused_controller));
+    if (!refused_controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() {
+        return refused_controller->diagnostics().running;
+    }));
+    const HWND refused_window = own_settings_window();
+    open_settings_window(*refused_controller);
+    CHECK(refused_controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *refused_controller, refused_window, SettingsPage::resources, 2500, [&]() {
+        return refused_controller->diagnostics().resource_guidance_active;
+    }));
+    CHECK(click_resource_action(
+        *refused_controller,
+        refused_window,
+        rect_at(refused_controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        return refused_controller->diagnostics().resource_guidance_status_error;
+    }));
+    {
+        std::lock_guard lock(refused_mutex);
+        CHECK(refused_urls.empty());
+    }
+    refused_controller->request_stop();
+    CHECK(refused_controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 void test_resource_page_ui_language_texts() {
     const ExpectedResourceUiText simplified{
         .actions = {L"选择目录", L"导入 ZIP", L"选择包", L"解除外部关联"},
+        .guidance_actions = {L"下载官方资源", L"选择目录", L"导入 ZIP", L"稍后设置"},
         .resources_nav = L"资源管理",
         .resources_description = L"查看已安装语言包，选择目录或导入离线 ZIP。",
         .processing = L"正在处理资源请求…",
@@ -1243,9 +1656,17 @@ void test_resource_page_ui_language_texts() {
         .folder_dialog_title = L"选择语言包目录",
         .archive_dialog_title = L"导入离线语言包",
         .zip_filter_label = L"ZIP 压缩包 (*.zip)",
+        .guidance_title = L"未找到可用的语言包",
+        .guidance_body = L"下载官方 v1.4.2 资源包，或选择已有目录、导入离线 ZIP。",
+        .guidance_deferred_title = L"本次会话已跳过资源设置",
+        .guidance_deferred_body = L"重启后若仍缺少资源会再次引导；游戏可照常启动。",
+        .download_url_label = L"下载地址",
+        .download_opened = L"已打开下载页面。",
+        .download_failed = L"无法打开下载页面，请手动访问下方地址。",
     };
     const ExpectedResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
+        .guidance_actions = {L"下載官方資源", L"選擇目錄", L"匯入 ZIP", L"稍後設定"},
         .resources_nav = L"資源管理",
         .resources_description = L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
         .processing = L"正在處理資源請求…",
@@ -1259,9 +1680,21 @@ void test_resource_page_ui_language_texts() {
         .folder_dialog_title = L"選擇語言包目錄",
         .archive_dialog_title = L"匯入離線語言包",
         .zip_filter_label = L"ZIP 壓縮檔 (*.zip)",
+        .guidance_title = L"找不到可用的語言包",
+        .guidance_body = L"下載官方 v1.4.2 資源包，或選擇既有目錄、匯入離線 ZIP。",
+        .guidance_deferred_title = L"本次工作階段已略過資源設定",
+        .guidance_deferred_body = L"重新啟動後若仍缺少資源會再次引導；遊戲可照常啟動。",
+        .download_url_label = L"下載網址",
+        .download_opened = L"已開啟下載頁面。",
+        .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
     };
     const ExpectedResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
+        .guidance_actions = {
+            L"Download official pack",
+            L"Select folder",
+            L"Import ZIP",
+            L"Set up later"},
         .resources_nav = L"Resources",
         .resources_description =
             L"Inspect installed language packs, choose a directory, or import an offline ZIP.",
@@ -1279,6 +1712,16 @@ void test_resource_page_ui_language_texts() {
         .folder_dialog_title = L"Select language pack folder",
         .archive_dialog_title = L"Import offline language pack",
         .zip_filter_label = L"ZIP archives (*.zip)",
+        .guidance_title = L"No usable language pack found",
+        .guidance_body =
+            L"Download the official v1.4.2 pack, or choose an existing folder or import an offline ZIP.",
+        .guidance_deferred_title = L"Resource setup skipped for this session",
+        .guidance_deferred_body =
+            L"After a restart the guidance returns if resources are still missing; the game can start as usual.",
+        .download_url_label = L"Download page",
+        .download_opened = L"Opened the download page.",
+        .download_failed =
+            L"Could not open the download page. Open the address below manually.",
     };
 
     const auto check_language = [&](UiLanguage language,
@@ -1289,6 +1732,12 @@ void test_resource_page_ui_language_texts() {
         for (std::size_t index = 0; index < actual.actions.size(); ++index) {
             check_resource_ui_text(
                 actual.actions[index], expected.actions[index], name, "action", __LINE__);
+            check_resource_ui_text(
+                actual.guidance_actions[index],
+                expected.guidance_actions[index],
+                name,
+                "guidance_action",
+                __LINE__);
         }
         check_resource_ui_text(actual.resources_nav, expected.resources_nav, name, "nav", __LINE__);
         check_resource_ui_text(
@@ -1331,6 +1780,48 @@ void test_resource_page_ui_language_texts() {
             expected.zip_filter_label,
             name,
             "zip_filter",
+            __LINE__);
+        check_resource_ui_text(
+            actual.guidance_title,
+            expected.guidance_title,
+            name,
+            "guidance_title",
+            __LINE__);
+        check_resource_ui_text(
+            actual.guidance_body,
+            expected.guidance_body,
+            name,
+            "guidance_body",
+            __LINE__);
+        check_resource_ui_text(
+            actual.guidance_deferred_title,
+            expected.guidance_deferred_title,
+            name,
+            "guidance_deferred_title",
+            __LINE__);
+        check_resource_ui_text(
+            actual.guidance_deferred_body,
+            expected.guidance_deferred_body,
+            name,
+            "guidance_deferred_body",
+            __LINE__);
+        check_resource_ui_text(
+            actual.download_url_label,
+            expected.download_url_label,
+            name,
+            "download_url_label",
+            __LINE__);
+        check_resource_ui_text(
+            actual.download_opened,
+            expected.download_opened,
+            name,
+            "download_opened",
+            __LINE__);
+        check_resource_ui_text(
+            actual.download_failed,
+            expected.download_failed,
+            name,
+            "download_failed",
             __LINE__);
     };
     check_language(UiLanguage::simplify_chinese, "simplified", simplified);
@@ -1661,6 +2152,9 @@ void test_settings_window_recovers_after_focus_loss_during_open() {
                 window, WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
             Sleep(2);
         }
+        // 失焦隐藏契约的判定前先固定证据：窗口是否仍存在、是否仍可见、
+        // 同进程是否残留其他设置窗口、前台窗口归属哪个进程。
+        dump_window_state("focus-loss-after-deactivate", window, &*controller);
         CHECK(!controller->diagnostics().open);
         CHECK(IsWindowVisible(window) == FALSE);
         (void)SendMessageW(window, WM_KILLFOCUS, 0, 0);
@@ -1782,20 +2276,38 @@ void test_resource_click_stops_when_window_cannot_be_restored() {
 }  // namespace
 
 int main() {
-    test_rejected_port_reports_saved_only();
-    test_save_failure_with_rejected_port_reports_both();
-    test_save_failure_with_applied_port_reports_session_only();
-    test_preview_first_baseline_uses_first_line_font_size();
-    test_owned_hud_start_failure_does_not_report_applied();
-    test_resource_page_rects_and_list_requests();
-    test_resource_list_pages_reach_every_pack_by_path();
-    test_resource_failure_retry_preserves_packs_and_guards_running();
-    test_resource_page_keeps_unavailable_actions_closed();
-    test_resource_page_ui_language_texts();
-    test_resource_status_localizes_runtime_service_messages();
-    test_settings_window_recovers_after_focus_loss_during_open();
-    test_close_publishes_open_false_only_after_window_hidden();
-    test_resource_click_stops_when_window_cannot_be_restored();
+    struct TestCase {
+        const char* name;
+        void (*run)();
+    };
+    const TestCase cases[] = {
+        {"rejected_port_reports_saved_only", test_rejected_port_reports_saved_only},
+        {"save_failure_rejected_port", test_save_failure_with_rejected_port_reports_both},
+        {"save_failure_applied_port", test_save_failure_with_applied_port_reports_session_only},
+        {"preview_first_baseline", test_preview_first_baseline_uses_first_line_font_size},
+        {"owned_hud_start_failure", test_owned_hud_start_failure_does_not_report_applied},
+        {"resource_page_rects", test_resource_page_rects_and_list_requests},
+        {"resource_list_pages", test_resource_list_pages_reach_every_pack_by_path},
+        {"resource_failure_retry", test_resource_failure_retry_preserves_packs_and_guards_running},
+        {"resource_page_unavailable_actions", test_resource_page_keeps_unavailable_actions_closed},
+        {"resource_guidance_download_and_later", test_resource_guidance_offers_download_and_later},
+        {"resource_guidance_download_failure", test_resource_guidance_download_failure_is_visible},
+        {"resource_page_ui_language", test_resource_page_ui_language_texts},
+        {"resource_status_localization", test_resource_status_localizes_runtime_service_messages},
+        {"focus_loss_recovery", test_settings_window_recovers_after_focus_loss_during_open},
+        {"close_publishes_after_hidden", test_close_publishes_open_false_only_after_window_hidden},
+        {"resource_click_window_restore", test_resource_click_stops_when_window_cannot_be_restored},
+    };
+    // 单场景筛选只缩小执行范围，不改变任何断言与超时；
+    // 用于把偶发红收敛到具体场景（例如失焦隐藏契约是否被前序场景污染）。
+    const char* filter = std::getenv("LEONIDARADIO_SETTINGS_UI_TEST");
+    for (const auto& test_case : cases) {
+        if (filter != nullptr && filter[0] != '\0' &&
+            std::strstr(test_case.name, filter) == nullptr) {
+            continue;
+        }
+        test_case.run();
+    }
     if (failures != 0) {
         return 1;
     }
