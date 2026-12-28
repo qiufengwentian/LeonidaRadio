@@ -80,6 +80,23 @@ bool prepare_scenario_directory(
     return !remove_error && !create_error;
 }
 
+bool prepare_inflight_scenario_directory(
+    std::filesystem::path& root,
+    std::filesystem::path& companion) {
+    if (!prepare_scenario_directory(root, companion)) {
+        return false;
+    }
+    const std::filesystem::path resources = companion / L"resources";
+    std::error_code error;
+    std::filesystem::create_directories(resources, error);
+    for (int index = 0; index < 256 && !error; ++index) {
+        std::filesystem::create_directory(
+            resources / std::to_string(index), error);
+    }
+    expect(!error, "bounded discovery candidate fixture is ready");
+    return !error;
+}
+
 bool fixture_dll_loaded(const std::wstring& dll_name) {
     return GetModuleHandleW(dll_name.c_str()) != nullptr;
 }
@@ -258,6 +275,27 @@ struct ObserverCallbackLifetime {
     }
 };
 
+struct InflightObserverCallbackLifetime {
+    HANDLE destructor_entered = nullptr;
+    HANDLE allow_destructor_return = nullptr;
+    std::wstring dll_name;
+    std::atomic<bool>* destroyed_while_loaded = nullptr;
+
+    ~InflightObserverCallbackLifetime() noexcept {
+        if (destroyed_while_loaded != nullptr) {
+            destroyed_while_loaded->store(
+                fixture_dll_loaded(dll_name),
+                std::memory_order_release);
+        }
+        if (destructor_entered != nullptr) {
+            SetEvent(destructor_entered);
+        }
+        if (allow_destructor_return != nullptr) {
+            WaitForSingleObject(allow_destructor_return, INFINITE);
+        }
+    }
+};
+
 bool wait_for_observer_wake(const std::atomic<int>& wake_count) {
     const ULONGLONG deadline = GetTickCount64() + 3000;
     while (wake_count.load(std::memory_order_acquire) == 0 &&
@@ -265,6 +303,155 @@ bool wait_for_observer_wake(const std::atomic<int>& wake_count) {
         Sleep(5);
     }
     return wake_count.load(std::memory_order_acquire) != 0;
+}
+
+template <typename Port>
+void exercise_inflight_observer_pin_lifecycle(
+    FixtureApi& api,
+    void* service,
+    const std::wstring& dll_name,
+    DWORD registration_thread_id) {
+    if constexpr (!HasResourceObserverLease<Port>) {
+        static_assert(
+            HasResourceObserverLease<Port>,
+            "inflight observer coverage requires ResourceServicePort::observe");
+    } else {
+        stage("inflight observer public lease assertions entered");
+        Port port;
+        const int created = api.create_port(service, &port);
+        expect(created == 0,
+               "DLL assembles the real port for inflight observer coverage");
+        if (created != 0) {
+            return;
+        }
+
+        HANDLE callback_entered =
+            CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE allow_callback_return =
+            CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE callback_destructor_entered =
+            CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE allow_callback_destructor_return =
+            CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        expect(callback_entered != nullptr &&
+                   allow_callback_return != nullptr &&
+                   callback_destructor_entered != nullptr &&
+                   allow_callback_destructor_return != nullptr,
+               "inflight observer synchronization events are created");
+        if (callback_entered == nullptr ||
+            allow_callback_return == nullptr ||
+            callback_destructor_entered == nullptr ||
+            allow_callback_destructor_return == nullptr) {
+            return;
+        }
+
+        std::atomic<bool> called_on_registration_thread{false};
+        std::atomic<bool> loaded_before_callback_return{false};
+        std::atomic<bool> destroyed_while_dll_loaded{false};
+        auto lifetime = std::make_shared<InflightObserverCallbackLifetime>();
+        lifetime->destructor_entered = callback_destructor_entered;
+        lifetime->allow_destructor_return =
+            allow_callback_destructor_return;
+        lifetime->dll_name = dll_name;
+        lifetime->destroyed_while_loaded = &destroyed_while_dll_loaded;
+        std::function<void()> wake =
+            [lifetime,
+             callback_entered,
+             allow_callback_return,
+             &called_on_registration_thread,
+             &loaded_before_callback_return,
+             registration_thread_id]() noexcept {
+                if (GetCurrentThreadId() == registration_thread_id) {
+                    called_on_registration_thread.store(
+                        true, std::memory_order_release);
+                    return;
+                }
+                SetEvent(callback_entered);
+                WaitForSingleObject(allow_callback_return, INFINITE);
+                loaded_before_callback_return.store(
+                    fixture_dll_loaded(lifetime->dll_name),
+                    std::memory_order_release);
+            };
+        lifetime.reset();
+
+        using Lease = decltype(std::declval<Port&>().observe(
+            std::declval<std::function<void()>>()));
+        auto lease = std::make_unique<Lease>(
+            port.observe(std::move(wake)));
+        expect(static_cast<bool>(*lease),
+               "real service returns a lease for inflight observer coverage");
+        if (called_on_registration_thread.load(std::memory_order_acquire)) {
+            expect(false,
+                   "fixture defers discovery until observer registration completes");
+            SetEvent(allow_callback_destructor_return);
+            lease.reset();
+            port = {};
+            FreeLibrary(api.module);
+            CloseHandle(callback_entered);
+            CloseHandle(allow_callback_return);
+            CloseHandle(callback_destructor_entered);
+            CloseHandle(allow_callback_destructor_return);
+            return;
+        }
+        expect(WaitForSingleObject(callback_entered, 5000) == WAIT_OBJECT_0,
+               "background discovery enters the blocking observer callback");
+
+        expect(FreeLibrary(api.module) != FALSE,
+               "initial load reference releases while observer callback is in flight");
+        expect(fixture_dll_loaded(dll_name),
+               "port and lease pins cover the observer before their release");
+
+        port = {};
+        *lease = {};
+
+        const bool loaded_after_last_release =
+            fixture_dll_loaded(dll_name);
+        expect(loaded_after_last_release,
+               "in-flight observer retains a loader reference after the last port and lease die");
+        if (!loaded_after_last_release) {
+            // 回调仍在 DLL 调用栈中。不唤回回调，也不把控制权返回到已卸载映像。
+            std::cerr
+                << "FAIL: in-flight observer module reference ended before callback return\n";
+            std::cerr.flush();
+            ExitProcess(1);
+        }
+
+        SetEvent(allow_callback_return);
+        expect(WaitForSingleObject(callback_destructor_entered, 5000) ==
+                   WAIT_OBJECT_0,
+               "observer callback and its shared state destruct after return");
+        expect(loaded_before_callback_return.load(
+                   std::memory_order_acquire),
+               "fixture DLL remains mapped at the observer callback return point");
+        expect(destroyed_while_dll_loaded.load(
+                   std::memory_order_acquire),
+               "observer callback is destroyed while the fixture DLL remains mapped");
+
+        // 控制块析构仍阻塞在 DLL 调用栈内。此处只加清场引用，不掩盖前面的红断言。
+        HMODULE cleanup_pin = nullptr;
+        const bool cleanup_retained =
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(api.module),
+                &cleanup_pin) != FALSE &&
+            cleanup_pin != nullptr;
+        expect(cleanup_retained,
+               "host retains a cleanup-only module reference after lifecycle checks");
+        SetEvent(allow_callback_destructor_return);
+
+        if (cleanup_retained) {
+            api.destroy_service(service);
+            expect(FreeLibrary(cleanup_pin) != FALSE,
+                   "cleanup-only module reference releases on the host");
+            expect(!fixture_dll_loaded(dll_name),
+                   "DLL unmaps after callback completion and service cleanup");
+        }
+
+        CloseHandle(callback_entered);
+        CloseHandle(allow_callback_return);
+        CloseHandle(callback_destructor_entered);
+        CloseHandle(allow_callback_destructor_return);
+    }
 }
 
 template <typename Port>
@@ -424,11 +611,75 @@ void run_observer_module_pin_lifecycle() {
     stage("observer lifetime coverage complete");
 }
 
+void run_inflight_observer_module_pin_lifecycle() {
+    stage("resolve fixture DLL path for inflight observer lifetime coverage");
+    const std::filesystem::path source_dll_path = fixture_dll_path();
+    if (source_dll_path.empty() ||
+        !std::filesystem::is_regular_file(source_dll_path)) {
+        expect(false, "inflight observer fixture DLL exists");
+        return;
+    }
+
+    std::filesystem::path scenario_root;
+    std::filesystem::path companion;
+    if (!prepare_inflight_scenario_directory(scenario_root, companion)) {
+        return;
+    }
+    const std::filesystem::path dll_path =
+        scenario_root / source_dll_path.filename();
+    std::error_code copy_error;
+    const bool copied = std::filesystem::copy_file(
+        source_dll_path,
+        dll_path,
+        std::filesystem::copy_options::overwrite_existing,
+        copy_error);
+    expect(copied && !copy_error,
+           "inflight observer fixture DLL copy is ready: " +
+               dll_path.string());
+    if (!copied || copy_error) {
+        return;
+    }
+    const std::wstring dll_name = dll_path.filename().wstring();
+
+    FixtureApi api;
+    api.module = LoadLibraryW(dll_path.wstring().c_str());
+    expect(api.module != nullptr, "inflight observer fixture DLL loads");
+    if (api.module == nullptr || !resolve_exports(api)) {
+        if (api.module != nullptr) {
+            FreeLibrary(api.module);
+        }
+        return;
+    }
+
+    void* service = api.create_service(companion.c_str());
+    expect(service != nullptr,
+           "real service starts with discovery deferred for inflight coverage");
+    if (service == nullptr) {
+        FreeLibrary(api.module);
+        return;
+    }
+
+    exercise_inflight_observer_pin_lifecycle<ResourceServicePort>(
+        api,
+        service,
+        dll_name,
+        GetCurrentThreadId());
+
+    if (!fixture_dll_loaded(dll_name)) {
+        std::error_code remove_error;
+        const bool removed = std::filesystem::remove(dll_path, remove_error);
+        expect(removed && !remove_error,
+               "inflight observer fixture DLL file is deletable after unload");
+    }
+    stage("inflight observer lifetime coverage complete");
+}
+
 }  // namespace
 
 int main() {
     run_module_pin_lifecycle();
     run_observer_module_pin_lifecycle();
+    run_inflight_observer_module_pin_lifecycle();
     if (failures != 0) {
         std::cerr << "FAILED " << failures << " checks\n";
         return 1;
