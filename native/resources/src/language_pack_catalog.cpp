@@ -2,6 +2,8 @@
 
 #include "json.hpp"
 
+#include "leonidaradio/resources/windows_path.hpp"
+
 #include <chrono>
 #include <ctime>
 #include <algorithm>
@@ -27,7 +29,7 @@ namespace leonidaradio::resources {
 namespace {
 
 bool read_text_file(const std::filesystem::path& path, std::string& out) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(extended_path(path), std::ios::binary);
     if (!stream) {
         return false;
     }
@@ -46,7 +48,7 @@ bool parse_pack_manifest(
     std::string& subtitle_revision,
     std::string& updated_at) {
     const std::filesystem::path manifest_path = directory / "pack.json";
-    if (!std::filesystem::exists(manifest_path)) {
+    if (!std::filesystem::exists(extended_path(manifest_path))) {
         return false;
     }
     std::string text;
@@ -88,29 +90,6 @@ std::string timestamp_of(const std::filesystem::file_time_type& time) {
     return formatted.str();
 }
 
-std::string path_to_utf8(const std::filesystem::path& path) {
-#ifdef _WIN32
-    const std::wstring wide = path.wstring();
-    if (wide.empty()) {
-        return {};
-    }
-    const int size = WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
-        nullptr, 0, nullptr, nullptr);
-    if (size <= 0) {
-        return {};
-    }
-    std::string result(static_cast<std::size_t>(size), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
-        result.data(), size, nullptr, nullptr);
-    return result;
-#else
-    const std::u8string utf8 = path.u8string();
-    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-#endif
-}
-
 struct ResourceCoverage {
     std::uint64_t total_cues = 0;
     std::uint64_t translated_cues = 0;
@@ -145,7 +124,7 @@ std::string read_meta_value(sqlite3* database, const char* key) {
 
 std::optional<ResourceMetadata> read_pack_metadata(
     const std::filesystem::path& path) {
-    const std::string utf8_path = path_to_utf8(std::filesystem::absolute(path));
+    const std::string utf8_path = extended_path_utf8(path);
     if (utf8_path.empty()) {
         return std::nullopt;
     }
@@ -170,7 +149,7 @@ std::optional<ResourceMetadata> read_pack_metadata(
 }
 
 std::optional<ResourceCoverage> read_coverage(const std::filesystem::path& path) {
-    const std::string utf8_path = path_to_utf8(std::filesystem::absolute(path));
+    const std::string utf8_path = extended_path_utf8(path);
     if (utf8_path.empty()) {
         return std::nullopt;
     }
@@ -215,7 +194,8 @@ LanguagePackStatus list_language_pack_directory(
     const std::map<std::string, ExpectedIdentity>& expected_by_resource,
     LanguagePackCatalog& out) {
     std::error_code probe_error;
-    if (!std::filesystem::is_directory(directory, probe_error) || probe_error) {
+    if (!std::filesystem::is_directory(extended_path(directory), probe_error) ||
+        probe_error) {
         out.rejected_paths.push_back(directory.generic_string());
         return LanguagePackStatus::rejected;
     }
@@ -234,7 +214,8 @@ LanguagePackStatus list_language_pack_directory(
     std::string locale;
     std::string subtitle_revision;
     std::string manifest_updated_at;
-    const bool manifest_present = std::filesystem::exists(directory / "pack.json");
+    const bool manifest_present =
+        std::filesystem::exists(extended_path(directory / "pack.json"));
     const bool manifest_ok =
         manifest_present &&
         parse_pack_manifest(directory, locale, subtitle_revision,
@@ -256,36 +237,40 @@ LanguagePackStatus list_language_pack_directory(
     bool has_legacy_updated_at = false;
     std::filesystem::file_time_type latest_resource_time{};
     bool has_resource_time = false;
-    for (const auto& item : std::filesystem::directory_iterator(directory)) {
+    std::error_code iteration_error;
+    std::filesystem::directory_iterator iterator(extended_path(directory),
+                                                iteration_error);
+    const std::filesystem::directory_iterator end;
+    const auto collect_resource = [&](const std::filesystem::directory_entry& item) {
         std::error_code item_error;
         if (!item.is_regular_file(item_error) || item_error) {
-            continue;
+            return;
         }
         if (item.path().extension() != ".sqlite") {
-            continue;
+            return;
         }
         ++sqlite_files;
         const std::string resource_id = item.path().stem().generic_string();
         if (!seen_resources.insert(resource_id).second) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
         const auto expected = expected_by_resource.find(resource_id);
         if (expected == expected_by_resource.end()) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
         std::optional<SubtitlePack> pack;
         if (SubtitlePack::open(item.path(), expected->second, pack) !=
             ResourceError::none) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
         const std::optional<ResourceMetadata> metadata =
             read_pack_metadata(item.path());
         if (!metadata.has_value()) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
         aggregated_locales.insert(metadata->language);
         aggregated_revisions.insert(metadata->subtitle_revision);
@@ -299,19 +284,19 @@ LanguagePackStatus list_language_pack_directory(
             (metadata->language != entry.locale ||
              metadata->subtitle_revision != entry.subtitle_revision)) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
 
         LanguagePackResource resource;
         resource.resource_id = expected->second.resource_id;
         resource.audio_revision = expected->second.audio_revision;
-        resource.path = item.path();
+        resource.path = plain_path(item.path());
         std::error_code file_error;
         resource.size_bytes =
             std::filesystem::file_size(item.path(), file_error);
         if (file_error) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
         const auto resource_time =
             std::filesystem::last_write_time(item.path(), file_error);
@@ -325,7 +310,7 @@ LanguagePackStatus list_language_pack_directory(
         const std::optional<ResourceCoverage> coverage = read_coverage(item.path());
         if (!coverage.has_value()) {
             entry.rejected_resources.push_back(resource_id);
-            continue;
+            return;
         }
         resource.total_cues = coverage->total_cues;
         resource.translated_cues = coverage->translated_cues;
@@ -334,6 +319,14 @@ LanguagePackStatus list_language_pack_directory(
         entry.translated_cues += coverage->translated_cues;
         entry.untranslated_cues += coverage->untranslated_cues;
         entry.resources.push_back(std::move(resource));
+    };
+    while (!iteration_error && iterator != end) {
+        collect_resource(*iterator);
+        iterator.increment(iteration_error);
+    }
+    if (iteration_error) {
+        out.rejected_paths.push_back(directory_key);
+        return LanguagePackStatus::rejected;
     }
 
     if (manifest_ok) {

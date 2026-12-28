@@ -3,6 +3,8 @@
 #include "leonidaradio/resources/offline_archive.hpp"
 #include "json.hpp"
 
+#include "leonidaradio/resources/windows_path.hpp"
+
 #include <Windows.h>
 
 #include <bcrypt.h>
@@ -145,7 +147,7 @@ std::string path_to_utf8(const std::filesystem::path& path) {
 }
 
 bool read_text_file(const std::filesystem::path& path, std::string& out) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(extended_path(path), std::ios::binary);
     if (!stream) {
         return false;
     }
@@ -193,7 +195,7 @@ struct DatabaseMetadata {
 
 bool read_database_metadata(const std::filesystem::path& path, DatabaseMetadata& out) {
     out.values.clear();
-    const std::string utf8_path = path_to_utf8(std::filesystem::absolute(path));
+    const std::string utf8_path = extended_path_utf8(path);
     if (utf8_path.empty()) {
         return false;
     }
@@ -348,12 +350,13 @@ bool verify_database_meta(const DatabaseMetadata& metadata,
 
 bool remove_tree(const std::filesystem::path& path) {
     std::error_code error;
-    std::filesystem::remove_all(path, error);
+    std::filesystem::remove_all(extended_path(path), error);
     if (error) {
         return false;
     }
     std::error_code exists_error;
-    return !std::filesystem::exists(path, exists_error) && !exists_error;
+    return !std::filesystem::exists(extended_path(path), exists_error) &&
+           !exists_error;
 }
 
 std::wstring random_token() {
@@ -386,7 +389,7 @@ std::filesystem::path make_staging_path(const std::filesystem::path& staging_roo
         const std::filesystem::path candidate =
             staging_root / (L"import-" + token + L".staging");
         std::error_code error;
-        if (!std::filesystem::exists(candidate, error) && !error) {
+        if (!std::filesystem::exists(extended_path(candidate), error) && !error) {
             return candidate;
         }
     }
@@ -450,12 +453,14 @@ PackVerification verify_language_directory(
     const std::map<std::string, ExpectedIdentity>& expected_by_resource,
     const std::vector<std::string>* expected_zip_resources) {
     std::error_code error;
-    if (!std::filesystem::is_directory(language_directory, error) || error) {
+    if (!std::filesystem::is_directory(extended_path(language_directory), error) ||
+        error) {
         return verification_failure(OfflinePackImportError::archive_failed,
                                     "language directory is missing or unreadable");
     }
     const std::filesystem::path manifest_path = language_directory / "pack.json";
-    if (!std::filesystem::is_regular_file(manifest_path, error) || error) {
+    if (!std::filesystem::is_regular_file(extended_path(manifest_path), error) ||
+        error) {
         return verification_failure(OfflinePackImportError::invalid_manifest,
                                     "pack.json is missing from language directory");
     }
@@ -472,7 +477,9 @@ PackVerification verify_language_directory(
 
     std::vector<ResourceFile> resource_files;
     std::error_code iteration_error;
-    for (std::filesystem::directory_iterator iterator(language_directory, iteration_error), end;
+    for (std::filesystem::directory_iterator iterator(
+             extended_path(language_directory), iteration_error),
+         end;
          !iteration_error && iterator != end; iterator.increment(iteration_error)) {
         const auto& entry = *iterator;
         std::error_code entry_error;
@@ -500,7 +507,7 @@ PackVerification verify_language_directory(
             return verification_failure(OfflinePackImportError::archive_failed,
                                         "invalid SQLite resource filename: " + filename);
         }
-        resource_files.push_back(ResourceFile{resource_id, entry.path()});
+        resource_files.push_back(ResourceFile{resource_id, plain_path(entry.path())});
     }
     if (iteration_error) {
         return verification_failure(OfflinePackImportError::archive_failed,
@@ -621,14 +628,16 @@ PackVerification verify_pack_root(
     const std::map<std::string, ExpectedIdentity>& expected_by_resource,
     const std::vector<std::string>* expected_zip_resources) {
     std::error_code error;
-    if (std::filesystem::is_symlink(pack_root, error) || error ||
-        !std::filesystem::is_directory(pack_root, error) || error) {
+    if (std::filesystem::is_symlink(extended_path(pack_root), error) || error ||
+        !std::filesystem::is_directory(extended_path(pack_root), error) || error) {
         return verification_failure(OfflinePackImportError::archive_failed,
                                     "pack root is missing, linked, or not a directory");
     }
     std::optional<std::filesystem::path> language_directory;
     std::error_code iteration_error;
-    for (std::filesystem::directory_iterator iterator(pack_root, iteration_error), end;
+    for (std::filesystem::directory_iterator iterator(extended_path(pack_root),
+                                                     iteration_error),
+         end;
          !iteration_error && iterator != end; iterator.increment(iteration_error)) {
         const auto& entry = *iterator;
         std::error_code entry_error;
@@ -644,7 +653,7 @@ PackVerification verify_pack_root(
                 OfflinePackImportError::archive_failed,
                 "pack root contains multiple language directories");
         }
-        language_directory = entry.path();
+        language_directory = plain_path(entry.path());
     }
     if (iteration_error) {
         return verification_failure(OfflinePackImportError::archive_failed,
@@ -705,12 +714,13 @@ bool rebase_pack_paths(LanguagePackEntry& pack,
 bool files_have_equal_content(const std::filesystem::path& left_path,
                               const std::filesystem::path& right_path) {
     std::error_code error;
-    const std::uintmax_t left_size = std::filesystem::file_size(left_path, error);
+    const std::uintmax_t left_size =
+        std::filesystem::file_size(extended_path(left_path), error);
     if (error) {
         return false;
     }
     const std::uintmax_t right_size =
-        std::filesystem::file_size(right_path, error);
+        std::filesystem::file_size(extended_path(right_path), error);
     if (error || left_size != right_size) {
         return false;
     }
@@ -718,10 +728,12 @@ bool files_have_equal_content(const std::filesystem::path& left_path,
     ScopedFileHandle left;
     ScopedFileHandle right;
     left.handle = CreateFileW(
-        left_path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        extended_path(left_path).wstring().c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr,
         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     right.handle = CreateFileW(
-        right_path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        extended_path(right_path).wstring().c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr,
         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     std::string left_hash;
     std::string right_hash;
@@ -740,7 +752,8 @@ bool list_language_files(const std::filesystem::path& language_directory,
                          std::string& detail) {
     files.clear();
     std::error_code error;
-    for (std::filesystem::directory_iterator iterator(language_directory, error),
+    for (std::filesystem::directory_iterator iterator(
+             extended_path(language_directory), error),
          end;
          !error && iterator != end; iterator.increment(error)) {
         const auto& entry = *iterator;
@@ -751,7 +764,7 @@ bool list_language_files(const std::filesystem::path& language_directory,
             return false;
         }
         files.push_back(LanguageFile{path_to_utf8(entry.path().filename()),
-                                     entry.path()});
+                                     plain_path(entry.path())});
     }
     if (error) {
         detail = "cannot inspect snapshot language directory";
@@ -806,11 +819,12 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
     }
 
     std::error_code error;
-    if (!std::filesystem::is_directory(managed_root, error) || error) {
+    if (!std::filesystem::is_directory(extended_path(managed_root), error) || error) {
         return fail(OfflinePackImportError::invalid_input,
                     "managed resources root is not a directory");
     }
-    if (!std::filesystem::is_regular_file(archive_path, error) || error) {
+    if (!std::filesystem::is_regular_file(extended_path(archive_path), error) ||
+        error) {
         return fail(OfflinePackImportError::invalid_input, "ZIP path is not a regular file");
     }
 
@@ -827,7 +841,8 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
 
     ScopedFileHandle archive_file;
     archive_file.handle = CreateFileW(
-        archive_path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        extended_path(archive_path).wstring().c_str(), GENERIC_READ,
+        FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (archive_file.handle == INVALID_HANDLE_VALUE) {
         return fail(OfflinePackImportError::install_failed,
@@ -845,12 +860,12 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
             "managed snapshot target crosses a link or reparse point outside managed root");
     }
 
-    std::filesystem::create_directories(snapshots_root, error);
+    std::filesystem::create_directories(extended_path(snapshots_root), error);
     if (error) {
         return fail(OfflinePackImportError::install_failed,
                     "cannot create managed snapshot directory");
     }
-    std::filesystem::create_directories(staging_root, error);
+    std::filesystem::create_directories(extended_path(staging_root), error);
     if (error) {
         return fail(OfflinePackImportError::install_failed,
                     "cannot create managed staging directory");
@@ -949,7 +964,7 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
 
     std::error_code snapshot_error;
     const bool snapshot_present =
-        std::filesystem::exists(snapshot_path, snapshot_error);
+        std::filesystem::exists(extended_path(snapshot_path), snapshot_error);
     if (snapshot_error) {
         return cleanup(OfflinePackImportError::install_failed,
                        "cannot inspect managed snapshot target");
@@ -958,10 +973,12 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
         return finish_with_existing();
     }
 
-    std::filesystem::rename(staging_directory, snapshot_path, error);
+    std::filesystem::rename(extended_path(staging_directory),
+                            extended_path(snapshot_path), error);
     if (error) {
         std::error_code target_error;
-        const bool target_exists = std::filesystem::exists(snapshot_path, target_error);
+        const bool target_exists =
+            std::filesystem::exists(extended_path(snapshot_path), target_error);
         if (!target_error && target_exists) {
             return finish_with_existing();
         }

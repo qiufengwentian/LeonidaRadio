@@ -1,6 +1,8 @@
 #include "leonidaradio/resources/subtitle_pack.hpp"
 #include "json.hpp"
 
+#include "leonidaradio/resources/windows_path.hpp"
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -181,7 +183,7 @@ bool parse_catalog_cue(std::string_view line, ParsedCatalogCue& cue) {
 }
 
 bool read_text_file(const std::filesystem::path& path, std::string& out) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(extended_path(path), std::ios::binary);
     if (!stream) {
         return false;
     }
@@ -192,29 +194,6 @@ bool read_text_file(const std::filesystem::path& path, std::string& out) {
     }
     out = contents.str();
     return true;
-}
-
-std::string path_to_utf8(const std::filesystem::path& path) {
-#ifdef _WIN32
-    const std::wstring wide = path.wstring();
-    if (wide.empty()) {
-        return {};
-    }
-    const int size = WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
-        nullptr, 0, nullptr, nullptr);
-    if (size <= 0) {
-        return {};
-    }
-    std::string result(static_cast<std::size_t>(size), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
-        result.data(), size, nullptr, nullptr);
-    return result;
-#else
-    const std::u8string utf8 = path.u8string();
-    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-#endif
 }
 
 }  // namespace
@@ -268,7 +247,7 @@ ResourceError SubtitlePack::open(
     std::optional<SubtitlePack>& out) {
     sqlite3* database = nullptr;
     const std::filesystem::path absolute_path = std::filesystem::absolute(database_path);
-    const std::string utf8_path = path_to_utf8(absolute_path);
+    const std::string utf8_path = extended_path_utf8(absolute_path);
     if (utf8_path.empty()) {
         return ResourceError::open_failed;
     }
@@ -363,7 +342,7 @@ ResourceError SubtitlePack::attach_catalog(
     }
 
     std::error_code error;
-    if (!std::filesystem::is_directory(catalog_resource_directory, error)) {
+    if (!std::filesystem::is_directory(extended_path(catalog_resource_directory), error)) {
         return ResourceError::identity_unavailable;
     }
 
@@ -391,7 +370,7 @@ ResourceError SubtitlePack::attach_catalog(
 
     std::vector<std::filesystem::path> cue_files;
     std::filesystem::recursive_directory_iterator iterator(
-        catalog_resource_directory,
+        extended_path(catalog_resource_directory),
         std::filesystem::directory_options::skip_permission_denied,
         error);
     const std::filesystem::recursive_directory_iterator end;
@@ -411,7 +390,7 @@ ResourceError SubtitlePack::attach_catalog(
     std::map<std::pair<std::string, double>, CatalogCueIdentity> by_time;
     std::set<std::string> seen_cues;
     for (const auto& path : cue_files) {
-        std::ifstream stream(path, std::ios::binary);
+        std::ifstream stream(extended_path(path), std::ios::binary);
         if (!stream) {
             return ResourceError::identity_unavailable;
         }

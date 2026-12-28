@@ -1,6 +1,7 @@
 #include "language_resource_service.hpp"
 
 #include "leonidaradio/resources/offline_pack_import.hpp"
+#include "leonidaradio/resources/windows_path.hpp"
 
 #include <windows.h>
 
@@ -65,7 +66,8 @@ bool validate_companion_path(
     }
     std::error_code status_error;
     const std::filesystem::file_status status =
-        std::filesystem::status(normalized, status_error);
+        std::filesystem::status(
+            leonidaradio::resources::extended_path(normalized), status_error);
     if (!status_error && std::filesystem::exists(status) &&
         !std::filesystem::is_directory(status)) {
         normalized.clear();
@@ -449,7 +451,10 @@ struct LanguageResourceService::Impl {
                     return stopped_during_operation();
                 }
                 std::error_code error;
-                std::filesystem::create_directories(managed_resources_root, error);
+                std::filesystem::create_directories(
+                    leonidaradio::resources::extended_path(
+                        managed_resources_root),
+                    error);
                 if (error) {
                     return {false, {},
                             L"无法创建受管理资源根，已保留当前选择。"};
