@@ -16,6 +16,8 @@ struct LanguageResourceServiceOptions {
     std::filesystem::path companion_directory;
     // 独立的资源身份期望；为空时服务只报告诊断，绝不从待验证数据库自填。
     std::map<std::string, resources::ExpectedIdentity> expected_by_resource;
+    // 首选 locale，按已有设置或系统语言确定；为空时按稳定字母序选择。
+    std::string preferred_locale;
 };
 
 class LanguageResourceService final {

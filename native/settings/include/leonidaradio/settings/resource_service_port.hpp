@@ -31,6 +31,29 @@ struct ResourcePackSnapshot {
     bool selected = false;
 };
 
+enum class ResourceDiscoveryStage : std::uint8_t {
+    pending = 0,
+    scanning = 1,
+    completed = 2,
+    missing = 3,
+    failed = 4,
+};
+
+struct ResourceDiscoverySnapshot {
+    ResourceDiscoveryStage stage = ResourceDiscoveryStage::pending;
+    std::uint64_t candidates_visited = 0;
+    std::uint64_t links_skipped = 0;
+    std::uint64_t errors_ignored = 0;
+    std::wstring last_error;
+};
+
+struct ResourceGuidanceSnapshot {
+    std::wstring download_url;
+    bool allow_select_directory = false;
+    bool allow_offline_import = false;
+    bool allow_later = false;
+};
+
 struct ResourceTaskSnapshot {
     bool running = false;
     std::uint64_t accepted_count = 0;
@@ -48,6 +71,9 @@ struct ResourceSnapshot {
     std::optional<std::string> selected_locale;
     std::wstring status_message;
     ResourceTaskSnapshot task;
+    bool discovery_completed = false;
+    ResourceDiscoverySnapshot discovery;
+    ResourceGuidanceSnapshot guidance;
 };
 
 enum class ResourceRequestKind : std::uint8_t {
