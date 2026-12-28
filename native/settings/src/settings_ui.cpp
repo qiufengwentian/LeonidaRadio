@@ -1468,7 +1468,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     const bool local_focus = GetGUIThreadInfo(thread, &info) != FALSE &&
                         info.hwndActive == window && info.hwndFocus == window;
                     std::lock_guard lock(control->mutex);
-                    control->suppress_focus_loss = false;
                     control->focused = local_focus;
                     publish_locked(*control);
                 }
