@@ -249,10 +249,21 @@ const ResourcePackSnapshot* selected_pack(const ResourceSnapshot& snapshot) {
     return nullptr;
 }
 
+const ResourcePackSnapshot* pack_at(const ResourceSnapshot& snapshot,
+                                     const fs::path& path) {
+    for (const ResourcePackSnapshot& pack : snapshot.packs) {
+        if (fs::path(pack.path).lexically_normal() == path.lexically_normal()) {
+            return &pack;
+        }
+    }
+    return nullptr;
+}
+
 void test_external_disappearance_preserves_selection_and_fails_closed() {
     ScenarioRoot scenario("external-disappearance");
     const fs::path companion = scenario.root / "LeonidaRadio";
     const fs::path external = scenario.root / "readonly-external";
+    const fs::path disappeared = scenario.root / "readonly-external-moved";
     make_pack(external, "es-419", "1.4.2");
     const std::string radio_before = read_file(external / "radio.sqlite");
     const std::string manifest_before = read_file(external / "pack.json");
@@ -288,7 +299,6 @@ void test_external_disappearance_preserves_selection_and_fails_closed() {
     {
         LanguageResourceService service(service_options(companion, "es-419"));
         // 让后台遍历耗时可观察，并在它进入 manager 操作前移走外部只读目录。
-        const fs::path disappeared = scenario.root / "readonly-external-moved";
         std::error_code rename_error;
         fs::rename(external, disappeared, rename_error);
         CHECK(!rename_error);
@@ -321,15 +331,89 @@ void test_external_disappearance_preserves_selection_and_fails_closed() {
         }));
         const ResourceSnapshot snapshot = restarted.snapshot();
         CHECK(snapshot.availability == ResourceServiceAvailability::ready);
-        CHECK(selected_pack(snapshot) == nullptr);
-        CHECK(read_file(companion / "language_pack_state.json") == state_before);
+        // 失效占位关联不得跳过伴放的有效包：重启后必须把它恢复成可用选择。
+        CHECK(pack_at(snapshot, bundled) != nullptr);
+        const ResourcePackSnapshot* selected = selected_pack(snapshot);
+        CHECK(selected != nullptr);
+        if (selected != nullptr) {
+            CHECK(fs::path(selected->path).lexically_normal() ==
+                  bundled.lexically_normal());
+        }
+        CHECK(snapshot.selected_locale.has_value() &&
+              *snapshot.selected_locale == "es-419");
+        CHECK(snapshot.discovery.stage == ResourceDiscoveryStage::completed);
+        // 恢复出来的有效包可直接查询，不再 fail-closed。
         leonidaradio::resources::QueryResult query;
         const auto error = restarted.query_selected_at_time(
             "radio", "fictional_demo_radio_01", 0.0, query);
-        CHECK(error != leonidaradio::resources::ManagerError::none);
-        CHECK(!query.ok());
+        CHECK(error == leonidaradio::resources::ManagerError::none);
+        CHECK(query.ok());
+        // 外部文件保持完好，失效的外部关联仍保留在磁盘状态里。
+        CHECK(read_file(disappeared / "radio.sqlite") == radio_before);
+        CHECK(read_file(disappeared / "pack.json") == manifest_before);
+        const std::string state_after =
+            read_file(companion / "language_pack_state.json");
+        CHECK(state_after.find("readonly-external") != std::string::npos);
+        CHECK(state_after.find("es-419") != std::string::npos);
         restarted.request_stop();
     }
+}
+
+// 失效占位关联：外部目录消失后重启，只剩不可选占位关联，没有可用资源也没有
+// 有效选择。必须判 missing 并保留缺资源引导；占位关联、外部目录与用户状态
+// 都不许被删掉来伪造空列表。
+void test_placeholder_only_association_reports_missing() {
+    ScenarioRoot scenario("placeholder-association");
+    const fs::path companion = scenario.root / "LeonidaRadio";
+    const fs::path external = scenario.root / "vanished-external";
+    const fs::path disappeared = scenario.root / "vanished-external-moved";
+    make_pack(external, "es-419", "1.4.2");
+    const std::string radio_before = read_file(external / "radio.sqlite");
+
+    {
+        LanguageResourceService seed(service_options(companion, "es-419"));
+        ResourceServicePort port = seed.create_port(GetModuleHandleW(nullptr));
+        CHECK(static_cast<bool>(port.submit));
+        if (port.submit) {
+            port.submit({ResourceRequestKind::select_directory, external.wstring(), "es-419"});
+        }
+        CHECK(wait_until(10000, [&]() { return port.snapshot().discovery_completed; }));
+        CHECK(selected_pack(port.snapshot()) != nullptr);
+        seed.request_stop();
+    }
+
+    const std::string state_before =
+        read_file(companion / "language_pack_state.json");
+    CHECK(!state_before.empty());
+    std::error_code rename_error;
+    fs::rename(external, disappeared, rename_error);
+    CHECK(!rename_error);
+
+    LanguageResourceService restarted(service_options(companion, "es-419"));
+    CHECK(wait_until(10000, [&]() {
+        return restarted.snapshot().discovery_completed;
+    }));
+    const ResourceSnapshot snapshot = restarted.snapshot();
+    CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+    // 占位关联必须保留在快照里：不得靠删除关联、外部目录或用户状态伪造空列表。
+    CHECK(!snapshot.packs.empty());
+    CHECK(selected_pack(snapshot) == nullptr);
+    // 没有可用资源也没有有效选择：必须判 missing 并给出缺资源引导。
+    CHECK(snapshot.discovery.stage == ResourceDiscoveryStage::missing);
+    CHECK(snapshot.status_message.find(L"未发现可用语言包") != std::wstring::npos);
+    CHECK(snapshot.guidance.download_url.find(L"v1.4.2") != std::wstring::npos);
+    CHECK(snapshot.guidance.allow_select_directory);
+    CHECK(snapshot.guidance.allow_offline_import);
+    CHECK(snapshot.guidance.allow_later);
+    // 关联与用户状态保持不变，外部文件完好，查询 fail-closed。
+    CHECK(read_file(companion / "language_pack_state.json") == state_before);
+    CHECK(read_file(disappeared / "radio.sqlite") == radio_before);
+    leonidaradio::resources::QueryResult query;
+    const auto error = restarted.query_selected_at_time(
+        "radio", "fictional_demo_radio_01", 0.0, query);
+    CHECK(error != leonidaradio::resources::ManagerError::none);
+    CHECK(!query.ok());
+    restarted.request_stop();
 }
 
 void test_missing_offline_and_later_guidance() {
@@ -363,6 +447,67 @@ void test_missing_offline_and_later_guidance() {
         CHECK(refreshed.packs.empty());
         CHECK(refreshed.task.completed_count == 1);
     }
+    service.request_stop();
+}
+
+// 发现阶段写不进伴随状态时必须留下诊断：有效包存在但关联持久化失败不能被
+// 静默吞掉，也不能报成"什么都没发现"却没有错误信息。
+void test_discovery_persistence_failure_is_reported() {
+    ScenarioRoot scenario("persistence-failure");
+    const fs::path companion = scenario.root / "LeonidaRadio";
+    make_pack(companion / "resources" / "es-419", "es-419", "1.4.2");
+    // 把伴随状态文件占成目录：关联与首选选择都持久化不下去。
+    fs::create_directories(
+        leonidaradio::resources::extended_path(
+            companion / "language_pack_state.json"));
+
+    LanguageResourceService service(service_options(companion, "es-419"));
+    CHECK(wait_until(10000, [&]() {
+        return service.snapshot().discovery_completed;
+    }));
+    const ResourceSnapshot snapshot = service.snapshot();
+    CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+    CHECK(snapshot.discovery.errors_ignored >= 1);
+    CHECK(!snapshot.discovery.last_error.empty());
+    CHECK(snapshot.packs.empty());
+    CHECK(snapshot.discovery.stage == ResourceDiscoveryStage::missing);
+    CHECK(snapshot.guidance.allow_select_directory);
+    CHECK(snapshot.guidance.allow_offline_import);
+    CHECK(snapshot.guidance.allow_later);
+    service.request_stop();
+}
+
+// 已有关联目录与候选目录共享同一固定预算：关联数越过 256 候选上限时，发现
+// 仍须有界复核，不能整段跳过、也不能让 candidates_visited 越界。
+void test_associated_paths_share_the_discovery_budget() {
+    ScenarioRoot scenario("associated-budget");
+    const fs::path companion = scenario.root / "LeonidaRadio";
+    fs::create_directories(leonidaradio::resources::extended_path(companion));
+    // 关联路径写在一个不存在的短根下：管理器对已关联路径的去重比较按路径深度
+    // 放大，用短路径避免回归用例被管理器侧成本主导；这些路径本身都不存在。
+    const fs::path gone_root = scenario.root.root_path() / "leonidaradio-gone";
+    std::string state = "{\"schema_version\":1,\"associated_paths\":[";
+    for (int index = 0; index < 300; ++index) {
+        if (index != 0) {
+            state.push_back(',');
+        }
+        state.push_back('"');
+        state += (gone_root / ("gone-" + std::to_string(index))).generic_string();
+        state.push_back('"');
+    }
+    state += "],\"selected_path\":null}\n";
+    write_file(companion / "language_pack_state.json", state);
+
+    LanguageResourceService service(service_options(companion, "es-419"));
+    CHECK(wait_until(10000, [&]() {
+        return service.snapshot().discovery_completed;
+    }));
+    const ResourceSnapshot snapshot = service.snapshot();
+    // 已有关联目录必须进入有界复核：不得整段跳过，也不得越过 256 候选上限。
+    CHECK(snapshot.discovery.candidates_visited > 0);
+    CHECK(snapshot.discovery.candidates_visited <= 256);
+    CHECK(snapshot.discovery.errors_ignored == 0);
+    CHECK(snapshot.discovery.stage == ResourceDiscoveryStage::missing);
     service.request_stop();
 }
 
@@ -641,8 +786,10 @@ int main(int argc, char** argv) {
         test_first_start_discovers_bundled_pack();
     } else if (scenario == "external-disappearance") {
         test_external_disappearance_preserves_selection_and_fails_closed();
+        test_placeholder_only_association_reports_missing();
     } else if (scenario == "missing-offline") {
         test_missing_offline_and_later_guidance();
+        test_discovery_persistence_failure_is_reported();
     } else if (scenario == "stop") {
         test_stop_is_nonblocking_and_worker_joins_with_port_lifetime();
     } else if (scenario == "reparse-ancestor") {
@@ -655,6 +802,7 @@ int main(int argc, char** argv) {
         test_parallel_submit_and_query_keep_selected_pack();
     } else if (scenario == "bounded-visit") {
         test_total_visit_budget_limits_discovery();
+        test_associated_paths_share_the_discovery_budget();
     } else {
         std::cerr << "unknown scenario " << scenario << '\n';
         return 2;

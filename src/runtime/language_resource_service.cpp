@@ -134,8 +134,8 @@ std::wstring manager_error_detail(leonidaradio::resources::ManagerError error) {
 }
 
 std::wstring discover_status_message(
-    const leonidaradio::settings::ResourceSnapshot& snapshot) {
-    if (!snapshot.packs.empty()) {
+    bool has_usable_library) {
+    if (has_usable_library) {
         return L"初次发现完成";
     }
     return L"未发现可用语言包，可选择下载、选择目录、离线导入或稍后设置";
@@ -203,6 +203,18 @@ void record_discovery_error(
     }
     ++discovery.errors_ignored;
     discovery.last_error = widen_error_message(error);
+}
+
+void record_discovery_manager_error(
+    leonidaradio::resources::ManagerError error,
+    const std::wstring& action,
+    leonidaradio::settings::ResourceDiscoverySnapshot& discovery) {
+    ++discovery.errors_ignored;
+    if (!discovery.last_error.empty()) {
+        return;
+    }
+    discovery.last_error = action + L"：" +
+                           manager_error_detail(error);
 }
 
 bool is_valid_locale_name(const std::string& name) {
@@ -299,9 +311,9 @@ std::filesystem::path preferred_discovery_path(
 std::vector<std::filesystem::path> bounded_discovery_candidates(
     const std::filesystem::path& companion_directory,
     leonidaradio::settings::ResourceDiscoverySnapshot& discovery,
+    std::size_t& visits,
     const std::atomic<bool>& stopped) {
     std::vector<std::filesystem::path> candidates;
-    std::size_t visits = 0;
     const auto budget_exhausted = [&]() noexcept {
         return stopped.load(std::memory_order_acquire) ||
                candidates.size() >= kMaxDiscoveryCandidates ||
@@ -560,9 +572,10 @@ struct LanguageResourceService::Impl {
             }
             settings::ResourceDiscoverySnapshot discovery;
             discovery.stage = settings::ResourceDiscoveryStage::scanning;
+            std::size_t discovery_visits = 0;
             std::vector<std::filesystem::path> candidates =
                 bounded_discovery_candidates(
-                    companion_directory, discovery, stopped);
+                    companion_directory, discovery, discovery_visits, stopped);
             if (stopped.load(std::memory_order_acquire)) {
                 return;
             }
@@ -579,7 +592,9 @@ struct LanguageResourceService::Impl {
             const resources::ManagerSnapshot initial_view = manager->snapshot();
             std::vector<std::filesystem::path> associated;
             for (const auto& pack : initial_view.packs) {
-                if (!pack.path.empty()) {
+                // 只有失效占位关联需要恢复：已可选的关联已经在管理器状态里，
+                // 逐项重新关联只会强制整轮状态重扫，扫描量随关联数平方增长。
+                if (!pack.path.empty() && !pack.selectable) {
                     associated.push_back(normalize_absolute_path(pack.path));
                 }
             }
@@ -608,18 +623,16 @@ struct LanguageResourceService::Impl {
                 preserve_current_selection &&
                 (!initial_view.selected_path.has_value() ||
                  !readable_manifest(*initial_view.selected_path));
-            const bool has_unselectable_association =
-                std::any_of(initial_view.packs.begin(), initial_view.packs.end(),
-                            [](const resources::ManagedPack& pack) {
-                                return !pack.path.empty() && !pack.selectable;
-                            });
+            // 只有"用户已选但当前不可用"才冻结关联与选择；失效占位关联不得
+            // 阻断候选发现，否则旁置的有效包会被跳过并被误判成已完成。
             const bool hold_existing_state =
-                preserve_unavailable_selection ||
-                (!preserve_current_selection &&
-                 !initial_view.selected_path.has_value() &&
-                 has_unselectable_association);
+                preserve_unavailable_selection;
             if (!hold_existing_state) {
                 for (const auto& candidate : candidates) {
+                    if (discovery.candidates_visited >=
+                        kMaxDiscoveryCandidates) {
+                        break;
+                    }
                     discovery.candidates_visited += 1;
                     if (stopped.load(std::memory_order_acquire)) {
                         return;
@@ -627,7 +640,12 @@ struct LanguageResourceService::Impl {
                     if (!readable_manifest(candidate)) {
                         continue;
                     }
-                    (void)manager->associate_directory(candidate);
+                    const resources::ManagerError error =
+                        manager->associate_directory(candidate);
+                    if (error != resources::ManagerError::none) {
+                        record_discovery_manager_error(
+                            error, L"关联语言包失败", discovery);
+                    }
                 }
                 for (const auto& associated_path : associated) {
                     if (stopped.load(std::memory_order_acquire)) {
@@ -641,11 +659,22 @@ struct LanguageResourceService::Impl {
                                     })) {
                         continue;
                     }
+                    if (discovery.candidates_visited >=
+                            kMaxDiscoveryCandidates ||
+                        discovery_visits >= kMaxDiscoveryVisits) {
+                        break;
+                    }
                     discovery.candidates_visited += 1;
+                    discovery_visits += 1;
                     if (!readable_manifest(associated_path)) {
                         continue;
                     }
-                    (void)manager->associate_directory(associated_path);
+                    const resources::ManagerError error =
+                        manager->associate_directory(associated_path);
+                    if (error != resources::ManagerError::none) {
+                        record_discovery_manager_error(
+                            error, L"恢复已有关联失败", discovery);
+                    }
                 }
             }
             if (stopped.load(std::memory_order_acquire)) {
@@ -688,15 +717,28 @@ struct LanguageResourceService::Impl {
                     }
                 }
                 if (preferred != nullptr) {
-                    (void)manager->select_pack(preferred->path);
+                    const resources::ManagerError error =
+                        manager->select_pack(preferred->path);
+                    if (error != resources::ManagerError::none) {
+                        record_discovery_manager_error(
+                            error, L"选择语言包失败", discovery);
+                    }
                 }
             }
-            const settings::ResourceSnapshot selected =
-                build_snapshot(discover_status_message(published));
-            discovery.stage = selected.packs.empty()
-                ? settings::ResourceDiscoveryStage::missing
-                : settings::ResourceDiscoveryStage::completed;
-            const std::wstring status = discover_status_message(selected);
+            // 占位关联（目录已消失或不可选）不构成可用语言库：完成态必须由可选资源
+            // 或有效选择支撑，否则判 missing 并把缺资源引导留给 UI。
+            const bool has_usable_pack =
+                std::any_of(view.packs.begin(), view.packs.end(),
+                            [](const resources::ManagedPack& pack) {
+                                return pack.selectable;
+                            });
+            const bool has_usable_library =
+                has_usable_pack || manager_has_valid_selection;
+            discovery.stage = has_usable_library
+                ? settings::ResourceDiscoveryStage::completed
+                : settings::ResourceDiscoveryStage::missing;
+            const std::wstring status =
+                discover_status_message(has_usable_library);
             merge_discovery_into_published(std::move(discovery), status);
         } catch (...) {
             settings::ResourceDiscoverySnapshot discovery;
