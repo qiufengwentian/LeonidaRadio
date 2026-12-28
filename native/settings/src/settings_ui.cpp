@@ -388,6 +388,17 @@ struct ResourceRowRef {
 
 std::vector<ResourceRowRef> resource_rows(const ResourceSnapshot& snapshot) {
     std::vector<ResourceRowRef> rows;
+    if (resource_release_chooser_visible(snapshot)) {
+        // 在线发行选择区：只列可下载完整包。失效占位行按 #14 保持抑制，
+        // 既不参与选择，也不与引导内容叠绘。
+        rows.reserve(snapshot.release_packs.size());
+        for (std::size_t index = 0;
+             index < snapshot.release_packs.size();
+             ++index) {
+            rows.push_back({ResourceRowKind::release_pack, index});
+        }
+        return rows;
+    }
     rows.reserve(snapshot.packs.size() + snapshot.release_packs.size() + 1);
     for (std::size_t index = 0; index < snapshot.packs.size(); ++index) {
         rows.push_back({ResourceRowKind::installed, index});
@@ -435,17 +446,55 @@ std::string online_action_locale(
     return snapshot.release_packs[rows[active_index].index].locale;
 }
 
+// 引导态的在线入口：发行目录尚未取回时先取目录，让玩家能看见并改选
+// 完整语言包；已取回时下载当前选中的可下载完整包。同一个 locale 的
+// 下载失败后，这里就是重试入口。
+struct GuidanceOnlineAction {
+    ResourceOnlineAction action = ResourceOnlineAction::none;
+    std::string locale;
+    bool retry = false;
+};
+
+GuidanceOnlineAction guidance_online_action(
+    const ResourceSnapshot& snapshot,
+    const ResourceOnlineAction row_action,
+    const std::string& row_locale) {
+    GuidanceOnlineAction result;
+    if (snapshot.release_packs.empty()) {
+        result.action = ResourceOnlineAction::fetch_catalog;
+        return result;
+    }
+    if (row_action != ResourceOnlineAction::download_pack) {
+        return result;
+    }
+    result.action = ResourceOnlineAction::download_pack;
+    result.locale = row_locale;
+    result.retry = snapshot.download.retry_available &&
+        !snapshot.download.locale.empty() &&
+        snapshot.download.locale == row_locale;
+    return result;
+}
+
 const wchar_t* resource_action_label(
     UiLanguage language,
     std::size_t index,
     bool guidance,
     const ResourceDownloadSnapshot& download,
     ResourceOnlineAction online,
-    const std::string& locale) noexcept {
+    const std::string& locale,
+    const GuidanceOnlineAction& guidance_online) noexcept {
     const ResourceUiText text = resource_ui_text(language);
-    if (guidance && index == 0 && download.retry_available) {
-        // 上一次下载失败：同一个入口变成重试，不再另开一个按钮。
-        return text.download_retry.data();
+    if (guidance && index == 0) {
+        if (guidance_online.action == ResourceOnlineAction::fetch_catalog) {
+            return text.download_fetch_action.data();
+        }
+        if (guidance_online.action == ResourceOnlineAction::download_pack) {
+            // 上一次下载失败：同一个入口变成重试，不再另开一个按钮。
+            return guidance_online.retry
+                ? text.download_retry.data()
+                : text.download_pack_action.data();
+        }
+        return text.guidance_actions[index].data();
     }
     if (!guidance && index == 2) {
         if (online == ResourceOnlineAction::fetch_catalog) {
@@ -1001,6 +1050,11 @@ void paint_window(HWND window) noexcept {
                 resource_guidance_card_visible(resource_data);
             const bool guidance_active =
                 resource_guidance_active(resource_data, d.resource_guidance_deferred);
+            // 发行目录已取回时，列表区域交给发行包行；引导卡片与列表
+            // 不同时占位，避免失效卡片与列表叠绘或误命中。
+            const bool release_chooser =
+                resource_release_chooser_visible(resource_data);
+            const bool card_owns_list = guidance_card && !release_chooser;
             const std::vector<ResourceRowRef> rows =
                 resource_rows(resource_data);
             const std::size_t total = rows.size();
@@ -1010,6 +1064,8 @@ void paint_window(HWND window) noexcept {
                 online_action_for(rows, list_window.active_index);
             const std::string online_locale =
                 online_action_locale(resource_data, rows, list_window.active_index);
+            const GuidanceOnlineAction guidance_online = guidance_online_action(
+                resource_data, online_action, online_locale);
             // 绘制观测：记录这一帧真正写出的列表内容，供公开诊断核对
             // 引导卡片是否与语言包行叠绘。
             std::size_t rows_drawn = 0;
@@ -1037,7 +1093,9 @@ void paint_window(HWND window) noexcept {
                     switch (index) {
                         case 0:
                             enabled = available &&
-                                is_web_url(resource_data.guidance.download_url);
+                                is_web_url(resource_data.guidance.download_url) &&
+                                guidance_online.action !=
+                                    ResourceOnlineAction::none;
                             break;
                         case 1:
                             enabled = available &&
@@ -1055,7 +1113,7 @@ void paint_window(HWND window) noexcept {
                 }
                 const wchar_t* label = resource_action_label(
                     language, index, guidance_active, resource_data.download,
-                    online_action, online_locale);
+                    online_action, online_locale, guidance_online);
                 fill_round(target, brush, d.resource_action_rects[index],
                     enabled ? 0x10FFFFFFu : 0x06FFFFFFu, enabled ? 0.8 : 0.5, 6.0f);
                 stroke_round(target, brush, d.resource_action_rects[index],
@@ -1070,7 +1128,7 @@ void paint_window(HWND window) noexcept {
             const RECT& list = d.resource_list_rect;
             fill_round(target, brush, list, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, list, 0x16FFFFFFu, 10.0f);
-            if (guidance_card) {
+            if (card_owns_list) {
                 const double card_width =
                     static_cast<double>(list.right - list.left) - 28.0;
                 const std::wstring title = d.resource_guidance_deferred
@@ -1114,7 +1172,7 @@ void paint_window(HWND window) noexcept {
             }
             // 引导卡片独占列表区域：卡片可见时不能再画语言包行与分页指示，
             // 否则失效占位行会压在引导正文与下载地址上。
-            if (!guidance_card) {
+            if (!card_owns_list) {
                 const double text_width =
                     static_cast<double>(list.right - list.left) - 28.0;
                 for (std::size_t row = 0; row < list_window.visible; ++row) {
@@ -1198,7 +1256,7 @@ void paint_window(HWND window) noexcept {
             {
                 std::lock_guard lock(control->mutex);
                 control->diagnostics.resource_page_paint_count += 1;
-                if (guidance_card) {
+                if (card_owns_list) {
                     control->diagnostics.resource_list_guidance_paint_count += 1;
                 }
                 control->diagnostics.resource_list_rows_drawn = rows_drawn;
@@ -1422,13 +1480,41 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                         }
                         return;
                     }
-                    // 下载官方资源：进入真实在线服务流程，由资源服务完成
-                    // 发行索引获取、完整包下载、校验、安装与启用；进度与
-                    // 失败原因通过资源快照回到本页。
-                    (void)try_request_resource(
-                        control,
-                        ResourceRequest{ResourceRequestKind::download_release,
-                                        L"", resources.preferred_locale});
+                    // 下载官方资源：先取回发行目录，玩家才能看见并改选
+                    // 完整语言包；已取回时下载当前选中的完整包。进入真实
+                    // 在线服务流程，由资源服务完成下载、校验、安装与启用；
+                    // 进度与失败原因通过资源快照回到本页。
+                    const std::vector<ResourceRowRef> online_rows =
+                        resource_rows(resources);
+                    const UiResources* ui_state = ui_resources(control);
+                    const ResourceListWindow online_window =
+                        resource_list_window(
+                            ui_state != nullptr
+                                ? ui_state->resource_active_index
+                                : 0,
+                            online_rows.size());
+                    const GuidanceOnlineAction online =
+                        guidance_online_action(
+                            resources,
+                            online_action_for(
+                                online_rows, online_window.active_index),
+                            online_action_locale(
+                                resources, online_rows,
+                                online_window.active_index));
+                    if (online.action == ResourceOnlineAction::fetch_catalog) {
+                        (void)try_request_resource(
+                            control,
+                            ResourceRequest{
+                                ResourceRequestKind::fetch_release_catalog,
+                                L"", ""});
+                        return;
+                    }
+                    if (online.action == ResourceOnlineAction::download_pack) {
+                        (void)try_request_resource(
+                            control,
+                            ResourceRequest{ResourceRequestKind::download_release,
+                                            L"", online.locale});
+                    }
                     return;
                 }
                 if (index == 1 || index == 2) {
@@ -1523,7 +1609,10 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         const std::vector<ResourceRowRef> list_rows =
             resource_rows(d.resources);
         // 引导卡片覆盖列表区域时，列表不再可选：点击不能改写当前选中的语言包行。
-        if (!resource_guidance_card_visible(d.resources) &&
+        const bool card_owns_list =
+            resource_guidance_card_visible(d.resources) &&
+            !resource_release_chooser_visible(d.resources);
+        if (!card_owns_list &&
             hit(d.resource_list_rect, x, y) && !list_rows.empty()) {
             const ResourceListWindow list_window = resource_list_window(
                 ui_resources(control)->resource_active_index,
@@ -1559,7 +1648,8 @@ void scroll_resource_page(SettingsControl& control, int direction) noexcept {
         resource_rows(diagnostic.resources).size();
     if (diagnostic.page != SettingsPage::resources ||
         row_total <= kResourceVisibleRows ||
-        resource_guidance_card_visible(diagnostic.resources)) {
+        (resource_guidance_card_visible(diagnostic.resources) &&
+            !resource_release_chooser_visible(diagnostic.resources))) {
         return;
     }
     const ResourceListWindow list_window = resource_list_window(

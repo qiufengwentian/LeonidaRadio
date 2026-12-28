@@ -457,6 +457,15 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
             result = {};
         }
 
+        // 服务侧受理请求时清空 last_error，被立即拒绝时写入失败原因，
+        // 但在线流程被拒不会改 availability。只按 availability 判失败
+        // 会把这种请求记成成功，因此在线请求另外认这条失败原因。
+        const std::wstring service_failure = result.task.last_error;
+        const bool online_request =
+            request.kind == ResourceRequestKind::fetch_release_catalog ||
+            request.kind == ResourceRequestKind::download_release;
+        const bool rejected = online_request && !service_failure.empty();
+
         if (!user_request) {
             bool stopped = false;
             bool changed = false;
@@ -517,8 +526,12 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
         } else {
             const bool failed =
                 !snapshot_read ||
-                result.availability != ResourceServiceAvailability::ready;
-            if (failed) {
+                result.availability != ResourceServiceAvailability::ready ||
+                rejected;
+            // availability 描述服务本身是否可用：只有服务不可用或快照读
+            // 失败才降级。被立即拒绝的在线请求里服务仍然健康，不改它。
+            if (!snapshot_read ||
+                result.availability != ResourceServiceAvailability::ready) {
                 result.availability = ResourceServiceAvailability::failed;
                 if (result.status_message.empty()) {
                     result.status_message = resource_failure_message();
@@ -549,7 +562,9 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
                 task.last_action = action_name(request.kind);
                 if (stopped) {
                     if (failed) {
-                        task.last_error = result.status_message;
+                        task.last_error = service_failure.empty()
+                            ? result.status_message
+                            : service_failure;
                     } else {
                         task.last_error.clear();
                     }
@@ -564,7 +579,17 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
                     if (failed) {
                         result.packs = previous.packs;
                         result.selected_locale = previous.selected_locale;
-                        task.last_error = result.status_message;
+                        // 服务侧给出的失败原因优先：立即被拒的在线请求
+                        // 不改 status_message，只有它能说明真实原因。
+                        task.last_error = service_failure.empty()
+                            ? result.status_message
+                            : service_failure;
+                        if (online_request) {
+                            // 失败原因同时出现在缺库引导里，玩家可以就地
+                            // 重试同一个入口。
+                            control.resource_guidance_status = task.last_error;
+                            control.resource_guidance_status_error = true;
+                        }
                     } else {
                         task.last_error.clear();
                     }
