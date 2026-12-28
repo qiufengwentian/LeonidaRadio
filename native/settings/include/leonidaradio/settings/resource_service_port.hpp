@@ -95,6 +95,7 @@ struct ResourceServicePort {
     hud::detail::PortModulePin module_pin;
     std::function<void(const ResourceRequest&)> submit;
     std::function<ResourceSnapshot()> snapshot;
+    std::function<void(std::function<void()>)> observe;
 
     ResourceServicePort() = default;
     ResourceServicePort(const ResourceServicePort& other) {
@@ -103,11 +104,13 @@ struct ResourceServicePort {
         }
         submit = other.submit;
         snapshot = other.snapshot;
+        observe = other.observe;
     }
     ResourceServicePort(ResourceServicePort&& other) noexcept
         : module_pin(std::move(other.module_pin)),
           submit(std::move(other.submit)),
-          snapshot(std::move(other.snapshot)) {}
+          snapshot(std::move(other.snapshot)),
+          observe(std::move(other.observe)) {}
     ResourceServicePort& operator=(const ResourceServicePort& other) {
         if (this != &other) {
             ResourceServicePort temp(other);
@@ -119,10 +122,12 @@ struct ResourceServicePort {
         if (this != &other) {
             submit = {};
             snapshot = {};
+            observe = {};
             module_pin.release_handle();
             module_pin = std::move(other.module_pin);
             submit = std::move(other.submit);
             snapshot = std::move(other.snapshot);
+            observe = std::move(other.observe);
         }
         return *this;
     }
@@ -130,8 +135,10 @@ struct ResourceServicePort {
         std::swap(module_pin.handle, other.module_pin.handle);
         submit.swap(other.submit);
         snapshot.swap(other.snapshot);
+        observe.swap(other.observe);
     }
     ~ResourceServicePort() {
+        observe = {};
         submit = {};
         snapshot = {};
         module_pin.release_handle();

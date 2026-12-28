@@ -1,5 +1,6 @@
 #include "import_hook.hpp"
 #include "runtime/hud_presentation_coordinator.hpp"
+#include "leonidaradio/settings/detail/resource_ui_text.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -1421,6 +1422,107 @@ void test_start_failure_cleanup(const std::string& dll_argument) {
 
 }  // namespace
 
+// 生产首选 locale 必须来自实际已存设置或系统 locale，
+// 并且只映射到官方语言包真实使用的 locale，不虚构英文包。
+void test_preferred_locale_selection() {
+    using leonidaradio::runtime::preferred_locale_from_locale_name;
+    using leonidaradio::runtime::preferred_locale_from_system;
+
+    CHECK(preferred_locale_from_locale_name(L"zh-CN") == "zh-Hans");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hans-CN") == "zh-Hans");
+    // 显式 script 必须优先于地区段：这两条是与实现无关的固定字面。
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant-CN") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hans-TW") == "zh-Hans");
+    // 只给 script 的字面同样固定，避免把 script 判定藏进地区分支。
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hans") == "zh-Hans");
+    CHECK(preferred_locale_from_locale_name(L"zh-SG") == "zh-Hans");
+    CHECK(preferred_locale_from_locale_name(L"zh-TW") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant-HK") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"zh-Hant-MO") == "zh-Hant");
+    CHECK(preferred_locale_from_locale_name(L"ko-KR") == "ko");
+    CHECK(preferred_locale_from_locale_name(L"ru-RU") == "ru");
+    CHECK(preferred_locale_from_locale_name(L"en-US").empty());
+    CHECK(preferred_locale_from_locale_name(L"").empty());
+
+    // 系统 locale 取不到或不在官方目录内时不得编造 locale。
+    const std::string system_locale = preferred_locale_from_system();
+    CHECK(system_locale.empty() || system_locale == "zh-Hans" ||
+        system_locale == "zh-Hant" || system_locale == "ko" ||
+        system_locale == "ru");
+}
+
+// 引导可见性按确认后的 missing/failed 与可用选择判断，不能用 packs.empty
+// 代替；失效占位留在快照中时仍应显示四入口，已有有效选择则不误报缺库。
+void test_resource_guidance_semantics() {
+    using leonidaradio::settings::detail::resource_guidance_active;
+    using leonidaradio::settings::detail::resource_guidance_card_visible;
+    using leonidaradio::settings::detail::resource_ui_text;
+    using leonidaradio::settings::ResourceDiscoveryStage;
+    using leonidaradio::settings::ResourcePackSnapshot;
+    using leonidaradio::settings::ResourceServiceAvailability;
+    using leonidaradio::settings::ResourceSnapshot;
+    using leonidaradio::settings::UiLanguage;
+
+    ResourceSnapshot placeholder_missing;
+    placeholder_missing.availability = ResourceServiceAvailability::ready;
+    placeholder_missing.discovery_completed = true;
+    placeholder_missing.discovery.stage = ResourceDiscoveryStage::missing;
+    placeholder_missing.guidance.download_url =
+        L"https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.4.2";
+    placeholder_missing.guidance.allow_select_directory = true;
+    placeholder_missing.guidance.allow_offline_import = true;
+    placeholder_missing.guidance.allow_later = true;
+    placeholder_missing.packs.push_back(ResourcePackSnapshot{
+        .locale = "",
+        .path = L"C:\\mods\\LeonidaRadio\\resources\\missing-placeholder",
+    });
+    CHECK(!placeholder_missing.packs.empty());
+    CHECK(resource_guidance_card_visible(placeholder_missing));
+    CHECK(resource_guidance_active(placeholder_missing, false));
+    CHECK(!resource_guidance_active(placeholder_missing, true));
+    for (const UiLanguage language :
+         {UiLanguage::simplify_chinese,
+          UiLanguage::traditional_chinese,
+          UiLanguage::english}) {
+        const auto text = resource_ui_text(language);
+        CHECK(text.guidance_actions.size() == 4);
+        for (const auto action : text.guidance_actions) {
+            CHECK(!action.empty());
+        }
+    }
+
+    ResourceSnapshot failed_without_selection = placeholder_missing;
+    failed_without_selection.availability =
+        ResourceServiceAvailability::failed;
+    CHECK(resource_guidance_card_visible(failed_without_selection));
+
+    ResourceSnapshot failed_with_valid_selection = failed_without_selection;
+    failed_with_valid_selection.selected_locale = "zh-Hans";
+    failed_with_valid_selection.packs.push_back(ResourcePackSnapshot{
+        .locale = "zh-Hans",
+        .path = L"C:\\mods\\LeonidaRadio\\resources\\zh-Hans",
+        .selected = true,
+    });
+    CHECK(!resource_guidance_card_visible(failed_with_valid_selection));
+
+    ResourceSnapshot completed_with_selection = failed_with_valid_selection;
+    completed_with_selection.availability =
+        ResourceServiceAvailability::ready;
+    completed_with_selection.discovery.stage =
+        ResourceDiscoveryStage::completed;
+    CHECK(!resource_guidance_card_visible(completed_with_selection));
+
+    ResourceSnapshot pending = placeholder_missing;
+    pending.discovery_completed = false;
+    pending.discovery.stage = ResourceDiscoveryStage::pending;
+    CHECK(!resource_guidance_card_visible(pending));
+
+    ResourceSnapshot unavailable;
+    unavailable.availability = ResourceServiceAvailability::unavailable;
+    CHECK(!resource_guidance_card_visible(unavailable));
+}
+
 int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #ifdef _DEBUG
@@ -1466,6 +1568,10 @@ int main(int argc, char** argv) {
             test_timeline_runtime_port();
         } else if (scenario == "start-failure-cleanup") {
             test_start_failure_cleanup(dll_argument);
+        } else if (scenario == "preferred-locale") {
+            test_preferred_locale_selection();
+        } else if (scenario == "resource-guidance-semantics") {
+            test_resource_guidance_semantics();
         } else {
             std::cerr << "unknown scenario: " << scenario << "\n";
             return 2;

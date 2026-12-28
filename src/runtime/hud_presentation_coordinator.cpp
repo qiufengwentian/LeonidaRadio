@@ -6,7 +6,9 @@
 #include "leonidaradio/resources/subtitle_pack.hpp"
 
 #include <windows.h>
+#include <winnls.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +21,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace leonidaradio::runtime {
 
@@ -103,6 +106,115 @@ std::string wide_to_utf8(const std::wstring& value) noexcept {
         return {};
     }
 }
+
+std::wstring lowercase_wide(std::wstring_view value) {
+    std::wstring result;
+    result.reserve(value.size());
+    for (const wchar_t character : value) {
+        result.push_back(static_cast<wchar_t>(
+            (character >= L'A' && character <= L'Z')
+                ? character - L'A' + L'a'
+                : character));
+    }
+    return result;
+}
+
+std::wstring uppercase_wide(std::wstring_view value) {
+    std::wstring result;
+    result.reserve(value.size());
+    for (const wchar_t character : value) {
+        result.push_back(static_cast<wchar_t>(
+            (character >= L'a' && character <= L'z')
+                ? character - L'a' + L'A'
+                : character));
+    }
+    return result;
+}
+
+std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
+    std::vector<std::wstring> tokens;
+    std::size_t start = 0;
+    while (start <= locale_name.size()) {
+        const std::size_t separator = locale_name.find(L'-', start);
+        const std::size_t end =
+            separator == std::wstring_view::npos ? locale_name.size() : separator;
+        if (end > start) {
+            tokens.emplace_back(locale_name.substr(start, end - start));
+        }
+        if (separator == std::wstring_view::npos) {
+            break;
+        }
+        start = separator + 1;
+    }
+    return tokens;
+}
+
+}  // namespace
+
+std::string preferred_locale_from_locale_name(
+    std::wstring_view locale_name) noexcept {
+    if (locale_name.empty()) {
+        return {};
+    }
+    const std::vector<std::wstring> tokens = split_locale_name(locale_name);
+    if (tokens.empty()) {
+        return {};
+    }
+    const std::wstring language = lowercase_wide(tokens.front());
+    std::wstring script;
+    std::wstring region;
+    for (std::size_t index = 1; index < tokens.size(); ++index) {
+        const std::wstring token = tokens[index];
+        const bool alpha = !token.empty() &&
+            std::all_of(token.begin(), token.end(), [](wchar_t character) {
+                return (character >= L'a' && character <= L'z') ||
+                    (character >= L'A' && character <= L'Z');
+            });
+        if (alpha && token.size() == 4 && script.empty()) {
+            script = uppercase_wide(token);
+            continue;
+        }
+        if (alpha && token.size() == 2 && region.empty()) {
+            region = uppercase_wide(token);
+            continue;
+        }
+    }
+    if (language == L"zh") {
+        // script 与 region 都按全大写归一，判定必须使用同一形式，
+        // 否则显式 script 会被忽略（例如 zh-Hant-CN 会落到 zh-Hans）。
+        if (script == L"HANT") {
+            return "zh-Hant";
+        }
+        if (script == L"HANS") {
+            return "zh-Hans";
+        }
+        if (region == L"TW" || region == L"HK" || region == L"MO") {
+            return "zh-Hant";
+        }
+        return "zh-Hans";
+    }
+    if (language == L"ko") {
+        return "ko";
+    }
+    if (language == L"ru") {
+        return "ru";
+    }
+    return {};
+}
+
+std::string preferred_locale_from_system() noexcept {
+    wchar_t buffer[LOCALE_NAME_MAX_LENGTH]{};
+    const int length = GetUserDefaultLocaleName(
+        buffer,
+        static_cast<int>(LOCALE_NAME_MAX_LENGTH));
+    if (length <= 1) {
+        return {};
+    }
+    return preferred_locale_from_locale_name(
+        std::wstring_view(buffer, static_cast<std::size_t>(length - 1)));
+}
+
+namespace {
 
 std::string quoted_log_value(std::string_view value) {
     std::string quoted;
@@ -189,6 +301,13 @@ struct CallbackReleaseSignal {
             SetEvent(gate->released);
         }
     }
+};
+
+// 观察者收到的唤醒由服务长期持有。先声明信号再声明回调，析构时先销毁回调，
+// 最后释放模块 pin，避免服务内的 std::function 成为未被 pin 覆盖的尾部引用。
+struct PinnedResourceWake {
+    std::shared_ptr<CallbackReleaseSignal> signal;
+    std::function<void()> wake;
 };
 
 }  // namespace
@@ -607,6 +726,21 @@ struct HudPresentationCoordinator::Impl {
                 return snapshot();
             };
         }
+        if (port.observe) {
+            auto observe = std::move(port.observe);
+            guarded.observe = [signal, observe = std::move(observe)](
+                                  std::function<void()> wake) {
+                PinnedResourceWake pinned{
+                    signal,
+                    std::move(wake),
+                };
+                observe([pinned = std::move(pinned)]() mutable {
+                    if (pinned.wake) {
+                        pinned.wake();
+                    }
+                });
+            };
+        }
         return guarded;
     }
 
@@ -639,6 +773,8 @@ struct HudPresentationCoordinator::Impl {
                     std::filesystem::path(companion);
                 resource_options.expected_by_resource =
                     supported_v142_expected_identities();
+                resource_options.preferred_locale =
+                    preferred_locale_from_system();
                 service = std::make_shared<LanguageResourceService>(
                     std::move(resource_options));
             } catch (...) {

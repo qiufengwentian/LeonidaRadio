@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -32,6 +33,24 @@ using leonidaradio::runtime::LanguageResourceService;
 using leonidaradio::runtime::LanguageResourceServiceOptions;
 
 int failures = 0;
+
+template <typename Port>
+concept HasResourceObserver = requires(Port& port, std::function<void()> wake) {
+    { port.observe(wake) };
+};
+
+template <typename Port, typename Wake>
+    requires HasResourceObserver<Port>
+bool register_resource_observer(Port& port, Wake wake) {
+    port.observe(std::function<void()>(std::move(wake)));
+    return true;
+}
+
+template <typename Port, typename Wake>
+    requires(!HasResourceObserver<Port>)
+bool register_resource_observer(Port&, Wake) {
+    return false;
+}
 
 void check(bool condition, const char* expression, int line) {
     if (!condition) {
@@ -240,6 +259,34 @@ void test_first_start_discovers_bundled_pack() {
             std::wcerr << L"COMPANION item=" << item.path().wstring() << L"\n";
         }
     }
+}
+
+// 后台发现必须在 Settings/端口观察者上发出一次可等待的唤醒，不能要求
+// 调用方轮询 snapshot，也不能要求用户先点击资源页。
+void test_discovery_notifies_observer_without_user_request() {
+    ScenarioRoot scenario("discovery-observer");
+    const fs::path companion = scenario.root / "LeonidaRadio";
+    make_pack(companion / "resources" / "es-419", "es-419", "1.4.2");
+
+    LanguageResourceService service(service_options(companion, "es-419"));
+    ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+    CHECK(port.submit != nullptr);
+    std::atomic<int> wake_count{0};
+    const bool observed = register_resource_observer(
+        port,
+        [&]() {
+            wake_count.fetch_add(1, std::memory_order_release);
+        });
+    CHECK(observed);
+    if (observed) {
+        CHECK(wait_until(10000, [&]() {
+            return wake_count.load(std::memory_order_acquire) > 0;
+        }));
+        const ResourceSnapshot snapshot = port.snapshot();
+        CHECK(snapshot.discovery_completed);
+        CHECK(snapshot.discovery.stage == ResourceDiscoveryStage::completed);
+    }
+    service.request_stop();
 }
 
 const ResourcePackSnapshot* selected_pack(const ResourceSnapshot& snapshot) {
@@ -699,6 +746,95 @@ void test_automatic_discovery_does_not_override_user_selection() {
     }
 }
 
+// 首选 locale 不存在时不得按字母序选第一个无关包；空首选同样不能猜测。
+// 已有用户选择则由管理器持久化，重启改变系统/界面偏好也不能替换。
+void test_preferred_locale_does_not_select_unrelated_pack() {
+    {
+        ScenarioRoot scenario("preferred-unavailable");
+        const fs::path companion = scenario.root / "LeonidaRadio";
+        make_pack(companion / "resources" / "es-419", "es-419", "1.4.2");
+        make_pack(companion / "resources" / "zzzzzz", "es-419", "1.4.2");
+
+        LanguageResourceService service(
+            service_options(companion, "ko"));
+        CHECK(wait_until(10000, [&]() {
+            return service.snapshot().discovery_completed;
+        }));
+        const ResourceSnapshot snapshot = service.snapshot();
+        CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+        CHECK(snapshot.packs.size() == 2);
+        CHECK(!snapshot.selected_locale.has_value());
+        CHECK(selected_pack(snapshot) == nullptr);
+        service.request_stop();
+    }
+    {
+        ScenarioRoot scenario("preferred-empty");
+        const fs::path companion = scenario.root / "LeonidaRadio";
+        make_pack(companion / "resources" / "es-419", "es-419", "1.4.2");
+        make_pack(companion / "resources" / "zzzzzz", "es-419", "1.4.2");
+
+        LanguageResourceService service(service_options(companion, ""));
+        CHECK(wait_until(10000, [&]() {
+            return service.snapshot().discovery_completed;
+        }));
+        const ResourceSnapshot snapshot = service.snapshot();
+        CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+        CHECK(snapshot.packs.size() == 2);
+        CHECK(!snapshot.selected_locale.has_value());
+        CHECK(selected_pack(snapshot) == nullptr);
+        service.request_stop();
+    }
+}
+
+void test_manual_selection_survives_preferred_locale_change() {
+    ScenarioRoot scenario("manual-selection-preserved");
+    const fs::path companion = scenario.root / "LeonidaRadio";
+    const fs::path earlier =
+        make_pack(companion / "resources" / "es-419", "es-419", "1.4.2");
+    const fs::path chosen =
+        make_pack(companion / "resources" / "zzzzzz", "es-419", "1.4.2");
+
+    {
+        LanguageResourceService service(service_options(companion, "ko"));
+        ResourceServicePort port =
+            service.create_port(GetModuleHandleW(nullptr));
+        CHECK(port.submit != nullptr);
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        if (port.submit) {
+            port.submit({ResourceRequestKind::select_pack,
+                         chosen.wstring(),
+                         "es-419"});
+        }
+        const ResourceSnapshot selected = port.snapshot();
+        CHECK(selected.selected_locale.has_value() &&
+              *selected.selected_locale == "es-419");
+        service.request_stop();
+    }
+
+    {
+        LanguageResourceService restarted(
+            service_options(companion, "es-419"));
+        CHECK(wait_until(10000, [&]() {
+            return restarted.snapshot().discovery_completed;
+        }));
+        const ResourceSnapshot snapshot = restarted.snapshot();
+        const ResourcePackSnapshot* selected = selected_pack(snapshot);
+        CHECK(selected != nullptr);
+        if (selected != nullptr) {
+            CHECK(fs::path(selected->path).lexically_normal() ==
+                  chosen.lexically_normal());
+            CHECK(fs::path(selected->path).lexically_normal() !=
+                  earlier.lexically_normal());
+            CHECK(selected->locale == "es-419");
+        }
+        CHECK(snapshot.selected_locale.has_value() &&
+              *snapshot.selected_locale == "es-419");
+        restarted.request_stop();
+    }
+}
+
 void test_parallel_submit_and_query_keep_selected_pack() {
     ScenarioRoot scenario("parallel-submit-query");
     const fs::path companion = scenario.root / "LeonidaRadio";
@@ -788,6 +924,7 @@ int main(int argc, char** argv) {
     const std::string scenario = argc > 1 ? argv[1] : "first-start";
     if (scenario == "first-start") {
         test_first_start_discovers_bundled_pack();
+        test_discovery_notifies_observer_without_user_request();
     } else if (scenario == "external-disappearance") {
         test_external_disappearance_preserves_selection_and_fails_closed();
         test_placeholder_only_association_reports_missing();
@@ -802,6 +939,8 @@ int main(int argc, char** argv) {
         test_extended_length_companion_path_discovers_pack();
     } else if (scenario == "user-selection") {
         test_automatic_discovery_does_not_override_user_selection();
+        test_preferred_locale_does_not_select_unrelated_pack();
+        test_manual_selection_survives_preferred_locale_change();
     } else if (scenario == "parallel-submit-query") {
         test_parallel_submit_and_query_keep_selected_pack();
     } else if (scenario == "bounded-visit") {

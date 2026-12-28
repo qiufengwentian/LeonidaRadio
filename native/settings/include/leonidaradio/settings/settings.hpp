@@ -118,6 +118,13 @@ struct SettingsDiagnostics {
     std::wstring status_text;
     HudApplyStatus hud_apply_status = HudApplyStatus::not_configured;
     ResourceSnapshot resources;
+    // 资源缺失引导：visible 表示资源页正在展示引导卡片；
+    // deferred 表示本会话已选择“稍后设置”，只存在于内存，重启后仍会重新引导。
+    bool resource_guidance_visible = false;
+    bool resource_guidance_active = false;
+    bool resource_guidance_deferred = false;
+    std::wstring resource_guidance_status;
+    bool resource_guidance_status_error = false;
     RECT panel_rect{};
     RECT spacing_track_rect{};
     std::array<RECT, 6> nav_rects{};
@@ -198,6 +205,9 @@ struct SettingsOptions {
     HudApplyPort hud_port;
     // 非空时由后续资源集成者提供扫描、导入与选择；缺省时资源页诚实提示不可用。
     ResourceServicePort resource_port;
+    // 系统 URL 打开边界：缺省时控制器安装 ShellExecuteW 实现。
+    // 回调返回 false 表示打开失败，资源页据此显示可见反馈。
+    std::function<bool(const std::wstring& url)> open_url;
 };
 
 namespace detail {

@@ -346,8 +346,12 @@ std::wstring format_size(std::uint64_t bytes) {
     return decimal2(bytes * 100u / kGib) + L" GB";
 }
 
-const wchar_t* resource_action_label(UiLanguage language, std::size_t index) noexcept {
-    return resource_ui_text(language).actions[index].data();
+const wchar_t* resource_action_label(
+    UiLanguage language,
+    std::size_t index,
+    bool guidance) noexcept {
+    const ResourceUiText text = resource_ui_text(language);
+    return (guidance ? text.guidance_actions[index] : text.actions[index]).data();
 }
 
 std::wstring pick_windows_path(HWND window, bool folder, UiLanguage language) {
@@ -884,6 +888,10 @@ void paint_window(HWND window) noexcept {
         } else if (active_page == SettingsPage::resources) {
             const ResourceSnapshot& resource_data = d.resources;
             const ResourceUiText text = resource_ui_text(language);
+            const bool guidance_card =
+                resource_guidance_card_visible(resource_data);
+            const bool guidance_active =
+                resource_guidance_active(resource_data, d.resource_guidance_deferred);
             const std::size_t total = resource_data.packs.size();
             const ResourceListWindow list_window =
                 resource_list_window(ui.resource_active_index, total);
@@ -895,13 +903,34 @@ void paint_window(HWND window) noexcept {
                 resource_data.task.last_error.empty() ? 0xFF93C8C0u : 0xFFFF9B8Eu);
             for (std::size_t index = 0; index < 4; ++index) {
                 const bool available = resource_actions_available(resource_data);
-                const bool enabled = available &&
+                bool enabled = available &&
                     (index != 2 ||
                         (list_window.active_index < total)) &&
                     (index != 3 ||
                         (list_window.active_index < total &&
                             resource_data.packs[list_window.active_index].external_readonly));
-                const wchar_t* label = resource_action_label(language, index);
+                if (guidance_active) {
+                    // 缺失引导：下载官方资源 / 选择目录 / 导入 ZIP / 稍后设置。
+                    switch (index) {
+                        case 0:
+                            enabled = available &&
+                                is_web_url(resource_data.guidance.download_url);
+                            break;
+                        case 1:
+                            enabled = available &&
+                                resource_data.guidance.allow_select_directory;
+                            break;
+                        case 2:
+                            enabled = available &&
+                                resource_data.guidance.allow_offline_import;
+                            break;
+                        default:
+                            enabled = available &&
+                                resource_data.guidance.allow_later;
+                            break;
+                    }
+                }
+                const wchar_t* label = resource_action_label(language, index, guidance_active);
                 fill_round(target, brush, d.resource_action_rects[index],
                     enabled ? 0x10FFFFFFu : 0x06FFFFFFu, enabled ? 0.8 : 0.5, 6.0f);
                 stroke_round(target, brush, d.resource_action_rects[index],
@@ -916,7 +945,37 @@ void paint_window(HWND window) noexcept {
             const RECT& list = d.resource_list_rect;
             fill_round(target, brush, list, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, list, 0x16FFFFFFu, 10.0f);
-            if (list_window.visible == 0) {
+            if (guidance_card) {
+                const double card_width =
+                    static_cast<double>(list.right - list.left) - 28.0;
+                const std::wstring title = d.resource_guidance_deferred
+                    ? std::wstring(text.guidance_deferred_title)
+                    : std::wstring(text.guidance_title);
+                draw_ui_text(ui, *resources.ui_layouts, title.c_str(), 13.0,
+                    list.left + 14.0, list.top + 30.0, 0xFF8CE5E8u);
+                const std::wstring body = d.resource_guidance_deferred
+                    ? std::wstring(text.guidance_deferred_body)
+                    : std::wstring(text.guidance_body);
+                draw_ui_text(ui, *resources.ui_layouts,
+                    fit_text(*resources.ui_layouts, body, 11.0, card_width).c_str(),
+                    11.0, list.left + 14.0, list.top + 54.0, 0xFFC2CDD4u);
+                if (!resource_data.guidance.download_url.empty()) {
+                    const std::wstring url_line =
+                        std::wstring(text.download_url_label) + L"  " +
+                        resource_data.guidance.download_url;
+                    draw_ui_text(ui, *resources.ui_layouts,
+                        fit_text(*resources.ui_layouts, url_line, 9.5, card_width).c_str(),
+                        9.5, list.left + 14.0, list.top + 78.0, 0xFF8D9BA4u);
+                }
+                if (!d.resource_guidance_status.empty()) {
+                    draw_ui_text(ui, *resources.ui_layouts,
+                        fit_text(*resources.ui_layouts, d.resource_guidance_status, 11.0, card_width).c_str(),
+                        11.0, list.left + 14.0, list.top + 104.0,
+                        d.resource_guidance_status_error
+                            ? 0xFFFF9B8Eu
+                            : 0xFF93C8C0u);
+                }
+            } else if (list_window.visible == 0) {
                 draw_ui_text(ui, *resources.ui_layouts,
                     text.empty_list.data(),
                     12.0, list.left + 14.0, list.top + 30.0, 0xFF8D9BA4u);
@@ -1037,6 +1096,37 @@ void drag_spacing(SettingsControl& control, LONG x) {
         SettingsPage::appearance, std::nullopt, true);
 }
 
+std::wstring pick_resource_path(
+    SettingsControl& control,
+    bool folder,
+    UiLanguage language) {
+    bool previous_suppress_focus_loss = false;
+    {
+        std::lock_guard lock(control.mutex);
+        previous_suppress_focus_loss = control.suppress_focus_loss;
+        control.suppress_focus_loss = true;
+    }
+    struct FocusLossRestore {
+        SettingsControl& control;
+        bool previous;
+        ~FocusLossRestore() {
+            std::lock_guard lock(control.mutex);
+            control.suppress_focus_loss = previous;
+        }
+    } focus_loss_restore{control, previous_suppress_focus_loss};
+    std::function<std::wstring(bool folder)> test_pick_path;
+    {
+        std::lock_guard lock(ui_test_picker_mutex());
+        test_pick_path = ui_test_picker_handler();
+    }
+    return test_pick_path
+        ? test_pick_path(folder)
+        : pick_windows_path(
+            control.window.load(std::memory_order_acquire),
+            folder,
+            language);
+}
+
 void on_press(SettingsControl& control, LONG x, LONG y) {
     SettingsDiagnostics d;
     {
@@ -1121,6 +1211,9 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             return;
         }
     } else if (d.page == SettingsPage::resources) {
+        const bool guidance_active = resource_guidance_active(
+            d.resources,
+            d.resource_guidance_deferred);
         for (std::size_t index = 0; index < 4; ++index) {
             if (!hit(d.resource_action_rects[index], x, y)) {
                 continue;
@@ -1129,32 +1222,65 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             if (!resource_actions_available(resources)) {
                 return;
             }
-            if (index == 0 || index == 1) {
-                bool previous_suppress_focus_loss = false;
+            if (guidance_active) {
+                const ResourceUiText text = resource_ui_text(d.state.ui_language);
+                if (index == 0) {
+                    // 下载官方资源：交给系统 URL 边界，失败时给出可见反馈。
+                    const std::wstring url = resources.guidance.download_url;
+                    bool opened = false;
+                    if (is_web_url(url) && control.options.open_url) {
+                        opened = control.options.open_url(url);
+                    }
+                    {
+                        std::lock_guard lock(control.mutex);
+                        control.resource_guidance_status = opened
+                            ? std::wstring(text.download_opened)
+                            : std::wstring(text.download_failed);
+                        control.resource_guidance_status_error = !opened;
+                        publish_locked(control);
+                    }
+                    const HWND ui_window =
+                        control.window.load(std::memory_order_acquire);
+                    if (ui_window != nullptr) {
+                        InvalidateRect(ui_window, nullptr, FALSE);
+                    }
+                    return;
+                }
+                if (index == 1 || index == 2) {
+                    const std::wstring path = pick_resource_path(
+                        control,
+                        index == 1,
+                        d.state.ui_language);
+                    if (path.empty()) {
+                        return;
+                    }
+                    const ResourceRequestKind kind = index == 1
+                        ? ResourceRequestKind::select_directory
+                        : ResourceRequestKind::import_archive;
+                    (void)try_request_resource(
+                        control, ResourceRequest{kind, path, ""});
+                    return;
+                }
+                // 稍后设置：只跳过本会话，重启后仍会再次引导。
                 {
                     std::lock_guard lock(control.mutex);
-                    previous_suppress_focus_loss = control.suppress_focus_loss;
-                    control.suppress_focus_loss = true;
+                    control.resource_guidance_deferred = true;
+                    control.resource_guidance_status.clear();
+                    control.resource_guidance_status_error = false;
+                    publish_locked(control);
                 }
-                struct FocusLossRestore {
-                    SettingsControl& control;
-                    bool previous;
-                    ~FocusLossRestore() {
-                        std::lock_guard lock(control.mutex);
-                        control.suppress_focus_loss = previous;
-                    }
-                } focus_loss_restore{control, previous_suppress_focus_loss};
-                std::function<std::wstring(bool folder)> test_pick_path;
-                {
-                    std::lock_guard lock(ui_test_picker_mutex());
-                    test_pick_path = ui_test_picker_handler();
+                const HWND ui_window =
+                    control.window.load(std::memory_order_acquire);
+                if (ui_window != nullptr) {
+                    InvalidateRect(ui_window, nullptr, FALSE);
                 }
-                const std::wstring path = test_pick_path
-                    ? test_pick_path(index == 0)
-                    : pick_windows_path(
-                        control.window.load(std::memory_order_acquire),
-                        index == 0,
-                        d.state.ui_language);
+                return;
+            }
+            if (index == 0 || index == 1) {
+                const std::wstring path = pick_resource_path(
+                    control,
+                    index == 0,
+                    d.state.ui_language);
                 if (path.empty()) {
                     return;
                 }
@@ -1342,7 +1468,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     const bool local_focus = GetGUIThreadInfo(thread, &info) != FALSE &&
                         info.hwndActive == window && info.hwndFocus == window;
                     std::lock_guard lock(control->mutex);
-                    control->suppress_focus_loss = false;
                     control->focused = local_focus;
                     publish_locked(*control);
                 }
@@ -1387,7 +1512,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     control->resource_update_pending = false;
                 }
                 if (pending) {
-                    InvalidateRect(window, nullptr, FALSE);
+                    if (IsWindowVisible(window)) {
+                        InvalidateRect(window, nullptr, FALSE);
+                    }
                 }
                 return 0;
             }
