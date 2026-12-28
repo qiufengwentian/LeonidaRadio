@@ -691,6 +691,90 @@ void test_worker_module_pin_survives_controller_during_inflight_task() {
 
 }  // namespace
 
+// 在线下载进度必须越过被占用的 Settings worker：资源服务的 submit 立即返回，
+// 之后只靠观察唤醒把中间进度刷新到控制器快照，不依赖轮询，也不依赖新请求。
+void test_download_progress_refreshes_without_user_request() {
+    SettingsOptions options = base_options(L"resource-download-progress");
+    std::mutex service_mutex;
+    ResourceSnapshot published;
+    published.availability = ResourceServiceAvailability::ready;
+    published.status_message = L"downloading";
+    published.download.stage = ResourceDownloadStage::downloading_pack;
+    published.download.running = true;
+    published.download.locale = "es-419";
+    published.download.received_bytes = 1024;
+    published.download.expected_bytes = 4096;
+    std::atomic<int> submit_calls{0};
+    std::function<void()> wake_observer;
+    options.resource_port.submit = [&](const ResourceRequest&) {
+        submit_calls.fetch_add(1, std::memory_order_acq_rel);
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return published;
+    };
+    install_reentrant_resource_observer(options.resource_port, wake_observer);
+    CHECK(HasResourceObserver<ResourceServicePort>);
+    if constexpr (!HasResourceObserver<ResourceServicePort>) {
+        return;
+    } else {
+        std::unique_ptr<SettingsController> controller;
+        CHECK(SettingsController::start(options, controller));
+        if (controller == nullptr) {
+            return;
+        }
+        CHECK(wait_until(2500, [&]() {
+            return controller->diagnostics().running;
+        }));
+
+        // 用户请求进入真实在线流程：submit 立即返回，任务保持运行中。
+        CHECK(controller->request_resource(
+            ResourceRequest{ResourceRequestKind::download_release, L"", "es-419"}));
+        CHECK(wait_until(2500, [&]() {
+            return submit_calls.load(std::memory_order_acquire) == 1;
+        }));
+        CHECK(wait_until(2500, [&]() {
+            const ResourceSnapshot resources = controller->resource_snapshot();
+            return resources.download.running &&
+                   resources.download.received_bytes == 1024 &&
+                   resources.download.expected_bytes == 4096;
+        }));
+
+        // 没有新请求，只靠观察唤醒：中间进度必须刷新到控制器快照。
+        {
+            std::lock_guard lock(service_mutex);
+            published.download.received_bytes = 2048;
+        }
+        wake_observer();
+        CHECK(wait_until(2500, [&]() {
+            return controller->resource_snapshot().download.received_bytes == 2048;
+        }));
+
+        // 下载结束：失败原因可见，任务收尾，既有选择不受影响。
+        {
+            std::lock_guard lock(service_mutex);
+            published.download.running = false;
+            published.download.stage = ResourceDownloadStage::failed;
+            published.download.failure_reason = L"网络请求失败。";
+            published.download.retry_available = true;
+        }
+        wake_observer();
+        CHECK(wait_until(2500, [&]() {
+            const ResourceSnapshot resources = controller->resource_snapshot();
+            return !resources.download.running &&
+                   resources.download.stage == ResourceDownloadStage::failed &&
+                   !resources.download.failure_reason.empty() &&
+                   !resources.task.running;
+        }));
+
+        controller->request_stop();
+        CHECK(controller->wait_until_exited(3000));
+        wake_observer = {};
+        options.resource_port = {};
+        controller.reset();
+    }
+}
+
 int main() {
     std::fprintf(stderr, "RUN settings-resource\n");
     std::fprintf(stderr, "STEP web-url\n");
@@ -701,6 +785,8 @@ int main() {
     test_injected_resource_port_reports_pack_fields();
     std::fprintf(stderr, "STEP background-refresh\n");
     test_background_snapshot_refresh_without_user_request();
+    std::fprintf(stderr, "STEP download-progress\n");
+    test_download_progress_refreshes_without_user_request();
     std::fprintf(stderr, "STEP duplicate-failure\n");
     test_duplicate_task_and_failure_preserve_previous_snapshot();
     std::fprintf(stderr, "STEP stop-nonblocking\n");

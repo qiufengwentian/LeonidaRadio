@@ -32,6 +32,18 @@ struct ResourceUiText {
     std::wstring_view download_url_label;
     std::wstring_view download_opened;
     std::wstring_view download_failed;
+    std::wstring_view download_progress;
+    std::wstring_view download_stage_index;
+    std::wstring_view download_stage_install;
+    std::wstring_view download_retry;
+    // 发行地址不是网页时拒绝进入在线流程的可见反馈。
+    std::wstring_view download_refused;
+    // 在线发行：获取可下载完整包、下载所选完整包与列表行文案。
+    std::wstring_view download_fetch_action;
+    std::wstring_view download_pack_action;
+    std::wstring_view release_row_available;
+    std::wstring_view release_row_fetch_title;
+    std::wstring_view release_row_fetch_meta;
 };
 
 struct ResourceStatusTranslation {
@@ -47,7 +59,7 @@ struct InvalidPathAffix {
     std::wstring_view english_prefix;
 };
 
-constexpr std::array<ResourceStatusTranslation, 41> kResourceStatusTranslations{{
+constexpr std::array<ResourceStatusTranslation, 64> kResourceStatusTranslations{{
     {L"已刷新语言包列表", L"已刷新语言包列表", L"已重新整理語言包清單",
         L"Language pack list refreshed"},
     {L"已关联并选择语言包", L"已关联并选择语言包", L"已關聯並選擇語言包",
@@ -158,6 +170,55 @@ constexpr std::array<ResourceStatusTranslation, 41> kResourceStatusTranslations{
     {L"该包位于伴随目录内，仅支持解除外部目录关联。", L"该包位于伴随目录内，仅支持解除外部目录关联。",
         L"該包位於伴隨目錄內，僅支援解除外部目錄關聯。",
         L"This pack is inside the companion directory; only external directory unlinking is supported."},
+    {L"已下载并启用语言包", L"已下载并启用语言包", L"已下載並啟用語言包",
+        L"Language pack downloaded and enabled"},
+    {L"未确定首选语言，无法选择下载包。", L"未确定首选语言，无法选择下载包。",
+       L"未確定偏好語言，無法選擇下載目標。",
+       L"The preferred language is unknown, so no download target can be selected."},
+    {L"发行索引读取失败。", L"发行索引读取失败。", L"發行索引讀取失敗。",
+        L"The release index could not be read."},
+    {L"发行索引解析失败。", L"发行索引解析失败。", L"發行索引解析失敗。",
+        L"The release index could not be parsed."},
+    {L"发行源未提供该语言包。", L"发行源未提供该语言包。", L"發行源未提供該語言包。",
+        L"The release source does not offer this language pack."},
+    {L"下载请求无效。", L"下载请求无效。", L"下載請求無效。",
+        L"The download request is invalid."},
+    {L"网络请求失败。", L"网络请求失败。", L"網路請求失敗。",
+        L"The network request failed."},
+    {L"发行源返回错误状态。", L"发行源返回错误状态。", L"發行源回傳錯誤狀態。",
+        L"The release source returned an error status."},
+    {L"下载文件写入失败。", L"下载文件写入失败。", L"下載檔案寫入失敗。",
+        L"The download file could not be written."},
+    {L"语言包校验失败。", L"语言包校验失败。", L"語言包驗證失敗。",
+        L"The language pack failed verification."},
+    {L"语言包大小校验失败。", L"语言包大小校验失败。", L"語言包大小驗證失敗。",
+        L"The language pack size failed verification."},
+    {L"字幕版本不兼容。", L"字幕版本不兼容。", L"字幕版本不相容。",
+        L"The subtitle revision is incompatible."},
+    {L"语言包安装失败。", L"语言包安装失败。", L"語言包安裝失敗。",
+        L"The language pack could not be installed."},
+    {L"下载已取消。", L"下载已取消。", L"下載已取消。",
+        L"The download was cancelled."},
+    {L"已有下载任务进行中。", L"已有下载任务进行中。", L"已有下載工作進行中。",
+        L"A download is already running."},
+    {L"下载过程中发生未预期异常。", L"下载过程中发生未预期异常。",
+       L"下載過程中發生未預期例外。",
+       L"The download ended with an unexpected error."},
+    {L"下载任务创建失败。", L"下载任务创建失败。", L"下載工作建立失敗。",
+        L"The download task could not be created."},
+    {L"发行源身份校验失败。", L"发行源身份校验失败。", L"發行來源身分驗證失敗。",
+        L"The release source failed the identity check."},
+    {L"发行包身份校验失败。", L"发行包身份校验失败。", L"發行套件身分驗證失敗。",
+        L"The release pack failed the identity check."},
+    {L"语言包启用失败。", L"语言包启用失败。", L"語言包啟用失敗。",
+        L"The language pack could not be enabled."},
+    {L"发行索引尚未获取。", L"发行索引尚未获取。", L"發行索引尚未取得。",
+        L"The release index has not been fetched yet."},
+    {L"下载缓存目录不可用。", L"下载缓存目录不可用。", L"下載快取目錄不可用。",
+        L"The download cache directory is not usable."},
+    {L"资源服务管理器不可用，已保留当前选择。", L"资源服务管理器不可用，已保留当前选择。",
+        L"資源服務管理器不可用，已保留目前選擇。",
+        L"The resource service manager is unavailable; the current selection is kept."},
     {L"未知资源请求类型", L"未知资源请求类型", L"未知資源請求類型",
         L"unknown resource request kind"},
 }};
@@ -210,6 +271,16 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .download_url_label = L"下载地址",
         .download_opened = L"已打开下载页面。",
         .download_failed = L"无法打开下载页面，请手动访问下方地址。",
+        .download_progress = L"正在下载语言包…",
+        .download_stage_index = L"正在获取发行索引…",
+        .download_stage_install = L"正在校验并安装…",
+        .download_retry = L"重试下载",
+        .download_refused = L"官方发行地址无效，未开始下载。",
+        .download_fetch_action = L"获取可下载完整包",
+        .download_pack_action = L"下载所选完整包",
+        .release_row_available = L"可下载",
+        .release_row_fetch_title = L"在线发行索引",
+        .release_row_fetch_meta = L"获取官方发行索引与可下载完整包",
     };
     constexpr ResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
@@ -236,6 +307,16 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .download_url_label = L"下載網址",
         .download_opened = L"已開啟下載頁面。",
         .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
+        .download_progress = L"正在下載語言包…",
+        .download_stage_index = L"正在取得發行索引…",
+        .download_stage_install = L"正在驗證並安裝…",
+        .download_retry = L"重試下載",
+        .download_refused = L"官方發行位址無效，未開始下載。",
+        .download_fetch_action = L"取得可下載完整包",
+        .download_pack_action = L"下載所選完整包",
+        .release_row_available = L"可下載",
+        .release_row_fetch_title = L"線上發行索引",
+        .release_row_fetch_meta = L"取得官方發行索引與可下載完整包",
     };
     constexpr ResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
@@ -271,6 +352,18 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .download_opened = L"Opened the download page.",
         .download_failed =
             L"Could not open the download page. Open the address below manually.",
+        .download_progress = L"Downloading language pack...",
+        .download_stage_index = L"Fetching the release index...",
+        .download_stage_install = L"Verifying and installing...",
+        .download_retry = L"Retry download",
+        .download_refused =
+            L"The official release address is invalid; no download was started.",
+        .download_fetch_action = L"Get downloadable packs",
+        .download_pack_action = L"Download selected pack",
+        .release_row_available = L"Available",
+        .release_row_fetch_title = L"Online release index",
+        .release_row_fetch_meta =
+            L"Fetch the official release index and downloadable packs",
     };
     if (language == UiLanguage::english) {
         return english;
@@ -321,5 +414,11 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
 [[nodiscard]] std::wstring resource_status_line(
     UiLanguage language,
     const ResourceSnapshot& resources);
+
+// 下载状态行：阶段文案加已收字节百分比。阶段与百分比与界面语言无关，
+// 失败原因使用可翻译的固定文案。
+[[nodiscard]] std::wstring download_progress_line(
+    UiLanguage language,
+    const ResourceDownloadSnapshot& download);
 
 }  // namespace leonidaradio::settings::detail

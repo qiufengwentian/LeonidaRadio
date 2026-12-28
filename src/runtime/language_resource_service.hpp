@@ -10,6 +10,19 @@
 
 namespace leonidaradio::runtime {
 
+// 发行源配置：生产使用官方 v1.4.2 发行源，受控测试源注入同样的四个字段。
+// 四个字段必须成套描述同一个来源，缺省时逐项回落到官方值。
+struct ReleaseSourceOptions {
+    // 发行索引地址；为空时使用官方 v1.4.2 索引。
+    std::string index_url;
+    // 允许的仓库标识；为空时使用官方仓库。
+    std::string repository;
+    // 允许的发行标签；为空时使用官方 v1.4.2。
+    std::string release_tag;
+    // 允许的完整包地址前缀；为空时使用官方发行路径前缀。
+    std::string bundle_url_prefix;
+};
+
 struct LanguageResourceServiceOptions {
     // 伴随目录（如 mods/LeonidaRadio）的绝对路径，直接用于 language_pack_state.json
     // 与 resources/，不依赖 CWD，也不做 parent_path() 推导。
@@ -19,6 +32,8 @@ struct LanguageResourceServiceOptions {
     // 首选 locale 只来自系统用户 locale 的映射。为空或没有精确匹配的可用
     // 语言包时不自动猜测；已有有效手动选择不会因该偏好变化而替换。
     std::string preferred_locale;
+    // 在线发行源；为空时逐项使用官方 v1.4.2 发行源。
+    ReleaseSourceOptions release_source;
 };
 
 class LanguageResourceService final {
