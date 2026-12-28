@@ -145,17 +145,27 @@ bool wait_for_settings_window(
     std::uint32_t timeout_ms,
     Predicate&& predicate,
     bool open_request_pending = false) {
+    constexpr ULONGLONG kOpenRequestRetryIntervalMs = 250;
     bool opening = open_request_pending;
+    ULONGLONG open_requested_at = GetTickCount64();
     return wait_until(timeout_ms, [&]() {
         const auto state = controller.diagnostics();
         const bool visible = window != nullptr && IsWindowVisible(window) != FALSE;
-        if (!state.open || !visible) {
+        if (!state.open) {
+            const ULONGLONG now = GetTickCount64();
+            if (opening && now - open_requested_at >= kOpenRequestRetryIntervalMs) {
+                opening = false;
+            }
             if (!opening) {
                 opening = controller.set_open(true);
+                open_requested_at = now;
             }
             return false;
         }
         opening = false;
+        if (!visible) {
+            return false;
+        }
         if (state.page != page) {
             (void)controller.select_page(page);
             return false;
@@ -164,11 +174,11 @@ bool wait_for_settings_window(
     });
 }
 
-void ensure_settings_window(
+bool ensure_settings_window(
     SettingsController& controller,
     HWND window,
     SettingsPage page) {
-    (void)wait_for_settings_window(
+    return wait_for_settings_window(
         controller, window, page, 2500, []() { return true; });
 }
 
@@ -422,33 +432,45 @@ HWND own_settings_window() {
     return window;
 }
 
-void click(HWND window, const RECT& rect) {
+bool click(HWND window, const RECT& rect) {
     const LONG x = (rect.left + rect.right) / 2;
     const LONG y = (rect.top + rect.bottom) / 2;
-    CHECK(PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)) != FALSE);
-    CHECK(PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y)) != FALSE);
+    const BOOL down =
+        PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    CHECK(down != FALSE);
+    const BOOL up = PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    CHECK(up != FALSE);
+    return down != FALSE && up != FALSE;
 }
 
-void click_point(HWND window, LONG x, LONG y) {
-    CHECK(PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)) != FALSE);
-    CHECK(PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y)) != FALSE);
+bool click_point(HWND window, LONG x, LONG y) {
+    const BOOL down =
+        PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    CHECK(down != FALSE);
+    const BOOL up = PostMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    CHECK(up != FALSE);
+    return down != FALSE && up != FALSE;
 }
 
-void click_resource_action(
+bool click_resource_action(
     SettingsController& controller,
     HWND window,
     const RECT& rect) {
-    ensure_settings_window(controller, window, SettingsPage::resources);
-    click(window, rect);
+    if (!ensure_settings_window(controller, window, SettingsPage::resources)) {
+        return false;
+    }
+    return click(window, rect);
 }
 
-void click_resource_point(
+bool click_resource_point(
     SettingsController& controller,
     HWND window,
     LONG x,
     LONG y) {
-    ensure_settings_window(controller, window, SettingsPage::resources);
-    click_point(window, x, y);
+    if (!ensure_settings_window(controller, window, SettingsPage::resources)) {
+        return false;
+    }
+    return click_point(window, x, y);
 }
 
 void test_resource_page_rects_and_list_requests() {
@@ -612,7 +634,7 @@ void test_resource_page_rects_and_list_requests() {
         });
     };
 
-    click_resource_action(*controller, window, rect_at(ready, 0));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 0)));
     CHECK(wait_for_settings_window(
         *controller, window, SettingsPage::resources, 2000, [&]() {
         std::lock_guard lock(picker_mutex);
@@ -627,7 +649,7 @@ void test_resource_page_rects_and_list_requests() {
     CHECK(IsWindowVisible(window) != FALSE);
     CHECK(wait_for_request(1, ResourceRequestKind::select_directory,
                            L"C:\\custom\\packs", ""));
-    click_resource_action(*controller, window, rect_at(ready, 1));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 1)));
     CHECK(wait_for_settings_window(
         *controller, window, SettingsPage::resources, 2000, [&]() {
         std::lock_guard lock(picker_mutex);
@@ -655,15 +677,15 @@ void test_resource_page_rects_and_list_requests() {
         ready.resource_list_rect.top + 62,
         ready.resource_list_rect.right,
         ready.resource_list_rect.top + 120};
-    click_resource_action(*controller, window, second_row);
+    CHECK(click_resource_action(*controller, window, second_row));
     pump_messages(20);
-    click_resource_action(*controller, window, rect_at(ready, 2));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 2)));
     CHECK(wait_for_request(3, ResourceRequestKind::select_pack,
                            L"D:\\external\\zh-CN-v142", "zh-CN"));
     CHECK(wait_until(2000, [&]() {
         return !controller->diagnostics().resources.task.running;
     }));
-    click_resource_action(*controller, window, rect_at(ready, 3));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 3)));
     CHECK(wait_for_request(4, ResourceRequestKind::unlink_external,
                            L"D:\\external\\zh-CN-v142", "zh-CN"));
     CHECK(wait_until(2000, [&]() {
@@ -672,7 +694,7 @@ void test_resource_page_rects_and_list_requests() {
     pump_messages(40);
     const ResourceTaskSnapshot before_cancel =
         controller->diagnostics().resources.task;
-    click_resource_action(*controller, window, rect_at(ready, 0));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 0)));
     CHECK(wait_for_settings_window(
         *controller, window, SettingsPage::resources, 2000, [&]() {
         std::lock_guard lock(picker_mutex);
@@ -772,13 +794,17 @@ void test_resource_list_pages_reach_every_pack_by_path() {
     CHECK(ready.resources.packs[10].path != ready.resources.packs[12].path);
 
     auto scroll = [&](int delta) {
-        ensure_settings_window(*controller, window, SettingsPage::resources);
+        if (!ensure_settings_window(
+                *controller, window, SettingsPage::resources)) {
+            return false;
+        }
         (void)PostMessageW(
             window,
             WM_MOUSEWHEEL,
             MAKEWPARAM(0, static_cast<WORD>(delta)),
             MAKELPARAM(0, 0));
         pump_messages(20);
+        return true;
     };
     auto wait_for_request = [&](std::size_t count) {
         return wait_until(2000, [&]() {
@@ -792,37 +818,40 @@ void test_resource_list_pages_reach_every_pack_by_path() {
         return index < requests.size() ? requests[index].request_path : std::wstring{};
     };
     auto click_row = [&](std::size_t row) {
-        ensure_settings_window(*controller, window, SettingsPage::resources);
+        if (!ensure_settings_window(
+                *controller, window, SettingsPage::resources)) {
+            return false;
+        }
         const auto diag = controller->diagnostics();
-        const RECT& list = diag.resource_list_rect;
-        click_resource_point(
+        const RECT list = diag.resource_list_rect;
+        const bool clicked = click_resource_point(
             *controller,
             window,
             (list.left + list.right) / 2,
             list.top + static_cast<LONG>(row * 58) + 29);
         pump_messages(20);
+        return clicked;
     };
 
-    scroll(-WHEEL_DELTA);
-    scroll(-WHEEL_DELTA);
-    scroll(-WHEEL_DELTA);
-    click_row(2);
-    click_resource_action(*controller, window, rect_at(ready, 2));
+    CHECK(scroll(-WHEEL_DELTA));
+    CHECK(scroll(-WHEEL_DELTA));
+    CHECK(scroll(-WHEEL_DELTA));
+    CHECK(click_row(2));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 2)));
     CHECK(wait_for_request(1));
     CHECK(request_path(0) == L"P12");
 
-    ensure_settings_window(*controller, window, SettingsPage::resources);
     const RECT list = controller->diagnostics().resource_list_rect;
-    click_resource_point(
-        *controller, window, (list.left + list.right) / 2, list.bottom - 1);
+    CHECK(click_resource_point(
+        *controller, window, (list.left + list.right) / 2, list.bottom - 1));
     pump_messages(20);
-    click_resource_action(*controller, window, rect_at(ready, 2));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 2)));
     CHECK(wait_for_request(2));
     CHECK(request_path(1) == L"P12");
 
-    scroll(WHEEL_DELTA);
-    click_row(4);
-    click_resource_action(*controller, window, rect_at(ready, 2));
+    CHECK(scroll(WHEEL_DELTA));
+    CHECK(click_row(4));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 2)));
     CHECK(wait_for_request(3));
     CHECK(request_path(2) == L"P9");
     {
@@ -964,7 +993,7 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
     };
 
     fail_next.store(true);
-    click_resource_action(*controller, window, rect_at(ready, 0));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 0)));
     CHECK(wait_until(2000, [&]() {
         const auto resources = controller->diagnostics().resources;
         return resources.availability == ResourceServiceAvailability::failed &&
@@ -982,7 +1011,7 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
         CHECK(failed.task.last_error == L"磁盘扫描失败");
     }
 
-    click_resource_action(*controller, window, rect_at(ready, 0));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 0)));
     CHECK(wait_until(2000, [&]() {
         const auto diag = controller->diagnostics();
         return diag.resources.availability == ResourceServiceAvailability::ready &&
@@ -999,9 +1028,9 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
         ready.resource_list_rect.top + 62,
         ready.resource_list_rect.right,
         ready.resource_list_rect.top + 120};
-    click_resource_action(*controller, window, second_row);
+    CHECK(click_resource_action(*controller, window, second_row));
     pump_messages(20);
-    click_resource_action(*controller, window, rect_at(ready, 2));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 2)));
     CHECK(wait_until(2000, [&]() {
         const auto resources = controller->diagnostics().resources;
         return resources.availability == ResourceServiceAvailability::failed &&
@@ -1016,7 +1045,7 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
             CHECK(*failed.selected_locale == "zh-CN");
         }
     }
-    click_resource_action(*controller, window, rect_at(ready, 3));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 3)));
     CHECK(wait_until(2000, [&]() {
         const auto resources = controller->diagnostics().resources;
         return resources.availability == ResourceServiceAvailability::ready &&
@@ -1024,7 +1053,7 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
     }));
 
     fail_next.store(true);
-    click_resource_action(*controller, window, rect_at(ready, 1));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 1)));
     CHECK(wait_until(2000, [&]() {
         const auto resources = controller->diagnostics().resources;
         return resources.availability == ResourceServiceAvailability::failed &&
@@ -1036,7 +1065,7 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
         CHECK(failed.packs.size() == 2);
         CHECK(failed.selected_locale.has_value());
     }
-    click_resource_action(*controller, window, rect_at(ready, 1));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 1)));
     CHECK(wait_until(2000, [&]() {
         const auto resources = controller->diagnostics().resources;
         return resources.availability == ResourceServiceAvailability::ready &&
@@ -1044,13 +1073,13 @@ void test_resource_failure_retry_preserves_packs_and_guards_running() {
     }));
 
     block_next_submit.store(true);
-    click_resource_action(*controller, window, rect_at(ready, 0));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 0)));
     CHECK(wait_until(2000, [&]() { return submit_entered.load(); }));
     CHECK(wait_until(1500, [&]() {
         return controller->diagnostics().resources.task.running &&
                request_count() == 7 && picker_count() == 5;
     }));
-    click_resource_action(*controller, window, rect_at(ready, 1));
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 1)));
     pump_messages(120);
     CHECK(request_count() == 7);
     CHECK(picker_count() == 5);
@@ -1142,7 +1171,7 @@ void test_resource_page_keeps_unavailable_actions_closed() {
                    !IsRectEmpty(&diag.resource_action_rects[0]);
         }));
         const auto unavailable = controller->diagnostics();
-        click_resource_action(*controller, window, rect_at(unavailable, 0));
+        CHECK(click_resource_action(*controller, window, rect_at(unavailable, 0)));
         pump_messages(120);
         {
             std::lock_guard lock(picker_mutex);
@@ -1598,6 +1627,99 @@ void test_resource_status_localizes_runtime_service_messages() {
         L"cues 12/12", "coverage", "english", __LINE__);
 }
 
+void test_settings_window_recovers_after_focus_loss_during_open() {
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-open-focus-loss");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    if (window != nullptr) {
+        CHECK(controller->set_open(true));
+        CHECK(wait_until(2500, [&]() {
+            return controller->diagnostics().open &&
+                   IsWindowVisible(window) != FALSE;
+        }));
+        for (int attempt = 0;
+             attempt < 20 && controller->diagnostics().open;
+             ++attempt) {
+            (void)SendMessageW(
+                window, WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+            Sleep(2);
+        }
+        CHECK(!controller->diagnostics().open);
+        CHECK(IsWindowVisible(window) == FALSE);
+        (void)SendMessageW(window, WM_KILLFOCUS, 0, 0);
+        CHECK(wait_for_settings_window(
+            *controller, window, SettingsPage::appearance, 2500, [&]() {
+            const auto state = controller->diagnostics();
+            return state.open && !state.status_text.empty();
+        }, true));
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+std::atomic<int> probe_window_clicks{0};
+
+LRESULT CALLBACK probe_window_proc(
+    HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_LBUTTONDOWN) {
+        probe_window_clicks.fetch_add(1);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+HWND create_hidden_probe_window() {
+    constexpr wchar_t kProbeClass[] = L"LeonidaRadioSettingsClickProbe";
+    WNDCLASSEXW window_class{};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = &probe_window_proc;
+    window_class.hInstance = GetModuleHandleW(nullptr);
+    window_class.lpszClassName = kProbeClass;
+    if (RegisterClassExW(&window_class) == 0 &&
+        GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return nullptr;
+    }
+    return CreateWindowExW(
+        0, kProbeClass, L"", WS_OVERLAPPED, 0, 0, 100, 100,
+        nullptr, nullptr, window_class.hInstance, nullptr);
+}
+
+void test_resource_click_stops_when_window_cannot_be_restored() {
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-click-restore-failure");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND probe = create_hidden_probe_window();
+    CHECK(probe != nullptr);
+    if (probe != nullptr) {
+        CHECK(IsWindowVisible(probe) == FALSE);
+        probe_window_clicks.store(0);
+        CHECK(!click_resource_action(*controller, probe, RECT{0, 0, 10, 10}));
+        pump_messages(20);
+        CHECK(probe_window_clicks.load() == 0);
+        CHECK(DestroyWindow(probe) != FALSE);
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 }  // namespace
 
 int main() {
@@ -1612,6 +1734,8 @@ int main() {
     test_resource_page_keeps_unavailable_actions_closed();
     test_resource_page_ui_language_texts();
     test_resource_status_localizes_runtime_service_messages();
+    test_settings_window_recovers_after_focus_loss_during_open();
+    test_resource_click_stops_when_window_cannot_be_restored();
     if (failures != 0) {
         return 1;
     }
