@@ -800,6 +800,66 @@ void test_download_progress_refreshes_without_user_request() {
     }
 }
 
+// 在线请求被资源服务立即拒绝时不能被记成成功：服务侧受理请求时清空
+// last_error，被拒时写入失败原因，但不会改 availability；设置侧必须按
+// 失败原因结算，失败数增加且失败原因保持可见。
+void test_online_request_rejected_by_service_is_counted_as_failure() {
+    SettingsOptions options = base_options(L"resource-online-rejected");
+    std::mutex service_mutex;
+    std::vector<ResourceRequest> requests;
+    ResourceSnapshot published;
+    published.availability = ResourceServiceAvailability::ready;
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+        // 受理在线请求后立即拒绝：受理时清空 last_error，随后写入失败
+        // 原因，但 availability 保持 ready，下载也从未真正开始。
+        published.task.last_error = L"未确定首选语言，无法选择下载包。";
+        published.status_message = published.task.last_error;
+        published.download.stage = ResourceDownloadStage::failed;
+        published.download.failure_reason = published.task.last_error;
+        published.download.retry_available = true;
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return published;
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(controller->request_resource(
+        {ResourceRequestKind::download_release, L"", ""}));
+    CHECK(wait_until(2500, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resources.task.completed_count >= 1 &&
+            !diag.resources.task.running;
+    }));
+    {
+        const auto diag = controller->diagnostics();
+        CHECK(diag.resources.task.completed_count == 1);
+        // 立即拒绝不是成功：失败数必须增加。
+        CHECK(diag.resources.task.failed_count == 1);
+        // 失败原因必须留在任务状态里，界面才能把它显示成失败而不是成功。
+        CHECK(diag.resources.task.last_error ==
+              L"未确定首选语言，无法选择下载包。");
+        CHECK(diag.resource_guidance_status ==
+              L"未确定首选语言，无法选择下载包。");
+        CHECK(diag.resource_guidance_status_error);
+    }
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == 1);
+    }
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 int main() {
     std::fprintf(stderr, "RUN settings-resource\n");
     std::fprintf(stderr, "STEP web-url\n");
@@ -818,6 +878,8 @@ int main() {
     test_stop_rejects_without_waiting_for_inflight_callback();
     std::fprintf(stderr, "STEP module-pin\n");
     test_worker_module_pin_survives_controller_during_inflight_task();
+    std::fprintf(stderr, "STEP online-rejected\n");
+    test_online_request_rejected_by_service_is_counted_as_failure();
     if (failures != 0) {
         std::fprintf(stderr, "%d settings resource checks failed\n", failures);
         return 1;
