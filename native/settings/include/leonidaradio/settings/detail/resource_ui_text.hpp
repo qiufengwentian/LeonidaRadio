@@ -411,6 +411,15 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
     return !deferred && resource_guidance_card_visible(resources);
 }
 
+// 在线发行选择区：缺库引导下已经取回发行目录且存在可下载完整包时，
+// 列表区域交给发行包行，不再由引导卡片独占。失效占位行按 #14 保持
+// 抑制，既不参与选择，也不与引导内容叠绘。
+[[nodiscard]] constexpr bool resource_release_chooser_visible(
+    const ResourceSnapshot& resources) noexcept {
+    return resource_guidance_card_visible(resources) &&
+        !resources.release_packs.empty();
+}
+
 [[nodiscard]] std::wstring resource_status_line(
     UiLanguage language,
     const ResourceSnapshot& resources);

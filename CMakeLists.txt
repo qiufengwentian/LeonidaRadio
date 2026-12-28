@@ -379,6 +379,37 @@ if(BUILD_TESTING)
         "LEONIDARADIO_PRODUCTION_REPO_ROOT=${production_repo_root};LEONIDARADIO_PRODUCTION_OFFICIAL_ROOT=${production_official_root};LEONIDARADIO_PRODUCTION_TEMP_ROOT=${production_temp_root};LEONIDARADIO_PRODUCTION_REAL_DIRECTORY=${production_official_root}/upstream-v1.4.2-bundle-check/allowed/zh-Hans;LEONIDARADIO_PRODUCTION_REAL_ZIP=${production_official_root}/upstream-v1.4.2-bundle-check/pack.zh-Hans.zip;LEONIDARADIO_PRODUCTION_REAL_INDEX=${production_official_root}/upstream-v1.4.2-check/index.json")
   endforeach()
 
+  # #15 组合纵切：真实设置窗口 → 真实资源服务 → 受控发行源。
+  # 这条路径不伪造“已下载”：发行索引与完整包都真的从本机 loopback HTTP
+  # 服务取回，资源服务真的校验、安装、关联并启用语言包，设置窗口真的
+  # 用点击驱动整条链路。
+  add_executable(leonidaradio_online_selection_wiring_tests
+    tests/online_selection_wiring_tests.cpp
+    src/runtime/language_resource_service.cpp)
+  set_target_properties(leonidaradio_online_selection_wiring_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+  target_include_directories(leonidaradio_online_selection_wiring_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_definitions(leonidaradio_online_selection_wiring_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(leonidaradio_online_selection_wiring_tests PRIVATE /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_online_selection_wiring_tests PRIVATE
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources ws2_32)
+  string(REPLACE "\\" "/" online_selection_source_root
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+  foreach(online_selection_scenario guidance-selection rejected-request)
+    add_test(
+      NAME "LeonidaRadio.OnlineSelectionWiring.${online_selection_scenario}"
+      COMMAND "$<TARGET_FILE:leonidaradio_online_selection_wiring_tests>"
+        "${online_selection_scenario}")
+    set_tests_properties("LeonidaRadio.OnlineSelectionWiring.${online_selection_scenario}" PROPERTIES
+      TIMEOUT 300
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
+      ENVIRONMENT
+        "LEONIDARADIO_ONLINE_SELECTION_SOURCE_DIR=${online_selection_source_root};LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR=C:/i15fix-online-out")
+  endforeach()
+
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
     COMMAND "${CMAKE_COMMAND}"
       "-DTEST_EXECUTABLE=$<TARGET_FILE:leonidaradio_lifecycle_tests>"
