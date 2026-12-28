@@ -13,6 +13,7 @@ enum class OfflinePackImportError {
     archive_failed,
     invalid_manifest,
     metadata_mismatch,
+    version_mismatch,
     catalog_rejected,
     identity_unavailable,
     snapshot_exists,
@@ -24,6 +25,9 @@ struct OfflinePackImportRequest {
     std::filesystem::path archive_path;
     std::filesystem::path managed_resources_root;
     std::map<std::string, ExpectedIdentity> expected_by_resource;
+    // 可选的独立字幕版本期望；非空时 pack.json 的 subtitle_revision 必须与之一致，
+    // 否则在任何安装副作用之前拒绝。留空表示不追加版本期望。
+    std::string expected_subtitle_revision;
 };
 
 struct OfflinePackImportResult {

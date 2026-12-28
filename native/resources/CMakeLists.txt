@@ -8,6 +8,8 @@ add_library(leonidaradio_resources STATIC
     src/offline_archive.cpp
     src/offline_pack_import.cpp
     src/language_pack_manager.cpp
+    src/release_catalog.cpp
+    src/pack_download.cpp
 )
 
 add_subdirectory(third_party/miniz miniz)
@@ -25,7 +27,7 @@ target_compile_definitions(leonidaradio_resources PRIVATE NOMINMAX)
 target_link_libraries(leonidaradio_resources PUBLIC miniz)
 
 if(WIN32)
-    target_link_libraries(leonidaradio_resources PUBLIC winsqlite3 bcrypt)
+    target_link_libraries(leonidaradio_resources PUBLIC winsqlite3 bcrypt winhttp)
 else()
     find_package(SQLite3 REQUIRED)
     target_link_libraries(leonidaradio_resources PUBLIC SQLite::SQLite3)

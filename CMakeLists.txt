@@ -1,6 +1,24 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(LeonidaRadio VERSION 0.1.0 LANGUAGES CXX)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+if(POLICY CMP0141)
+  cmake_policy(SET CMP0141 NEW)
+  set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+else()
+  set(CMAKE_TRY_COMPILE_CONFIGURATION Release)
+endif()
+
+project(LeonidaRadio VERSION 0.1.0 LANGUAGES C CXX)
+
+if(MSVC AND CMAKE_VERSION VERSION_LESS 3.25)
+  foreach(language C CXX)
+    foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+      string(APPEND CMAKE_${language}_FLAGS_${config} " /Z7")
+    endforeach()
+  endforeach()
+endif()
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "LeonidaRadio targets Windows x64 only")
@@ -9,7 +27,6 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(LEONIDARADIO_VICEHOOK_SDK "" CACHE PATH "ViceHook SDK directory containing inc/ and lib/")
 if(NOT LEONIDARADIO_VICEHOOK_SDK)
@@ -433,6 +450,7 @@ if(BUILD_TESTING)
   set_tests_properties("LeonidaRadio.Capability.legacy-031" PROPERTIES TIMEOUT 30)
 
   add_subdirectory(tests/isolated-service-module-pin)
+  add_subdirectory(tests/download)
 endif()
 
 # The standalone packaging project owns its build directory and manifest checks.

@@ -451,6 +451,7 @@ PackVerification verify_language_directory(
     const std::filesystem::path& language_directory,
     const std::string& directory_locale,
     const std::map<std::string, ExpectedIdentity>& expected_by_resource,
+    const std::string& expected_subtitle_revision,
     const std::vector<std::string>* expected_zip_resources) {
     std::error_code error;
     if (!std::filesystem::is_directory(extended_path(language_directory), error) ||
@@ -473,6 +474,14 @@ PackVerification verify_language_directory(
         return verification_failure(
             OfflinePackImportError::invalid_manifest,
             "pack.json locale disagrees with language directory " + directory_locale);
+    }
+    if (!expected_subtitle_revision.empty() &&
+        manifest.subtitle_revision != expected_subtitle_revision) {
+        return verification_failure(
+            OfflinePackImportError::version_mismatch,
+            "pack.json subtitle_revision " + manifest.subtitle_revision +
+                " disagrees with the independent expected subtitle_revision " +
+                expected_subtitle_revision);
     }
 
     std::vector<ResourceFile> resource_files;
@@ -626,6 +635,7 @@ PackVerification verify_pack_root(
     const std::filesystem::path& pack_root,
     const std::string& expected_language,
     const std::map<std::string, ExpectedIdentity>& expected_by_resource,
+    const std::string& expected_subtitle_revision,
     const std::vector<std::string>* expected_zip_resources) {
     std::error_code error;
     if (std::filesystem::is_symlink(extended_path(pack_root), error) || error ||
@@ -671,15 +681,19 @@ PackVerification verify_pack_root(
             "language directory disagrees with ZIP language");
     }
     return verify_language_directory(*language_directory, directory_locale,
-                                     expected_by_resource, expected_zip_resources);
+                                     expected_by_resource,
+                                     expected_subtitle_revision,
+                                     expected_zip_resources);
 }
 
 OfflinePackImportResult verify_existing_snapshot(
     const std::filesystem::path& snapshot_path,
     const std::string& archive_sha256,
-    const std::map<std::string, ExpectedIdentity>& expected_by_resource) {
+    const std::map<std::string, ExpectedIdentity>& expected_by_resource,
+    const std::string& expected_subtitle_revision) {
     PackVerification verification =
-        verify_pack_root(snapshot_path, std::string{}, expected_by_resource, nullptr);
+        verify_pack_root(snapshot_path, std::string{}, expected_by_resource,
+                         expected_subtitle_revision, nullptr);
     if (verification.error != OfflinePackImportError::none) {
         return fail(OfflinePackImportError::snapshot_exists,
                     "target snapshot exists and must not be overwritten or deleted: " +
@@ -926,7 +940,9 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
 
     PackVerification verification =
         verify_pack_root(staging_directory, extracted.language,
-                         request.expected_by_resource, &extracted.resource_ids);
+                         request.expected_by_resource,
+                         request.expected_subtitle_revision,
+                         &extracted.resource_ids);
     if (verification.error != OfflinePackImportError::none) {
         return cleanup(verification.error, verification.detail);
     }
@@ -942,7 +958,8 @@ OfflinePackImportResult import_offline_pack(const OfflinePackImportRequest& requ
 
     const auto finish_with_existing = [&]() {
         OfflinePackImportResult existing = verify_existing_snapshot(
-            snapshot_path, result.archive_sha256, request.expected_by_resource);
+            snapshot_path, result.archive_sha256, request.expected_by_resource,
+            request.expected_subtitle_revision);
         if (existing.error == OfflinePackImportError::none) {
             std::string comparison_detail;
             if (!snapshot_content_matches(verification.pack.path,
