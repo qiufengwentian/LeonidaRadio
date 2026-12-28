@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,6 +20,31 @@ namespace {
 using namespace leonidaradio::settings;
 
 int failures = 0;
+
+template <typename Port>
+concept HasResourceObserver = requires(Port& port, std::function<void()> wake) {
+    { port.observe(wake) };
+};
+
+template <typename Port>
+    requires HasResourceObserver<Port>
+void install_reentrant_resource_observer(
+    Port& port,
+    std::function<void()>& wake_observer) {
+    port.observe = [&](std::function<void()> wake) {
+        wake_observer = std::move(wake);
+        // observe 注册时同步回调，覆盖启动阶段的重入与代次处理。
+        if (wake_observer) {
+            wake_observer();
+        }
+    };
+}
+
+template <typename Port>
+    requires(!HasResourceObserver<Port>)
+void install_reentrant_resource_observer(
+    Port&,
+    std::function<void()>&) {}
 
 void check(bool condition, const char* expression, int line) {
     if (!condition) {
@@ -210,6 +236,129 @@ void test_injected_resource_port_reports_pack_fields() {
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
     pump_messages(60);
+}
+
+// 后台发现只通过观察者请求唤醒；start 只读取一次初始快照，worker 不轮询。
+// 回调在外部端口调用中重入也不得持控制器锁，停止后不得继续刷新或绘制。
+void test_background_snapshot_refresh_without_user_request() {
+    SettingsOptions options = base_options(L"resource-background-refresh");
+    std::mutex service_mutex;
+    ResourceSnapshot published;
+    published.availability = ResourceServiceAvailability::ready;
+    published.status_message = L"pending";
+    published.discovery.stage = ResourceDiscoveryStage::pending;
+    std::atomic<int> snapshot_calls{0};
+    std::atomic<int> reentrant_wake_once{1};
+    std::function<void()> wake_observer;
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = [&]() {
+        const int call =
+            snapshot_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (call == 3 &&
+            reentrant_wake_once.fetch_sub(
+                1, std::memory_order_acq_rel) == 1) {
+            // 外部端口调用期间同步重入观察者；控制器锁必须已经释放。
+            if (wake_observer) {
+                wake_observer();
+            }
+        }
+        std::lock_guard lock(service_mutex);
+        return published;
+    };
+    install_reentrant_resource_observer(
+        options.resource_port,
+        wake_observer);
+    CHECK(HasResourceObserver<ResourceServicePort>);
+    if constexpr (!HasResourceObserver<ResourceServicePort>) {
+        return;
+    } else {
+
+        std::unique_ptr<SettingsController> controller;
+        CHECK(SettingsController::start(options, controller));
+        if (controller == nullptr) {
+            return;
+        }
+        CHECK(wait_until(2500, [&]() {
+            const auto diagnostics = controller->diagnostics();
+            return diagnostics.running &&
+                   diagnostics.resources.discovery.stage ==
+                       ResourceDiscoveryStage::pending;
+        }));
+        // 启动阶段仅来自 start 的一次 snapshot；同步 observe 回调不应额外取快照。
+        CHECK(snapshot_calls.load(std::memory_order_acquire) == 1);
+
+        {
+            std::lock_guard lock(service_mutex);
+            published.status_message = L"ready";
+            published.discovery_completed = true;
+            published.discovery.stage = ResourceDiscoveryStage::completed;
+            published.packs.push_back({
+                .locale = "es-419",
+                .version = "1.4.2",
+                .path = L"C:\\mods\\LeonidaRadio\\resources\\es-419",
+                .selected = true,
+            });
+            published.selected_locale = "es-419";
+        }
+        wake_observer();
+        CHECK(wait_until(2500, [&]() {
+            const auto resources = controller->resource_snapshot();
+            return resources.discovery_completed &&
+                   resources.discovery.stage ==
+                       ResourceDiscoveryStage::completed &&
+                   resources.packs.size() == 1 &&
+                   resources.selected_locale.has_value() &&
+                   *resources.selected_locale == "es-419";
+        }));
+        CHECK(wait_until(1000, [&]() {
+            return snapshot_calls.load(std::memory_order_acquire) == 2;
+        }));
+        Sleep(150);
+        CHECK(snapshot_calls.load(std::memory_order_acquire) == 2);
+
+        {
+            std::lock_guard lock(service_mutex);
+            published.packs.clear();
+            published.packs.push_back({
+                .locale = "",
+                .path = L"C:\\mods\\LeonidaRadio\\resources\\gone",
+            });
+            published.selected_locale.reset();
+            published.status_message = L"missing";
+            published.discovery.stage = ResourceDiscoveryStage::missing;
+            published.guidance.download_url =
+                L"https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.4.2";
+            published.guidance.allow_select_directory = true;
+            published.guidance.allow_offline_import = true;
+            published.guidance.allow_later = true;
+        }
+        wake_observer();
+        CHECK(wait_until(2500, [&]() {
+            const auto diagnostics = controller->diagnostics();
+            return diagnostics.resources.discovery.stage ==
+                       ResourceDiscoveryStage::missing &&
+                   diagnostics.resources.packs.size() == 1 &&
+                   !diagnostics.resources.packs.front().selected &&
+                   diagnostics.resource_guidance_visible &&
+                   diagnostics.resource_guidance_active;
+        }));
+        // 第 3 次 snapshot 内的同步重入会合法地再请求一次唤醒；这次重入必须
+        // 完成且不得进入持续刷新循环。
+        CHECK(wait_until(1000, [&]() {
+            return snapshot_calls.load(std::memory_order_acquire) == 4;
+        }));
+        Sleep(150);
+        CHECK(snapshot_calls.load(std::memory_order_acquire) == 4);
+
+        controller->request_stop();
+        CHECK(controller->wait_until_exited(3000));
+        wake_observer();
+        Sleep(80);
+        CHECK(snapshot_calls.load(std::memory_order_acquire) == 4);
+        wake_observer = {};
+        options.resource_port = {};
+        controller.reset();
+    }
 }
 
 void test_duplicate_task_and_failure_preserve_previous_snapshot() {
@@ -550,6 +699,8 @@ int main() {
     test_unconfigured_resource_service_reports_unavailable();
     std::fprintf(stderr, "STEP injected\n");
     test_injected_resource_port_reports_pack_fields();
+    std::fprintf(stderr, "STEP background-refresh\n");
+    test_background_snapshot_refresh_without_user_request();
     std::fprintf(stderr, "STEP duplicate-failure\n");
     test_duplicate_task_and_failure_preserve_previous_snapshot();
     std::fprintf(stderr, "STEP stop-nonblocking\n");

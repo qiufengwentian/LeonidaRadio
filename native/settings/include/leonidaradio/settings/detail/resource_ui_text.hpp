@@ -281,11 +281,34 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
     return simplified;
 }
 
-// 引导卡片是否可见：资源服务可用、发现已结束且一个可用语言包都没有。
+// 引导卡片是否可见：先排除仍然有效的已选语言包；否则只服务明确报告
+// 缺库/失败时引导。失效占位可以留在 packs 中，不能再用 packs.empty 代替语义。
 [[nodiscard]] constexpr bool resource_guidance_card_visible(
     const ResourceSnapshot& resources) noexcept {
-    return resources.availability == ResourceServiceAvailability::ready &&
-        resources.discovery_completed && resources.packs.empty();
+    bool has_usable_selection = false;
+    if (resources.selected_locale.has_value() &&
+        !resources.selected_locale->empty()) {
+        for (const ResourcePackSnapshot& pack : resources.packs) {
+            if (pack.selected && !pack.locale.empty() &&
+                !pack.path.empty() &&
+                pack.locale == *resources.selected_locale) {
+                has_usable_selection = true;
+                break;
+            }
+        }
+    }
+    if (has_usable_selection) {
+        return false;
+    }
+    if (resources.availability == ResourceServiceAvailability::failed) {
+        return true;
+    }
+    if (resources.availability != ResourceServiceAvailability::ready ||
+        !resources.discovery_completed) {
+        return false;
+    }
+    return resources.discovery.stage == ResourceDiscoveryStage::missing ||
+        resources.discovery.stage == ResourceDiscoveryStage::failed;
 }
 
 // 四项引导动作是否处于激活状态：本会话尚未选择“稍后设置”。

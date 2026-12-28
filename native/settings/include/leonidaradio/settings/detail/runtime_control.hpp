@@ -42,6 +42,8 @@ struct SettingsControl {
     bool resource_stopped = false;
     bool resource_task_running = false;
     bool resource_update_pending = false;
+    bool resource_refresh_pending = false;
+    std::uint64_t resource_wake_generation = 0;
     ResourceRequest pending_resource_request;
     ResourceSnapshot resource_snapshot_value;
     // 资源缺失引导的会话内状态；只在内存中，不写入 settings.json。

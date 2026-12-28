@@ -151,20 +151,6 @@ std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
 
 }  // namespace
 
-std::string preferred_locale_for_ui_language(
-    settings::UiLanguage language) noexcept {
-    switch (language) {
-        case settings::UiLanguage::simplify_chinese:
-            return "zh-Hans";
-        case settings::UiLanguage::traditional_chinese:
-            return "zh-Hant";
-        case settings::UiLanguage::english:
-            // 官方 v1.4.2 目录没有英文语言包，不虚构英文 locale。
-            return {};
-    }
-    return {};
-}
-
 std::string preferred_locale_from_locale_name(
     std::wstring_view locale_name) noexcept {
     if (locale_name.empty()) {
@@ -229,24 +215,6 @@ std::string preferred_locale_from_system() noexcept {
 }
 
 namespace {
-
-// 生产首选 locale：先用实际已存设置，没有可用映射时退回系统用户 locale。
-std::string production_preferred_locale(
-    const std::filesystem::path& config_path) noexcept {
-    try {
-        settings::SettingsState state;
-        if (settings::load_settings_file(config_path, state) ==
-            settings::LoadStatus::loaded) {
-            const std::string locale =
-                preferred_locale_for_ui_language(state.ui_language);
-            if (!locale.empty()) {
-                return locale;
-            }
-        }
-    } catch (...) {
-    }
-    return preferred_locale_from_system();
-}
 
 std::string quoted_log_value(std::string_view value) {
     std::string quoted;
@@ -333,6 +301,13 @@ struct CallbackReleaseSignal {
             SetEvent(gate->released);
         }
     }
+};
+
+// 观察者收到的唤醒由服务长期持有。先声明信号再声明回调，析构时先销毁回调，
+// 最后释放模块 pin，避免服务内的 std::function 成为未被 pin 覆盖的尾部引用。
+struct PinnedResourceWake {
+    std::shared_ptr<CallbackReleaseSignal> signal;
+    std::function<void()> wake;
 };
 
 }  // namespace
@@ -751,6 +726,21 @@ struct HudPresentationCoordinator::Impl {
                 return snapshot();
             };
         }
+        if (port.observe) {
+            auto observe = std::move(port.observe);
+            guarded.observe = [signal, observe = std::move(observe)](
+                                  std::function<void()> wake) {
+                PinnedResourceWake pinned{
+                    signal,
+                    std::move(wake),
+                };
+                observe([pinned = std::move(pinned)]() mutable {
+                    if (pinned.wake) {
+                        pinned.wake();
+                    }
+                });
+            };
+        }
         return guarded;
     }
 
@@ -784,8 +774,7 @@ struct HudPresentationCoordinator::Impl {
                 resource_options.expected_by_resource =
                     supported_v142_expected_identities();
                 resource_options.preferred_locale =
-                    production_preferred_locale(
-                        std::filesystem::path(config));
+                    preferred_locale_from_system();
                 service = std::make_shared<LanguageResourceService>(
                     std::move(resource_options));
             } catch (...) {

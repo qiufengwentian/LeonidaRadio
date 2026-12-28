@@ -1512,7 +1512,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     control->resource_update_pending = false;
                 }
                 if (pending) {
-                    InvalidateRect(window, nullptr, FALSE);
+                    if (IsWindowVisible(window)) {
+                        InvalidateRect(window, nullptr, FALSE);
+                    }
                 }
                 return 0;
             }

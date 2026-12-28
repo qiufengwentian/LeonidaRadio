@@ -1364,6 +1364,11 @@ ResourceSnapshot missing_resource_snapshot() {
     snapshot.availability = ResourceServiceAvailability::ready;
     snapshot.discovery_completed = true;
     snapshot.discovery.stage = ResourceDiscoveryStage::missing;
+    // 管理器会保留指向已消失目录的失效占位；它不应再遮蔽缺库引导。
+    snapshot.packs.push_back(ResourcePackSnapshot{
+        .locale = "",
+        .path = L"C:\\mods\\LeonidaRadio\\resources\\disappeared-placeholder",
+    });
     snapshot.guidance.download_url =
         L"https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.4.2";
     snapshot.guidance.allow_select_directory = true;
@@ -1455,7 +1460,9 @@ void test_resource_guidance_offers_download_and_later() {
         *controller, window, SettingsPage::resources, 2500, [&]() {
         const auto diag = controller->diagnostics();
         return diag.resource_guidance_visible && diag.resource_guidance_active &&
-            !diag.resource_guidance_deferred && diag.resources.packs.empty();
+            !diag.resource_guidance_deferred &&
+            !diag.resources.packs.empty() &&
+            diag.resources.discovery.stage == ResourceDiscoveryStage::missing;
     }));
 
     // 下载官方资源：交给系统 URL 边界，地址必须来自资源服务的引导快照。
