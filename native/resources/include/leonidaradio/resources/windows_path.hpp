@@ -32,9 +32,14 @@ namespace leonidaradio::resources {
     }
 
     std::filesystem::path normalized = path;
-    if ((text.size() >= 2 && text[0] == L'\\' && text[1] == L'\\') ||
-        (text.size() >= 2 && text[0] == L'/' && text[1] == L'/')) {
-        normalized = normalized.make_preferred().lexically_normal();
+    if (text.size() >= 2 && (text[0] == L'\\' || text[0] == L'/') &&
+        (text[1] == L'\\' || text[1] == L'/')) {
+        normalized = normalized.make_preferred();
+        text = normalized.wstring();
+        if (text.size() >= 2 && text[0] == L'\\' && text[1] == L'/') {
+            text[1] = L'\\';
+        }
+        normalized = std::filesystem::path(text).lexically_normal();
         text = normalized.wstring();
         while (text.size() > 2 && text.back() == L'\\') {
             text.pop_back();

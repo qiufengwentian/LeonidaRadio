@@ -566,6 +566,24 @@ void test_windows_path_io_forms() {
                    L"\\\\?\\UNC\\server\\share\\music\\pack.sqlite"),
            "forward-slash UNC path converts to the UNC extended form");
 
+    const std::filesystem::path mixed_unc_paths[] = {
+        LR"(\/server/share/music/pack.sqlite)",
+        LR"(/\server/share/music/pack.sqlite)",
+    };
+    const std::wstring mixed_first = mixed_unc_paths[0].wstring();
+    const std::wstring mixed_second = mixed_unc_paths[1].wstring();
+    expect(mixed_first[0] == 92 && mixed_first[1] == 47 && mixed_first[2] == 115,
+           "backslash then slash UNC test input starts with two separators");
+    expect(mixed_second[0] == 47 && mixed_second[1] == 92 && mixed_second[2] == 115,
+           "slash then backslash UNC test input starts with two separators");
+    expect(extended_path(mixed_unc_paths[0]) ==
+               std::filesystem::path(
+                   L"\\\\?\\UNC\\server\\share\\music\\pack.sqlite"),
+           "backslash then slash UNC path converts to the UNC extended form");
+    expect(extended_path(mixed_unc_paths[1]) ==
+               std::filesystem::path(
+                   L"\\\\?\\UNC\\server\\share\\music\\pack.sqlite"),
+           "slash then backslash UNC path converts to the UNC extended form");
     const std::filesystem::path existing_extended =
         L"\\\\?\\C:\\already-extended\\pack.json";
     const std::filesystem::path device_path = L"\\\\.\\pipe\\pack";
