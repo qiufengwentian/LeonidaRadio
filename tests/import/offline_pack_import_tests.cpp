@@ -547,6 +547,25 @@ void test_windows_path_io_forms() {
     expect(plain_path(unc_io) == unc_path,
            "UNC extended path round-trips to the plain UNC path");
 
+    const std::filesystem::path volume_io =
+        L"\\\\?\\Volume{659caa00-eced-408b-9b2f-6b2f5aaafb04}\\"
+        L"Porject\\LeonidaRadio\\.tmp\\implement-spec";
+    const std::filesystem::path globalroot_io =
+        L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume7\\"
+        L"Porject\\LeonidaRadio\\.tmp\\implement-spec";
+    expect(plain_path(volume_io) == volume_io && plain_path(volume_io).is_absolute(),
+           "volume GUID extended path stays an accessible absolute path");
+    expect(plain_path(globalroot_io) == globalroot_io &&
+               plain_path(globalroot_io).is_absolute(),
+           "GLOBALROOT device extended path stays an accessible absolute path");
+
+    const std::filesystem::path slash_unc_path =
+        L"//server/share/music/pack.sqlite";
+    expect(extended_path(slash_unc_path) ==
+               std::filesystem::path(
+                   L"\\\\?\\UNC\\server\\share\\music\\pack.sqlite"),
+           "forward-slash UNC path converts to the UNC extended form");
+
     const std::filesystem::path existing_extended =
         L"\\\\?\\C:\\already-extended\\pack.json";
     const std::filesystem::path device_path = L"\\\\.\\pipe\\pack";

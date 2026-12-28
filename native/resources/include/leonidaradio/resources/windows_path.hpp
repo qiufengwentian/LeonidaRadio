@@ -32,7 +32,8 @@ namespace leonidaradio::resources {
     }
 
     std::filesystem::path normalized = path;
-    if (text.rfind(L"\\\\", 0) == 0) {
+    if ((text.size() >= 2 && text[0] == L'\\' && text[1] == L'\\') ||
+        (text.size() >= 2 && text[0] == L'/' && text[1] == L'/')) {
         normalized = normalized.make_preferred().lexically_normal();
         text = normalized.wstring();
         while (text.size() > 2 && text.back() == L'\\') {
@@ -68,7 +69,13 @@ namespace leonidaradio::resources {
         return std::filesystem::path(L"\\\\" + text.substr(8));
     }
     if (text.rfind(L"\\\\?\\", 0) == 0) {
-        return std::filesystem::path(text.substr(4));
+        const std::wstring rest = text.substr(4);
+        if (rest.size() >= 2 && rest[1] == L':' &&
+            ((rest[0] >= L'A' && rest[0] <= L'Z') ||
+             (rest[0] >= L'a' && rest[0] <= L'z')) &&
+            (rest.size() == 2 || rest[2] == L'\\' || rest[2] == L'/')) {
+            return std::filesystem::path(rest);
+        }
     }
 #endif
     return path;

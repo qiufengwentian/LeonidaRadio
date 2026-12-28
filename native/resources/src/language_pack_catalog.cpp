@@ -324,6 +324,10 @@ LanguagePackStatus list_language_pack_directory(
         collect_resource(*iterator);
         iterator.increment(iteration_error);
     }
+    if (iteration_error) {
+        out.rejected_paths.push_back(directory_key);
+        return LanguagePackStatus::rejected;
+    }
 
     if (manifest_ok) {
         entry.rejected_resources.erase(
