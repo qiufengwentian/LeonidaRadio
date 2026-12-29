@@ -22,12 +22,12 @@
 | 第一条真实字幕（#8） | 1 条实听对白 + 日志样本 + 同刻画面 | 唯一映射 `audio_id`/`audio_revision` 并命中 `cue_id`，实听与显示一致 | 实机待测 |
 | 未命中清屏 | 1 个无映射/版本不符片段 | 不显示字幕并记录跳过原因 | 实机待测 |
 
-当前真实游戏采样数：**0**。生产 `src/runtime/plugin_runtime.cpp:95` 只解析 `radioStationNow`，`:186` 填入 `raw.selection.station_hash`；`audible`、`recording`、`position` 均为空，未安装游戏录音到 `audio_id` 的映射。本包只能验证加载/退出、选台可见与缺失来源时安全跳过，明确不能提供录音/时钟，也不能作为 #6/#8 实机通过证据。
+当前真实游戏采样数：**0**。生产 `src/runtime/plugin_runtime.cpp:95` 只解析 `radioStationNow`，`:189` 填入 `raw.selection.station_hash`；`audible`、`recording`、`position` 均为空，未安装游戏录音到 `audio_id` 的映射。本包只能验证加载/退出、选台可见与缺失来源时安全跳过，明确不能提供录音/时钟，也不能作为 #6/#8 实机通过证据。
 
 ## 固定上游来源与分类
 
-- 上游公开 SDK：ViceHook `v0.37.0` Latest，publishedAt `2026-12-28T18:28:28Z`，固定 commit `cc6d716949e9d01c3fb5f896552adfd5a3e00d97`：https://github.com/qiufengwentian/ViceHook/releases/tag/v0.37.0 与 https://github.com/qiufengwentian/ViceHook/tree/cc6d716949e9d01c3fb5f896552adfd5a3e00d97
-- 证据分类：`P` 为本轮包结构、manifest 哈希、同源生产输入、受控宿主样例；`F` 无；`S` 无；`NR` 为真实游戏加载/选台、30 秒连续观察、切台、关机、实听与字幕一致性。替代宿主为上述 `radio-provider-selection-and-switch` 受控现代宿主，不能替代实机。历史全量 CTest 红与前台跳过仍归父规格，详见 `.tmp/implement-spec/reports/issue-15-final-integration.md` 与 `.tmp/implement-spec/reports/radio-m2-provenance-fix.md`。
+- 上游公开 SDK：ViceHook `v0.37.0` Latest，publishedAt `2026-12-28T18:28:28Z`，固定 commit `cc6d716949e9d01c3fb5f896552adfd5a3e00d97`：https://github.com/0x000NULL/vicehook/releases/tag/v0.37.0 与 https://github.com/0x000NULL/vicehook/tree/cc6d716949e9d01c3fb5f896552adfd5a3e00d97
+- 证据分类（首次定义）：`P` 通过，为本轮包结构、manifest 哈希、同源生产输入、受控宿主样例；`F` 失败，无；`S` 跳过，无；`NR` 未运行，为真实游戏加载/选台、30 秒连续观察、切台、关机、实听与字幕一致性。替代宿主为上述 `radio-provider-selection-and-switch` 受控现代宿主，不能替代实机。历史全量 CTest 红与前台跳过仍归父规格，详见 `.tmp/implement-spec/reports/issue-15-final-integration.md` 与 `.tmp/implement-spec/reports/radio-m2-provenance-fix.md`。
 - 本机只读基线（先前记录，实测须重新核对）：`E:\GTA6-Build\Test\Larp\mods\ViceHook.dll` SHA-256 `81faa8379dff5af0fbd7de00aa120a9d9850e8a6c6912f29d3ba2862ac433adc`（0.31.0），`ViceHook.log` 首行仍记 `0.25.0 (release 935843f)`；`game-dir.txt` 指向 `E:\GTA6-Build\GTA6-Xbox`，LarpCity `v1.4-amd-rc.3`。静态 `leonidaradio_radio_probe.exe` 对 `game_scarlett_master.exe` 为 `signature_mismatch`。
 
 ## 安装与撤回
@@ -40,7 +40,7 @@
 
 1. 记录实际游戏版本、Larp 版本、ViceHook 版本（`ViceHook.log` 首行与 DLL SHA-256）、ZIP 与 ASI SHA-256。
 2. 上车开台，从节目中途连续观察约 30 秒并记下操作时间点；切到另一台再观察约 15 秒；关闭收音机再观察约 10 秒；正常退出游戏。
-3. 回传完整 `LeonidaRadio/logs/leonidaradio.log`、`ViceHook.log`、操作时间戳与画面；如出现字幕，附对应截图。
+3. 回传完整 `LeonidaRadio/logs/leonidaradio.log`、`ViceHook.log`、操作时间戳与画面，并记录各时间点实际听到的电台内容；如出现字幕，附对应截图，可补同刻带声音的短录屏（无需上传完整歌曲）；不得伪造录音或字幕映射。
 
 ## 判定口径
 
