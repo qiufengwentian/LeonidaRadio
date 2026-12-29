@@ -1114,6 +1114,7 @@ void test_persistence_and_recovery_contract() {
     state.bottom_caption_mode = CaptionMode::bilingual;
     state.bilingual_order = BilingualOrder::original_first;
     state.ui_language = UiLanguage::traditional_chinese;
+    state.startup_update_check = true;
     CHECK(save_settings_file(path, state) == SaveStatus::saved);
     SettingsState loaded;
     CHECK(load_settings_file(path, loaded) == LoadStatus::loaded);
@@ -1122,6 +1123,7 @@ void test_persistence_and_recovery_contract() {
     CHECK(loaded.bottom_caption_mode == CaptionMode::bilingual);
     CHECK(loaded.bilingual_order == BilingualOrder::original_first);
     CHECK(loaded.ui_language == UiLanguage::traditional_chinese);
+    CHECK(loaded.startup_update_check);
     CHECK(save_settings_file(path, sanitize(state)) == SaveStatus::unchanged);
 
     write_utf8(path, "{broken json");
@@ -1129,6 +1131,7 @@ void test_persistence_and_recovery_contract() {
     recovered.han_spacing_percent = 0;
     CHECK(load_settings_file(path, recovered) == LoadStatus::recovered_corrupt_file);
     CHECK(recovered.han_spacing_percent == -40);
+    CHECK(!recovered.startup_update_check);
     const std::string backup = read_utf8(path);
     CHECK(backup.empty() == false);
 

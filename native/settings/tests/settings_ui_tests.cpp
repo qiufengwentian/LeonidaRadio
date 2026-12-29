@@ -746,6 +746,22 @@ void test_resource_page_rects_and_list_requests() {
     CHECK(ready.resources.packs[0].path != ready.resources.packs[1].path);
     CHECK(ready.resources.packs[1].external_readonly);
     CHECK(!IsRectEmpty(&ready.resource_list_rect));
+    CHECK(!IsRectEmpty(&ready.startup_update_check_rect));
+    CHECK(!ready.state.startup_update_check);
+    CHECK(click_resource_action(
+        *controller, window, ready.startup_update_check_rect));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.startup_update_check;
+    }));
+    SettingsState persisted_startup_check;
+    CHECK(load_settings_file(options.config_path, persisted_startup_check) ==
+          LoadStatus::loaded);
+    CHECK(persisted_startup_check.startup_update_check);
+    CHECK(click_resource_action(
+        *controller, window, ready.startup_update_check_rect));
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().state.startup_update_check;
+    }));
     {
         std::lock_guard lock(service_mutex);
         baseline_requests = requests;
@@ -1318,6 +1334,7 @@ void test_resource_page_keeps_unavailable_actions_closed() {
 
 struct ExpectedResourceUiText {
     std::array<std::wstring_view, 4> actions;
+    std::array<std::wstring_view, 4> update_actions;
     std::array<std::wstring_view, 4> guidance_actions;
     std::wstring_view resources_nav;
     std::wstring_view resources_description;
@@ -1343,6 +1360,7 @@ struct ExpectedResourceUiText {
     std::wstring_view download_stage_index;
     std::wstring_view download_stage_install;
     std::wstring_view download_retry;
+    std::wstring_view startup_update_check_label;
 };
 
 void check_resource_ui_text(
@@ -2241,6 +2259,7 @@ void test_resource_guidance_online_selection_reaches_release_packs() {
 void test_resource_page_ui_language_texts() {
     const ExpectedResourceUiText simplified{
         .actions = {L"选择目录", L"导入 ZIP", L"选择包", L"解除外部关联"},
+        .update_actions = {L"检查更新", L"更新所选包", L"重装导入", L"移除受管包"},
         .guidance_actions = {L"下载官方资源", L"选择目录", L"导入 ZIP", L"稍后设置"},
         .resources_nav = L"资源管理",
         .resources_description = L"查看已安装语言包，选择目录或导入离线 ZIP。",
@@ -2262,9 +2281,11 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下载地址",
         .download_opened = L"已打开下载页面。",
         .download_failed = L"无法打开下载页面，请手动访问下方地址。",
+        .startup_update_check_label = L"启动时检查语言包更新",
     };
     const ExpectedResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
+        .update_actions = {L"檢查更新", L"更新所選包", L"重裝匯入", L"移除受管包"},
         .guidance_actions = {L"下載官方資源", L"選擇目錄", L"匯入 ZIP", L"稍後設定"},
         .resources_nav = L"資源管理",
         .resources_description = L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
@@ -2286,9 +2307,11 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下載網址",
         .download_opened = L"已開啟下載頁面。",
         .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
+        .startup_update_check_label = L"啟動時檢查語言包更新",
     };
     const ExpectedResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
+        .update_actions = {L"Check updates", L"Update pack", L"Reinstall ZIP", L"Remove managed"},
         .guidance_actions = {
             L"Download official pack",
             L"Select folder",
@@ -2321,6 +2344,7 @@ void test_resource_page_ui_language_texts() {
         .download_opened = L"Opened the download page.",
         .download_failed =
             L"Could not open the download page. Open the address below manually.",
+        .startup_update_check_label = L"Check for language pack updates at startup",
     };
 
     const auto check_language = [&](UiLanguage language,
@@ -2331,6 +2355,9 @@ void test_resource_page_ui_language_texts() {
         for (std::size_t index = 0; index < actual.actions.size(); ++index) {
             check_resource_ui_text(
                 actual.actions[index], expected.actions[index], name, "action", __LINE__);
+            check_resource_ui_text(
+                actual.update_actions[index], expected.update_actions[index],
+                name, "update_action", __LINE__);
             check_resource_ui_text(
                 actual.guidance_actions[index],
                 expected.guidance_actions[index],
@@ -2421,6 +2448,12 @@ void test_resource_page_ui_language_texts() {
             expected.download_failed,
             name,
             "download_failed",
+            __LINE__);
+        check_resource_ui_text(
+            actual.startup_update_check_label,
+            expected.startup_update_check_label,
+            name,
+            "startup_update_check_label",
             __LINE__);
     };
     check_language(UiLanguage::simplify_chinese, "simplified", simplified);

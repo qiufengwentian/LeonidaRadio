@@ -412,6 +412,43 @@ std::vector<ResourceRowRef> resource_rows(const ResourceSnapshot& snapshot) {
     return rows;
 }
 
+// 资源页当前选中的已安装行：受管语言包进入更新语义（检查、更新、重装、
+// 移除），外部语言包保持解除关联语义。绘制与点击共用同一判定，标签与
+// 动作不会各自漂移。
+struct ResourceSelection {
+    bool valid = false;
+    bool managed = false;
+    std::size_t pack_index = 0;
+};
+
+ResourceSelection resource_selection(
+    const ResourceSnapshot& snapshot,
+    std::size_t active_index) noexcept {
+    ResourceSelection selection;
+    const std::vector<ResourceRowRef> rows = resource_rows(snapshot);
+    const ResourceListWindow window =
+        resource_list_window(active_index, rows.size());
+    if (window.active_index >= rows.size()) {
+        return selection;
+    }
+    const ResourceRowRef& row = rows[window.active_index];
+    if (row.kind != ResourceRowKind::installed ||
+        row.index >= snapshot.packs.size()) {
+        return selection;
+    }
+    selection.valid = true;
+    selection.pack_index = row.index;
+    selection.managed = !snapshot.packs[row.index].external_readonly;
+    return selection;
+}
+
+// 更新语义成立的条件：选中受管语言包，且存在在线发行源。
+bool resource_update_mode(const ResourceSelection& selection,
+                           const ResourceSnapshot& snapshot) noexcept {
+    return selection.valid && selection.managed &&
+           snapshot.online_release_available;
+}
+
 // 选中行对应的在线动作：获取发行索引，或下载该 locale 的完整包。
 enum class ResourceOnlineAction {
     none = 0,
@@ -1066,6 +1103,10 @@ void paint_window(HWND window) noexcept {
                 online_action_locale(resource_data, rows, list_window.active_index);
             const GuidanceOnlineAction guidance_online = guidance_online_action(
                 resource_data, online_action, online_locale);
+            const ResourceSelection selection =
+                resource_selection(resource_data, ui.resource_active_index);
+            const bool update_mode =
+                resource_update_mode(selection, resource_data);
             // 绘制观测：记录这一帧真正写出的列表内容，供公开诊断核对
             // 引导卡片是否与语言包行叠绘。
             std::size_t rows_drawn = 0;
@@ -1078,16 +1119,19 @@ void paint_window(HWND window) noexcept {
                 resource_data.task.last_error.empty() ? 0xFF93C8C0u : 0xFFFF9B8Eu);
             for (std::size_t index = 0; index < 4; ++index) {
                 const bool available = resource_actions_available(resource_data);
+                const bool row_installed =
+                    list_window.active_index < total &&
+                    rows[list_window.active_index].kind ==
+                        ResourceRowKind::installed;
+                const bool row_external =
+                    row_installed &&
+                    resource_data.packs[
+                        rows[list_window.active_index].index].external_readonly;
                 bool enabled = available &&
                     (index != 2 ||
                         (list_window.active_index < total)) &&
                     (index != 3 ||
-                        (list_window.active_index < total &&
-                            rows[list_window.active_index].kind ==
-                                ResourceRowKind::installed &&
-                            resource_data.packs[
-                                rows[list_window.active_index].index]
-                                .external_readonly));
+                        (update_mode ? row_installed : row_external));
                 if (guidance_active) {
                     // 缺失引导：下载官方资源 / 选择目录 / 导入 ZIP / 稍后设置。
                     switch (index) {
@@ -1114,6 +1158,9 @@ void paint_window(HWND window) noexcept {
                 const wchar_t* label = resource_action_label(
                     language, index, guidance_active, resource_data.download,
                     online_action, online_locale, guidance_online);
+                if (update_mode && !guidance_active) {
+                    label = resource_ui_text(language).update_actions[index].data();
+                }
                 fill_round(target, brush, d.resource_action_rects[index],
                     enabled ? 0x10FFFFFFu : 0x06FFFFFFu, enabled ? 0.8 : 0.5, 6.0f);
                 stroke_round(target, brush, d.resource_action_rects[index],
@@ -1126,6 +1173,25 @@ void paint_window(HWND window) noexcept {
             }
 
             const RECT& list = d.resource_list_rect;
+            const RECT& startup_check_rect = d.startup_update_check_rect;
+            const bool startup_check = d.state.startup_update_check;
+            fill_round(target, brush, startup_check_rect,
+                startup_check ? 0x188CE5E8u : 0x0BFFFFFFu, 0.8, 6.0f);
+            stroke_round(target, brush, startup_check_rect,
+                startup_check ? 0x508CE5E8u : 0x16FFFFFFu, 6.0f);
+            const RECT checkbox{
+                startup_check_rect.left + 12,
+                startup_check_rect.top + 6,
+                startup_check_rect.left + 22,
+                startup_check_rect.top + 16};
+            fill_round(target, brush, checkbox,
+                startup_check ? 0xFF8CE5E8u : 0x2AFFFFFFu, 1.0, 2.0f);
+            draw_ui_text(ui, *resources.ui_layouts,
+                text.startup_update_check_label.data(), 12.0,
+                static_cast<double>(checkbox.right + 10),
+                static_cast<double>(startup_check_rect.top + 5.0),
+                startup_check ? 0xFFE8EEF1u : 0xFFAAB7BFu);
+
             fill_round(target, brush, list, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, list, 0x16FFFFFFu, 10.0f);
             if (card_owns_list) {
@@ -1449,6 +1515,14 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             return;
         }
     } else if (d.page == SettingsPage::resources) {
+        if (hit(d.startup_update_check_rect, x, y)) {
+            apply_mutation(control,
+                [enabled = !d.state.startup_update_check](SettingsState& state) {
+                    state.startup_update_check = enabled;
+                },
+                SettingsPage::resources, std::nullopt, true);
+            return;
+        }
         const bool guidance_active = resource_guidance_active(
             d.resources,
             d.resource_guidance_deferred);
@@ -1548,6 +1622,29 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 return;
             }
             if (index == 0 || index == 1) {
+                const ResourceSelection selection =
+                    resource_selection(
+                        resources, ui_resources(control)->resource_active_index);
+                const bool update_mode =
+                    resource_update_mode(selection, resources);
+                if (update_mode) {
+                    // 受管语言包已选中：前两个动作是检查更新与更新所选包。
+                    if (index == 0) {
+                        (void)try_request_resource(
+                            control,
+                            ResourceRequest{
+                                ResourceRequestKind::check_updates,
+                                L"", ""});
+                        return;
+                    }
+                    (void)try_request_resource(
+                        control,
+                        ResourceRequest{
+                            ResourceRequestKind::update_pack,
+                            L"",
+                            resources.packs[selection.pack_index].locale});
+                    return;
+                }
                 const std::wstring path = pick_resource_path(
                     control,
                     index == 0,
@@ -1596,12 +1693,42 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             }
             const ResourcePackSnapshot& pack =
                 resources.packs[row_ref.index];
+            const ResourceSelection selection =
+                resource_selection(
+                    resources, ui_resources(control)->resource_active_index);
+            const bool update_mode =
+                resource_update_mode(selection, resources);
+            if (update_mode) {
+                if (index == 2) {
+                    // 重装导入：选择本地 ZIP 后重装受管语言包。
+                    const std::wstring path = pick_resource_path(
+                        control, false, d.state.ui_language);
+                    if (path.empty()) {
+                        return;
+                    }
+                    (void)try_request_resource(
+                        control,
+                        ResourceRequest{
+                            ResourceRequestKind::reinstall_pack,
+                            path, ""});
+                    return;
+                }
+                if (index == 3) {
+                    // 移除受管包：只动受管快照，外部目录不受影响。
+                    (void)try_request_resource(
+                        control,
+                        ResourceRequest{
+                            ResourceRequestKind::remove_pack,
+                            pack.path, pack.locale});
+                    return;
+                }
+            }
             if (index == 3 && !pack.external_readonly) {
                 return;
             }
-            const ResourceRequestKind kind = index == 2
-                ? ResourceRequestKind::select_pack
-                : ResourceRequestKind::unlink_external;
+            const ResourceRequestKind kind = index == 3
+                ? ResourceRequestKind::unlink_external
+                : ResourceRequestKind::select_pack;
             (void)try_request_resource(
                 control, ResourceRequest{kind, pack.path, pack.locale});
             return;
@@ -1947,6 +2074,9 @@ void layout_rects(SettingsControl& control) noexcept {
     d.resource_action_rects[3] = RECT{
         static_cast<LONG>(kContentX + action_width + 10), action_top + 40,
         static_cast<LONG>(kContentX + kContentWidth), action_top + 70};
+    d.startup_update_check_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 155.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 177.0)};
 
     d.reset_page_rect = RECT{
         static_cast<LONG>(kPanelX + kPanelWidth - 248.0), static_cast<LONG>(kPanelY + kPanelHeight - 43.0),

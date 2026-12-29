@@ -122,6 +122,10 @@ enum class ResourceRequestKind : std::uint8_t {
     unlink_external = 4,
     fetch_release_catalog = 5,
     download_release = 6,
+    check_updates = 7,
+    update_pack = 8,
+    reinstall_pack = 9,
+    remove_pack = 10,
 };
 
 struct ResourceRequest {

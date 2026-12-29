@@ -11,6 +11,7 @@ namespace leonidaradio::settings::detail {
 
 struct ResourceUiText {
     std::array<std::wstring_view, 4> actions;
+    std::array<std::wstring_view, 4> update_actions;
     std::array<std::wstring_view, 4> guidance_actions;
     std::wstring_view resources_nav;
     std::wstring_view resources_description;
@@ -44,6 +45,7 @@ struct ResourceUiText {
     std::wstring_view release_row_available;
     std::wstring_view release_row_fetch_title;
     std::wstring_view release_row_fetch_meta;
+    std::wstring_view startup_update_check_label;
 };
 
 struct ResourceStatusTranslation {
@@ -248,6 +250,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
     UiLanguage language) noexcept {
     constexpr ResourceUiText simplified{
         .actions = {L"选择目录", L"导入 ZIP", L"选择包", L"解除外部关联"},
+        .update_actions = {L"检查更新", L"更新所选包", L"重装导入", L"移除受管包"},
         .guidance_actions = {L"下载官方资源", L"选择目录", L"导入 ZIP", L"稍后设置"},
         .resources_nav = L"资源管理",
         .resources_description = L"查看已安装语言包，选择目录或导入离线 ZIP。",
@@ -281,9 +284,11 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_available = L"可下载",
         .release_row_fetch_title = L"在线发行索引",
         .release_row_fetch_meta = L"获取官方发行索引与可下载完整包",
+        .startup_update_check_label = L"启动时检查语言包更新",
     };
     constexpr ResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
+        .update_actions = {L"檢查更新", L"更新所選包", L"重裝匯入", L"移除受管包"},
         .guidance_actions = {L"下載官方資源", L"選擇目錄", L"匯入 ZIP", L"稍後設定"},
         .resources_nav = L"資源管理",
         .resources_description = L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
@@ -317,9 +322,11 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_available = L"可下載",
         .release_row_fetch_title = L"線上發行索引",
         .release_row_fetch_meta = L"取得官方發行索引與可下載完整包",
+        .startup_update_check_label = L"啟動時檢查語言包更新",
     };
     constexpr ResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
+        .update_actions = {L"Check updates", L"Update pack", L"Reinstall ZIP", L"Remove managed"},
         .guidance_actions = {
             L"Download official pack",
             L"Select folder",
@@ -364,6 +371,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_fetch_title = L"Online release index",
         .release_row_fetch_meta =
             L"Fetch the official release index and downloadable packs",
+        .startup_update_check_label = L"Check for language pack updates at startup",
     };
     if (language == UiLanguage::english) {
         return english;
