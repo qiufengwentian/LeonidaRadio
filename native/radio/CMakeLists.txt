@@ -5,6 +5,9 @@ project(leonidaradio_radio LANGUAGES CXX)
 option(LEONIDARADIO_EXPERIMENTAL_PROBE
     "Build the standalone, read-only radio observation probe (never part of the production ASI)"
     OFF)
+option(LEONIDARADIO_NATIVE_SAMPLER
+    "Build the explicitly opt-in standalone GET_MUSIC_PLAYTIME diagnostic ASI (never part of production)"
+    OFF)
 
 add_library(leonidaradio_radio STATIC
     src/radio_playback.cpp
@@ -30,6 +33,43 @@ if(BUILD_TESTING)
     target_compile_options(leonidaradio_radio_tests PRIVATE /W4 /WX /utf-8)
     add_test(NAME leonidaradio_radio_tests COMMAND leonidaradio_radio_tests)
     set_tests_properties(leonidaradio_radio_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(leonidaradio_radio_native_sampler_tests
+        tests/radio_native_sampler_tests.cpp
+        src/radio_native_sampler.cpp
+    )
+    target_include_directories(leonidaradio_radio_native_sampler_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(leonidaradio_radio_native_sampler_tests PRIVATE cxx_std_20)
+    target_compile_definitions(leonidaradio_radio_native_sampler_tests PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_compile_options(leonidaradio_radio_native_sampler_tests PRIVATE /W4 /WX /utf-8)
+    add_test(NAME leonidaradio_radio_native_sampler_tests
+        COMMAND leonidaradio_radio_native_sampler_tests)
+    set_tests_properties(leonidaradio_radio_native_sampler_tests PROPERTIES TIMEOUT 30)
+endif()
+
+if(LEONIDARADIO_NATIVE_SAMPLER)
+    if(NOT WIN32)
+        message(FATAL_ERROR "The native radio sampler targets Windows x64 only")
+    endif()
+    if(NOT LEONIDARADIO_VICEHOOK_SDK)
+        message(FATAL_ERROR "Pass -DLEONIDARADIO_VICEHOOK_SDK=<ViceHook SDK directory>")
+    endif()
+    add_library(LeonidaRadioNativeSampler SHARED
+        src/radio_native_sampler_asi.cpp
+        src/radio_native_sampler.cpp
+    )
+    set_target_properties(LeonidaRadioNativeSampler PROPERTIES SUFFIX ".asi")
+    target_include_directories(LeonidaRadioNativeSampler PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        "${LEONIDARADIO_VICEHOOK_SDK}/inc")
+    target_compile_features(LeonidaRadioNativeSampler PRIVATE cxx_std_20)
+    target_link_libraries(LeonidaRadioNativeSampler PRIVATE
+        "${LEONIDARADIO_VICEHOOK_SDK}/lib/ViceHook.lib")
+    target_compile_definitions(LeonidaRadioNativeSampler PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_compile_options(LeonidaRadioNativeSampler PRIVATE /W4 /WX /utf-8)
 endif()
 
 if(LEONIDARADIO_EXPERIMENTAL_PROBE)

@@ -1392,26 +1392,29 @@ public:
             return;
         }
         port_ = ntohs(address.sin_port);
-        worker_ = std::thread([this] { serve_loop(); });
+        const SOCKET listener = listener_;
+        worker_ = std::thread([this, listener] { serve_loop(listener); });
     }
 
     ~LocalReleaseServer() {
         stop_.store(true, std::memory_order_release);
-        if (listener_ != INVALID_SOCKET) {
-            closesocket(listener_);
-            listener_ = INVALID_SOCKET;
-        }
-        // 客户端被取消后可能留下一个不再发送数据的连接：析构时一并关掉，
-        // 否则工作线程会一直阻塞在读请求上。
+        // 客户端被取消后可能留下一个不再发送数据的连接：析构时只做
+        // shutdown 唤醒阻塞调用，SOCKET 句柄始终由工作线程唯一关闭。
+        // 析构线程若同时 closesocket，会与工作线程并发关闭同一句柄并
+        // 触发 ntdll STATUS_INVALID_HANDLE (0xC0000008)。
         {
             std::lock_guard<std::mutex> guard(mutex_);
             if (client_ != INVALID_SOCKET) {
-                closesocket(client_);
-                client_ = INVALID_SOCKET;
+                shutdown(client_, SD_BOTH);
             }
         }
         if (worker_.joinable()) {
             worker_.join();
+        }
+        // listener 同样等工作线程停止使用后再关闭，避免与 accept/select 并发。
+        if (listener_ != INVALID_SOCKET) {
+            closesocket(listener_);
+            listener_ = INVALID_SOCKET;
         }
         if (winsock_ready_) {
             WSACleanup();
@@ -1445,10 +1448,31 @@ public:
     }
 
 private:
-    void serve_loop() {
+    void serve_loop(SOCKET listener) {
         while (!stop_.load(std::memory_order_acquire)) {
-            SOCKET client = accept(listener_, nullptr, nullptr);
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(listener, &readable);
+            timeval timeout = {};
+            timeout.tv_usec = 50 * 1000;
+            const int ready =
+                select(0, &readable, nullptr, nullptr, &timeout);
+            if (ready == SOCKET_ERROR) {
+                return;
+            }
+            if (ready == 0) {
+                continue;
+            }
+            SOCKET client = accept(listener, nullptr, nullptr);
             if (client == INVALID_SOCKET) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                client_ = client;
+            }
+            if (stop_.load(std::memory_order_acquire)) {
+                close_client(client);
                 return;
             }
             std::string request;
@@ -1485,17 +1509,13 @@ private:
                     status = 503;
                 }
             }
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                client_ = client;
-            }
             if (status != 200 || !known) {
                 const std::string header =
                     "HTTP/1.1 " + std::to_string(status) + " " +
                     (status == 503 ? "Service Unavailable" : "Not Found") +
                     "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 send_all(client, header);
-                closesocket(client);
+                close_client(client);
                 continue;
             }
             const std::string header =
@@ -1519,14 +1539,16 @@ private:
                 }
                 send_all(client, body.bytes.substr(offset, kChunkSize));
             }
-            closesocket(client);
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                if (client_ == client) {
-                    client_ = INVALID_SOCKET;
-                }
-            }
+            close_client(client);
         }
+    }
+
+    void close_client(SOCKET client) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (client_ == client) {
+            client_ = INVALID_SOCKET;
+        }
+        closesocket(client);
     }
 
     static void send_all(SOCKET client, const std::string& bytes) {
