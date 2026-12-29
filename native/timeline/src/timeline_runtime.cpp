@@ -451,6 +451,15 @@ struct TimelineRuntime::Impl {
         }
     }
 
+    void notify_commit_invalidated() noexcept {
+        try {
+            if (scenes.invalidate_commit) {
+                scenes.invalidate_commit();
+            }
+        } catch (...) {
+        }
+    }
+
     void signal_stop() noexcept {
         try {
             std::lock_guard lock(mutex);
@@ -461,6 +470,7 @@ struct TimelineRuntime::Impl {
             policy_refresh_pending = false;
             cached_cue_valid = false;
             status.stop_requested = true;
+            notify_commit_invalidated();
             coordinator_wake.notify_all();
             applied.notify_all();
             observer_wake.notify_all();
@@ -479,6 +489,7 @@ struct TimelineRuntime::Impl {
             cached_cue_valid = false;
             status.stop_requested = true;
             final_clear_done = true;
+            notify_commit_invalidated();
             coordinator_wake.notify_all();
             applied.notify_all();
             observer_wake.notify_all();
@@ -1406,6 +1417,7 @@ void TimelineRuntime::submit_playback(PlaybackSnapshot snapshot) noexcept {
         impl_->status.cue_id.clear();
         impl_->observed_generation = 0;
         ++impl_->presentation_epoch;
+        impl_->notify_commit_invalidated();
         impl_->coordinator_wake.notify_all();
         impl_->observer_wake.notify_all();
         impl_->applied.notify_all();

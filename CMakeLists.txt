@@ -257,6 +257,7 @@ if(BUILD_TESTING)
       port-copy-pin-retain-failure
       slow-settings-stop
       timeline-runtime-port
+      timeline-cue-settings-lifetime
       start-failure-cleanup
       preferred-locale
       resource-guidance-semantics)

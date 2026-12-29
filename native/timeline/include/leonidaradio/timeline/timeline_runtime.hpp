@@ -120,6 +120,11 @@ struct TimelineScenePort {
         hud::HudSceneCommitToken commit)> publish_cue;
     std::function<bool(const hud::HudScene& scene, hud::HudSceneCommitToken commit)> publish;
     std::function<TimelinePresentationObservation()> observe;
+    // Invoked after a new playback generation or stop supersedes the last
+    // submitted generation. Implementations may use it to drop any cached
+    // caption state; the callback must be short and must not call back into
+    // the timeline runtime.
+    std::function<void()> invalidate_commit;
 
     TimelineScenePort() = default;
     TimelineScenePort(const TimelineScenePort& other) {
@@ -129,12 +134,14 @@ struct TimelineScenePort {
         publish_cue = other.publish_cue;
         publish = other.publish;
         observe = other.observe;
+        invalidate_commit = other.invalidate_commit;
     }
     TimelineScenePort(TimelineScenePort&& other) noexcept
         : module_pin(std::move(other.module_pin)),
           publish_cue(std::move(other.publish_cue)),
           publish(std::move(other.publish)),
-          observe(std::move(other.observe)) {}
+          observe(std::move(other.observe)),
+          invalidate_commit(std::move(other.invalidate_commit)) {}
     TimelineScenePort& operator=(const TimelineScenePort& other) {
         if (this != &other) {
             TimelineScenePort temp(other);
@@ -149,6 +156,7 @@ struct TimelineScenePort {
             publish_cue = std::move(other.publish_cue);
             publish = std::move(other.publish);
             observe = std::move(other.observe);
+            invalidate_commit = std::move(other.invalidate_commit);
         }
         return *this;
     }
@@ -156,6 +164,7 @@ struct TimelineScenePort {
         publish_cue = {};
         publish = {};
         observe = {};
+        invalidate_commit = {};
         module_pin.release_handle();
     }
     void swap(TimelineScenePort& other) noexcept {
@@ -163,6 +172,7 @@ struct TimelineScenePort {
         publish_cue.swap(other.publish_cue);
         publish.swap(other.publish);
         observe.swap(other.observe);
+        invalidate_commit.swap(other.invalidate_commit);
     }
 };
 enum class TimelineStartError {

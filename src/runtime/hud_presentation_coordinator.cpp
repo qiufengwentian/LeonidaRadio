@@ -373,7 +373,11 @@ bool same_settings_state(
            left.han_spacing_percent == right.han_spacing_percent &&
            left.lyrics_mode == right.lyrics_mode &&
            left.bottom_caption_mode == right.bottom_caption_mode &&
-           left.bilingual_order == right.bilingual_order;
+           left.bilingual_order == right.bilingual_order &&
+           left.missing_translation_policy ==
+               right.missing_translation_policy &&
+           left.police_caption_mode == right.police_caption_mode &&
+           left.lyrics_mode_explicit == right.lyrics_mode_explicit;
 }
 
 // Owns the loader reference that keeps the module mapped while callback
@@ -472,7 +476,8 @@ struct HudPresentationCoordinator::Impl {
     bool production_resources = false;
     hud::HudScene timeline_scene;
     std::optional<resources::SubtitleCue> cached_cue;
-    hud::HudSceneCommitToken cached_commit;
+    std::atomic<std::uint64_t> commit_epoch{0};
+    std::uint64_t cached_cue_epoch = 0;
     bool has_cached_cue_commit = false;
     bool last_cue_visible = false;
     bool cached_cue_police = false;
@@ -643,6 +648,22 @@ struct HudPresentationCoordinator::Impl {
         }
     }
 
+    struct RefreshCommitContext {
+        const Impl* impl = nullptr;
+        std::uint64_t epoch = 0;
+    };
+
+    static bool refresh_commit_is_current(const void* raw) noexcept {
+        const auto* context = static_cast<const RefreshCommitContext*>(raw);
+        return context != nullptr && context->impl != nullptr &&
+               context->impl->commit_epoch.load(std::memory_order_acquire) ==
+                   context->epoch;
+    }
+
+    void invalidate_commit() noexcept {
+        commit_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     bool apply_settings(
         const settings::SettingsState& state,
         hud::HudScene& applied_scene) noexcept {
@@ -662,7 +683,9 @@ struct HudPresentationCoordinator::Impl {
                 return true;
             }
             if (has_timeline_scene && has_cached_cue_commit &&
-                cached_commit.current() && cached_cue.has_value()) {
+                cached_cue.has_value() &&
+                cached_cue_epoch ==
+                    commit_epoch.load(std::memory_order_acquire)) {
                 const hud::HudScene previous_timeline_scene = timeline_scene;
                 const bool previous_visible = last_cue_visible;
                 const auto policy = display_policy_for(
@@ -678,7 +701,15 @@ struct HudPresentationCoordinator::Impl {
                           formatted.bilingual ? &formatted.second_line : nullptr)
                     : hidden_scene(template_scene);
                 last_cue_visible = formatted.visible;
-                if (!publish_locked(false, state, cached_commit)) {
+                RefreshCommitContext refresh_context{
+                    this,
+                    cached_cue_epoch,
+                };
+                const hud::HudSceneCommitToken refresh_commit{
+                    &refresh_context,
+                    &Impl::refresh_commit_is_current,
+                };
+                if (!publish_locked(false, state, refresh_commit)) {
                     timeline_scene = previous_timeline_scene;
                     last_cue_visible = previous_visible;
                     active_policies[cached_cue_police ? 1 : 0] = previous_policy;
@@ -724,7 +755,7 @@ struct HudPresentationCoordinator::Impl {
             const hud::HudScene previous_scene = timeline_scene;
             const bool had_timeline_scene = has_timeline_scene;
             const std::optional<resources::SubtitleCue> previous_cue = cached_cue;
-            const hud::HudSceneCommitToken previous_commit = cached_commit;
+            const std::uint64_t previous_epoch = cached_cue_epoch;
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
             const bool previous_police = cached_cue_police;
@@ -732,7 +763,7 @@ struct HudPresentationCoordinator::Impl {
             timeline_scene = scene;
             has_timeline_scene = true;
             cached_cue.reset();
-            cached_commit = {};
+            cached_cue_epoch = 0;
             has_cached_cue_commit = false;
             cached_cue_police = false;
             last_cue_visible = scene.visible;
@@ -740,7 +771,7 @@ struct HudPresentationCoordinator::Impl {
                 timeline_scene = previous_scene;
                 has_timeline_scene = had_timeline_scene;
                 cached_cue = previous_cue;
-                cached_commit = previous_commit;
+                cached_cue_epoch = previous_epoch;
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
                 cached_cue_police = previous_police;
@@ -768,6 +799,8 @@ struct HudPresentationCoordinator::Impl {
             if (stop_signal.load(std::memory_order_acquire) || overlay == nullptr) {
                 return false;
             }
+            const std::uint64_t publish_epoch =
+                commit_epoch.load(std::memory_order_acquire);
             if (!commit.current()) {
                 return false;
             }
@@ -784,7 +817,7 @@ struct HudPresentationCoordinator::Impl {
             const hud::HudScene previous_scene = timeline_scene;
             const bool had_timeline_scene = has_timeline_scene;
             const std::optional<resources::SubtitleCue> previous_cue = cached_cue;
-            const hud::HudSceneCommitToken previous_commit = cached_commit;
+            const std::uint64_t previous_epoch = cached_cue_epoch;
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
             const bool previous_police = cached_cue_police;
@@ -796,7 +829,7 @@ struct HudPresentationCoordinator::Impl {
                 : hidden_scene(template_scene);
             has_timeline_scene = true;
             cached_cue = cue;
-            cached_commit = commit;
+            cached_cue_epoch = publish_epoch;
             has_cached_cue_commit = true;
             cached_cue_police = police;
             active_policies[police ? 1 : 0] = policy;
@@ -805,7 +838,7 @@ struct HudPresentationCoordinator::Impl {
                 timeline_scene = previous_scene;
                 has_timeline_scene = had_timeline_scene;
                 cached_cue = previous_cue;
-                cached_commit = previous_commit;
+                cached_cue_epoch = previous_epoch;
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
                 cached_cue_police = previous_police;
@@ -1392,9 +1425,12 @@ bool HudPresentationCoordinator::start(
             impl->template_scene = {};
             impl->timeline_scene = {};
             impl->cached_cue.reset();
-            impl->cached_commit = {};
+            impl->commit_epoch.store(0, std::memory_order_release);
+            impl->cached_cue_epoch = 0;
             impl->has_cached_cue_commit = false;
             impl->last_cue_visible = false;
+            impl->cached_cue_police = false;
+            impl->active_policies = {};
             impl->exited = false;
         }
 
@@ -1603,9 +1639,12 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->template_scene = {};
             impl->timeline_scene = {};
             impl->cached_cue.reset();
-            impl->cached_commit = {};
+            impl->commit_epoch.store(0, std::memory_order_release);
+            impl->cached_cue_epoch = 0;
             impl->has_cached_cue_commit = false;
             impl->last_cue_visible = false;
+            impl->cached_cue_police = false;
+            impl->active_policies = {};
             impl->exited = false;
         }
 
@@ -1661,6 +1700,10 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
         port.observe = [lease, impl = impl_]() {
             (void)lease;
             return impl->observe_timeline();
+        };
+        port.invalidate_commit = [lease, impl = impl_]() {
+            (void)lease;
+            impl->invalidate_commit();
         };
     } catch (...) {
         return {};
