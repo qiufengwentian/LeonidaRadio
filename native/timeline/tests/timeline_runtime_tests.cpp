@@ -137,6 +137,7 @@ using leonidaradio::settings::BilingualOrder;
 using leonidaradio::settings::CaptionMode;
 using leonidaradio::settings::MissingTranslationPolicy;
 using leonidaradio::timeline::PlaybackSnapshot;
+using leonidaradio::timeline::TimelineCaption;
 using leonidaradio::timeline::TimelineDisplayPolicy;
 using leonidaradio::timeline::TimelineHiddenReason;
 using leonidaradio::timeline::TimelineQueryPort;
@@ -145,6 +146,7 @@ using leonidaradio::timeline::TimelineRuntime;
 using leonidaradio::timeline::TimelineScenePort;
 using leonidaradio::timeline::TimelineStartError;
 using leonidaradio::timeline::TimelineStatus;
+using leonidaradio::timeline::format_caption;
 
 int failures = 0;
 
@@ -2827,6 +2829,893 @@ void test_display_policy_modes_missing_fallback_and_deduplication() {
     expect(runtime->wait_until_stopped(2000), "display policy runtime stops");
 }
 
+void test_public_format_caption_policy_contract() {
+    const SubtitleCue cue{
+        "format_audio", 0.0, 2.0, "Source line", "译文行", "host", "format_c001", 1};
+    const TimelineDisplayPolicy translation_policy{
+        CaptionMode::translation, BilingualOrder::translation_first,
+        MissingTranslationPolicy::fallback_original};
+    const TimelineDisplayPolicy original_policy{
+        CaptionMode::original, BilingualOrder::translation_first,
+        MissingTranslationPolicy::fallback_original};
+    const TimelineDisplayPolicy bilingual_translation_first{
+        CaptionMode::bilingual, BilingualOrder::translation_first,
+        MissingTranslationPolicy::fallback_original};
+    const TimelineDisplayPolicy bilingual_original_first{
+        CaptionMode::bilingual, BilingualOrder::original_first,
+        MissingTranslationPolicy::fallback_original};
+    const TimelineDisplayPolicy hide_missing_translation{
+        CaptionMode::translation, BilingualOrder::translation_first,
+        MissingTranslationPolicy::hide};
+    const TimelineDisplayPolicy bilingual_hide{
+        CaptionMode::bilingual, BilingualOrder::translation_first,
+        MissingTranslationPolicy::hide};
+
+    const TimelineCaption translated = format_caption(cue, translation_policy);
+    expect(translated.visible && !translated.bilingual &&
+               translated.first_line == L"译文行" &&
+               translated.second_line.empty(),
+           "formatter translation mode shows only the translation");
+    const TimelineCaption source_only = format_caption(cue, original_policy);
+    expect(source_only.visible && !source_only.bilingual &&
+               source_only.first_line == L"Source line",
+           "formatter original mode shows only the source");
+    const TimelineCaption ordered = format_caption(
+        cue, bilingual_translation_first);
+    expect(ordered.visible && ordered.bilingual &&
+               ordered.first_line == L"译文行" &&
+               ordered.second_line == L"Source line",
+           "formatter bilingual translation-first puts translation on top");
+    const TimelineCaption reversed = format_caption(
+        cue, bilingual_original_first);
+    expect(reversed.visible && reversed.bilingual &&
+               reversed.first_line == L"Source line" &&
+               reversed.second_line == L"译文行",
+           "formatter bilingual original-first puts source on top");
+
+    SubtitleCue identical = cue;
+    identical.translated_text = identical.source_text;
+    const TimelineCaption deduplicated = format_caption(
+        identical, bilingual_translation_first);
+    expect(deduplicated.visible && !deduplicated.bilingual &&
+               deduplicated.first_line == L"Source line",
+           "formatter collapses identical source and translation to one line");
+
+    SubtitleCue missing_translation = cue;
+    missing_translation.translated_text.clear();
+    const TimelineCaption fallback_translation = format_caption(
+        missing_translation, translation_policy);
+    expect(fallback_translation.visible &&
+               !fallback_translation.bilingual &&
+               fallback_translation.first_line == L"Source line",
+           "formatter translation mode falls back to source for missing translation");
+    const TimelineCaption fallback_bilingual = format_caption(
+        missing_translation, bilingual_translation_first);
+    expect(fallback_bilingual.visible &&
+               !fallback_bilingual.bilingual &&
+               fallback_bilingual.first_line == L"Source line",
+           "formatter bilingual mode falls back to source for missing translation");
+    const TimelineCaption hidden_translation = format_caption(
+        missing_translation, hide_missing_translation);
+    expect(!hidden_translation.visible &&
+               hidden_translation.first_line.empty(),
+           "formatter translation mode can hide missing translation");
+    const TimelineCaption hidden_bilingual = format_caption(
+        missing_translation, bilingual_hide);
+    expect(!hidden_bilingual.visible && hidden_bilingual.first_line.empty(),
+           "formatter bilingual mode can hide missing translation");
+    const TimelineDisplayPolicy original_hide{
+        CaptionMode::original, BilingualOrder::translation_first,
+        MissingTranslationPolicy::hide};
+    const TimelineCaption original_ignores_hide = format_caption(
+        missing_translation, original_hide);
+    expect(original_ignores_hide.visible &&
+               original_ignores_hide.first_line == L"Source line",
+           "formatter original mode ignores missing-translation hide setting");
+
+    SubtitleCue missing_source = cue;
+    missing_source.source_text.clear();
+    const TimelineCaption original_without_source = format_caption(
+        missing_source, original_policy);
+    expect(!original_without_source.visible,
+           "formatter original mode hides a cue without source text");
+    const TimelineCaption translation_without_source = format_caption(
+        missing_source, translation_policy);
+    expect(translation_without_source.visible &&
+               translation_without_source.first_line == L"译文行",
+           "formatter translation mode still shows translation without source text");
+    const TimelineCaption bilingual_without_source = format_caption(
+        missing_source, bilingual_translation_first);
+    expect(bilingual_without_source.visible &&
+               !bilingual_without_source.bilingual &&
+               bilingual_without_source.first_line == L"译文行",
+           "formatter bilingual mode shows translation alone when source is missing");
+
+    SubtitleCue empty_text = cue;
+    empty_text.source_text.clear();
+    empty_text.translated_text.clear();
+    expect(!format_caption(empty_text, bilingual_translation_first).visible &&
+               !format_caption(empty_text, bilingual_hide).visible,
+           "formatter hides a cue whose source and translation are both empty");
+}
+
+void test_display_policy_publishes_raw_cue_through_public_cue_port() {
+    struct CuePortState {
+        std::mutex mutex;
+        SubtitleCue cue{};
+        std::vector<HudScene> scenes;
+        SubtitleCue last_cue{};
+        TimelineDisplayPolicy last_policy{};
+        int cue_publishes = 0;
+        int scene_publishes = 0;
+    };
+    auto state = std::make_shared<CuePortState>();
+    state->cue = SubtitleCue{
+        "policy_audio", 0.0, 10.0, "Original line", "译 line", "host",
+        "policy_c001", 1};
+    TimelineQueryPort query;
+    query.query_at_seconds = [state](const std::string&, double) {
+        QueryResult result;
+        std::lock_guard lock(state->mutex);
+        result.cue = state->cue;
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish_cue = [state](
+                           const SubtitleCue& cue,
+                           TimelineDisplayPolicy policy,
+                           const HudScene& scene,
+                           HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        ++state->cue_publishes;
+        state->last_cue = cue;
+        state->last_policy = policy;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        ++state->scene_publishes;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        const bool visible =
+            !state->scenes.empty() && state->scenes.back().visible;
+        return TimelinePresentationObservation{true, visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "publish_cue runtime starts");
+    if (!runtime) return;
+    int startup_scene_publishes = 0;
+    {
+        std::lock_guard lock(state->mutex);
+        startup_scene_publishes = state->scene_publishes;
+    }
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 1000, true});
+    expect(runtime->wait_until_presented(2000), "publish_cue caption presents");
+    {
+        std::lock_guard lock(state->mutex);
+        const TimelineDisplayPolicy default_policy{};
+        expect(state->cue_publishes == 1 &&
+                   state->scene_publishes == startup_scene_publishes,
+               "visible cue uses publish_cue instead of the plain scene publish");
+        expect(state->last_cue.cue_id == "policy_c001" &&
+                   state->last_cue.source_text == "Original line" &&
+                   state->last_cue.translated_text == "译 line" &&
+                   state->last_cue.audio_id == "policy_audio",
+               "publish_cue receives the unformatted raw cue");
+        expect(state->last_policy == default_policy,
+               "publish_cue receives the default display policy");
+        expect(!state->scenes.empty() && state->scenes.back().visible &&
+                   state->scenes.back().lines.size() == 1 &&
+                   state->scenes.back().lines[0].text == L"译 line",
+               "publish_cue receives the formatted scene for that policy");
+    }
+
+    const TimelineDisplayPolicy reversed{
+        CaptionMode::bilingual, BilingualOrder::original_first,
+        MissingTranslationPolicy::fallback_original};
+    expect(runtime->set_display_policy(reversed),
+           "publish_cue runtime switches to original-first bilingual");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 2 &&
+               scene.lines[0].text == L"Original line" &&
+               scene.lines[1].text == L"译 line";
+    }, 2000), "publish_cue port republishes the reversed bilingual scene");
+    {
+        std::lock_guard lock(state->mutex);
+        expect(state->cue_publishes == 2 && state->last_policy == reversed,
+               "policy refresh calls publish_cue with the updated policy");
+        expect(state->last_cue.source_text == "Original line" &&
+                   state->last_cue.translated_text == "译 line",
+               "policy refresh passes the cached raw cue unchanged");
+    }
+
+    const TimelineDisplayPolicy hide_policy{
+        CaptionMode::translation, BilingualOrder::translation_first,
+        MissingTranslationPolicy::hide};
+    expect(runtime->set_display_policy(hide_policy),
+           "publish_cue runtime switches to hidden missing translation");
+    {
+        std::lock_guard lock(state->mutex);
+        state->cue.translated_text.clear();
+    }
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 1200, true});
+    expect(runtime->wait_until_settled(2000),
+           "hidden missing translation settles");
+    expect(wait_for_hud([&]() { return !runtime->current_scene().visible; }, 2000),
+           "hidden missing translation clears the visible scene");
+    {
+        std::lock_guard lock(state->mutex);
+        expect(state->cue_publishes == 2,
+               "hidden cues do not call publish_cue");
+        expect(state->scene_publishes > startup_scene_publishes,
+               "hidden cues still use the plain scene publish");
+    }
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "publish_cue runtime stops");
+}
+
+void test_policy_change_while_query_blocked_is_nonblocking_and_latest_policy_wins() {
+    struct BlockedQuery {
+        std::mutex mutex;
+        std::condition_variable gate;
+        bool entered = false;
+        bool release = false;
+        bool finished = false;
+    };
+    auto blocked = std::make_shared<BlockedQuery>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [blocked](const std::string& audio_id, double) {
+        std::unique_lock lock(blocked->mutex);
+        blocked->entered = true;
+        blocked->gate.notify_all();
+        blocked->gate.wait(lock, [blocked]() { return blocked->release; });
+        QueryResult result;
+        result.cue = SubtitleCue{
+            audio_id, 0.0, 10.0, "Original line", "译 line", "host",
+            "blocked_policy_c001", 1};
+        blocked->finished = true;
+        blocked->gate.notify_all();
+        return result;
+    };
+    struct PublishedState {
+        std::mutex mutex;
+        std::vector<HudScene> visible_scenes;
+        bool rendered_visible = false;
+    };
+    auto published = std::make_shared<PublishedState>();
+    TimelineScenePort port;
+    port.publish = [published](
+                       const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(published->mutex);
+        if (!commit.current()) return false;
+        published->rendered_visible = scene.visible;
+        if (scene.visible) published->visible_scenes.push_back(scene);
+        return true;
+    };
+    port.observe = [published]() {
+        std::lock_guard lock(published->mutex);
+        return TimelinePresentationObservation{
+            true, published->rendered_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "blocked-query policy runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 500, true});
+    {
+        std::unique_lock lock(blocked->mutex);
+        expect(blocked->gate.wait_for(lock, std::chrono::seconds(2), [blocked]() {
+                   return blocked->entered;
+               }),
+               "query blocks before the policy update");
+    }
+    const TimelineDisplayPolicy reversed{
+        CaptionMode::bilingual, BilingualOrder::original_first,
+        MissingTranslationPolicy::fallback_original};
+    const auto update_started = std::chrono::steady_clock::now();
+    const bool policy_accepted = runtime->set_display_policy(reversed);
+    const auto update_elapsed =
+        std::chrono::steady_clock::now() - update_started;
+    expect(policy_accepted,
+           "policy update is accepted while the query port is blocked");
+    expect(update_elapsed < std::chrono::milliseconds(150),
+           "policy update does not wait for a blocked query");
+    {
+        std::lock_guard lock(blocked->mutex);
+        expect(!blocked->finished,
+               "blocked query stays blocked while the policy update returns");
+    }
+    {
+        std::lock_guard lock(blocked->mutex);
+        blocked->release = true;
+    }
+    blocked->gate.notify_all();
+    expect(runtime->wait_until_presented(2000),
+           "policy updated query presents after release");
+    const HudScene scene = runtime->current_scene();
+    expect(scene.visible && scene.lines.size() == 2 &&
+               scene.lines[0].text == L"Original line" &&
+               scene.lines[1].text == L"译 line",
+           "query result is formatted with the latest policy, not the policy at submit time");
+    {
+        std::lock_guard lock(published->mutex);
+        expect(!published->visible_scenes.empty(),
+               "latest-policy query publishes a visible scene");
+        for (const HudScene& item : published->visible_scenes) {
+            expect(item.lines.size() == 2 &&
+                       !item.lines.empty() &&
+                       item.lines[0].text == L"Original line",
+                   "no visible scene is published with the stale pre-update policy");
+        }
+    }
+    expect(runtime->status().showing() &&
+               runtime->status().cue_id == "blocked_policy_c001",
+           "blocked-query policy runtime reports the latest cue as showing");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000),
+           "blocked-query policy runtime stops");
+}
+
+void test_policy_refresh_does_not_block_on_publish_and_stale_refresh_cannot_commit() {
+    struct RefreshGate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool block_old_bilingual = false;
+        bool entered = false;
+        bool release = false;
+        int stale_commit_checks = 0;
+    };
+    auto gate = std::make_shared<RefreshGate>();
+    struct RefreshState {
+        std::mutex mutex;
+        std::vector<HudScene> scenes;
+        bool rendered_visible = false;
+        bool old_refresh_accepted = false;
+    };
+    auto state = std::make_shared<RefreshState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        QueryResult result;
+        if (audio_id == "old_track") {
+            result.cue = SubtitleCue{
+                audio_id, 0.0, 10.0, "Old source", "旧译", "host",
+                "old_refresh_c001", 1};
+        } else if (audio_id == "new_track") {
+            result.cue = SubtitleCue{
+                audio_id, 0.0, 10.0, "New source", "新译", "host",
+                "new_refresh_c001", 1};
+        }
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish_cue = [gate, state](
+                           const SubtitleCue& cue,
+                           TimelineDisplayPolicy policy,
+                           const HudScene& scene,
+                           HudSceneCommitToken commit) {
+        if (cue.cue_id == "old_refresh_c001" &&
+            policy.mode == CaptionMode::bilingual) {
+            std::unique_lock gate_lock(gate->mutex);
+            if (gate->block_old_bilingual) {
+                gate->entered = true;
+                gate->changed.notify_all();
+                gate->changed.wait(
+                    gate_lock, [gate]() { return gate->release; });
+            }
+            const bool current = commit.current();
+            std::lock_guard lock(state->mutex);
+            if (!current) {
+                ++gate->stale_commit_checks;
+                return false;
+            }
+            state->old_refresh_accepted = true;
+            state->rendered_visible = scene.visible;
+            state->scenes.push_back(scene);
+            return true;
+        }
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->rendered_visible = scene.visible;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->rendered_visible = scene.visible;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        return TimelinePresentationObservation{
+            true, state->rendered_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "refresh-gate runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"old_track", "policy-rev", 500, true});
+    expect(runtime->wait_until_presented(2000), "old caption presents");
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->block_old_bilingual = true;
+    }
+    const TimelineDisplayPolicy bilingual{
+        CaptionMode::bilingual, BilingualOrder::translation_first,
+        MissingTranslationPolicy::fallback_original};
+    const auto update_started = std::chrono::steady_clock::now();
+    const bool update_accepted = runtime->set_display_policy(bilingual);
+    const auto update_elapsed =
+        std::chrono::steady_clock::now() - update_started;
+    expect(update_accepted, "policy update accepted while publish is blocked");
+    expect(update_elapsed < std::chrono::milliseconds(150),
+           "policy update does not block on a pending publish callback");
+    {
+        std::unique_lock lock(gate->mutex);
+        expect(gate->changed.wait_for(
+                   lock, std::chrono::seconds(2),
+                   [gate]() { return gate->entered; }),
+               "bilingual refresh enters the blocked publish callback");
+    }
+    runtime->submit_playback(
+        PlaybackSnapshot{"new_track", "policy-rev", 500, true});
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->release = true;
+    }
+    gate->changed.notify_all();
+    expect(runtime->wait_until_presented(2000),
+           "new generation presents while the stale refresh is released");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 2 &&
+               scene.lines[0].text == L"新译" &&
+               scene.lines[1].text == L"New source";
+    }, 2000), "new cue uses the latest bilingual policy");
+    {
+        std::lock_guard lock(gate->mutex);
+        expect(gate->stale_commit_checks == 1,
+               "stale policy refresh observes an invalid commit token");
+    }
+    {
+        std::lock_guard lock(state->mutex);
+        expect(!state->old_refresh_accepted,
+               "stale policy refresh is rejected at the scene commit point");
+    }
+    const TimelineStatus status = runtime->status();
+    expect(status.generation == 2 && status.cue_id == "new_refresh_c001" &&
+               status.hidden_reason == TimelineHiddenReason::none &&
+               status.showing(),
+           "stale refresh cannot overwrite the newer generation status");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "refresh-gate runtime stops");
+}
+
+void test_policy_refresh_scene_rejection_clears_old_caption_and_recovers() {
+    struct RejectState {
+        std::mutex mutex;
+        bool reject_bilingual = false;
+        bool rendered_visible = false;
+        int rejected = 0;
+    };
+    auto state = std::make_shared<RejectState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        QueryResult result;
+        result.cue = SubtitleCue{
+            audio_id, 0.0, 10.0, "Original line", "译 line", "host",
+            "reject_policy_c001", 1};
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish_cue = [state](
+                           const SubtitleCue&,
+                           TimelineDisplayPolicy policy,
+                           const HudScene& scene,
+                           HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        if (policy.mode == CaptionMode::bilingual && state->reject_bilingual) {
+            ++state->rejected;
+            return false;
+        }
+        state->rendered_visible = scene.visible;
+        return true;
+    };
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->rendered_visible = scene.visible;
+        return true;
+    };
+    port.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        return TimelinePresentationObservation{
+            true, state->rendered_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "policy-rejection runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 500, true});
+    expect(runtime->wait_until_presented(2000),
+           "baseline translation caption presents");
+    {
+        std::lock_guard lock(state->mutex);
+        state->reject_bilingual = true;
+    }
+    expect(runtime->set_display_policy(TimelineDisplayPolicy{
+               CaptionMode::bilingual, BilingualOrder::translation_first,
+               MissingTranslationPolicy::fallback_original}),
+           "bilingual refresh requested against rejecting port");
+    expect(wait_for_hud([&]() {
+        return runtime->status().hidden_reason ==
+                   TimelineHiddenReason::scene_rejected &&
+               !runtime->current_scene().visible &&
+               runtime->current_scene().lines.empty();
+    }, 2000), "rejected policy refresh safely clears the old visible caption");
+    expect(!runtime->status().showing() &&
+               !runtime->status().accepted_visible,
+           "rejected policy refresh does not report the old caption as visible");
+    {
+        std::lock_guard lock(state->mutex);
+        expect(state->rejected == 1 && !state->rendered_visible,
+               "rejected refresh is cleared at the public scene port");
+        state->reject_bilingual = false;
+    }
+    expect(runtime->set_display_policy(TimelineDisplayPolicy{
+               CaptionMode::bilingual, BilingualOrder::original_first,
+               MissingTranslationPolicy::fallback_original}),
+           "later policy change requests recovery");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 2 &&
+               scene.lines[0].text == L"Original line" &&
+               scene.lines[1].text == L"译 line";
+    }, 2000), "cached raw cue recovers after the scene port accepts again");
+    expect(runtime->wait_until_presented(2000) &&
+               runtime->status().showing() &&
+               runtime->status().hidden_reason == TimelineHiddenReason::none,
+           "recovered policy refresh is confirmed by the presentation observer");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000),
+           "policy-rejection runtime stops");
+}
+
+void test_policy_refresh_clear_rejection_retries_until_port_recovers() {
+    struct ClearState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool caption_seen = false;
+        bool allow_clear = false;
+        bool rendered_visible = false;
+        int rejected_clears = 0;
+    };
+    auto state = std::make_shared<ClearState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        QueryResult result;
+        result.cue = SubtitleCue{
+            audio_id, 0.0, 10.0, "Original line", "", "host",
+            "hide_policy_c001", 1};
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish_cue = [state](
+                           const SubtitleCue&,
+                           TimelineDisplayPolicy,
+                           const HudScene& scene,
+                           HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->caption_seen = true;
+        state->rendered_visible = scene.visible;
+        return true;
+    };
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::unique_lock lock(state->mutex);
+        if (!commit.current()) return false;
+        if (scene.visible) {
+            state->caption_seen = true;
+            state->rendered_visible = true;
+            return true;
+        }
+        if (!state->caption_seen) return true;
+        if (state->allow_clear) {
+            state->rendered_visible = false;
+            return true;
+        }
+        ++state->rejected_clears;
+        state->changed.notify_all();
+        return false;
+    };
+    port.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        return TimelinePresentationObservation{
+            true, state->rendered_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "clear-rejection policy runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 500, true});
+    expect(runtime->wait_until_presented(2000),
+           "untranslated fallback caption presents before hide policy");
+    expect(runtime->current_scene().visible &&
+               runtime->current_scene().lines.size() == 1 &&
+               runtime->current_scene().lines[0].text == L"Original line",
+           "fallback caption shows source text");
+    expect(runtime->set_display_policy(TimelineDisplayPolicy{
+               CaptionMode::translation, BilingualOrder::translation_first,
+               MissingTranslationPolicy::hide}),
+           "hide policy requested against rejecting clear port");
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(
+                   lock, std::chrono::seconds(2),
+                   [state]() { return state->rejected_clears >= 2; }),
+               "rejected policy clear is retried while the old scene is visible");
+    }
+    expect(wait_for_hud([&]() {
+        return runtime->status().hidden_reason ==
+               TimelineHiddenReason::scene_rejected;
+    }, 2000), "rejected hide refresh reports scene_rejected");
+    expect(!runtime->status().showing(),
+           "rejected hide refresh never reports the hidden cue as showing");
+    {
+        std::lock_guard lock(state->mutex);
+        state->allow_clear = true;
+    }
+    state->changed.notify_all();
+    expect(wait_for_hud([&]() {
+        return !state->rendered_visible && !runtime->current_scene().visible &&
+               runtime->current_scene().lines.empty();
+    }, 2000), "deferred policy clear retries until the port recovers");
+    expect(!runtime->status().showing(),
+           "recovered policy clear remains hidden");
+    expect(runtime->set_display_policy(TimelineDisplayPolicy{
+               CaptionMode::original, BilingualOrder::translation_first,
+               MissingTranslationPolicy::fallback_original}),
+           "original policy requests recovery after clear rejection");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines[0].text == L"Original line";
+    }, 2000), "cached cue recovers visibly after a rejected policy clear");
+    expect(runtime->wait_until_presented(2000) &&
+               runtime->status().showing(),
+           "recovered caption after rejected policy clear is presented");
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000),
+           "clear-rejection policy runtime stops");
+}
+
+void test_policy_refresh_while_observation_blocked_updates_scene_and_stops() {
+    struct ObserverState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool block_observer = false;
+        bool observer_entered = false;
+        bool release_observer = false;
+        bool rendered_visible = false;
+    };
+    auto state = std::make_shared<ObserverState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        QueryResult result;
+        result.cue = SubtitleCue{
+            audio_id, 0.0, 10.0, "Original line", "译 line", "host",
+            "observer_policy_c001", 1};
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->rendered_visible = scene.visible;
+        state->changed.notify_all();
+        return true;
+    };
+    port.observe = [state]() {
+        std::unique_lock lock(state->mutex);
+        if (state->block_observer && state->rendered_visible) {
+            state->observer_entered = true;
+            state->changed.notify_all();
+            state->changed.wait(
+                lock, [state]() { return state->release_observer; });
+        }
+        return TimelinePresentationObservation{
+            true, state->rendered_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "blocked-observer policy runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 500, true});
+    expect(runtime->wait_until_presented(2000),
+           "baseline caption is observed before blocking the observer");
+    {
+        std::lock_guard lock(state->mutex);
+        state->block_observer = true;
+    }
+    {
+        std::unique_lock lock(state->mutex);
+        expect(state->changed.wait_for(
+                   lock, std::chrono::seconds(2),
+                   [state]() { return state->observer_entered; }),
+               "presentation observation callback blocks");
+    }
+    const TimelineDisplayPolicy bilingual{
+        CaptionMode::bilingual, BilingualOrder::translation_first,
+        MissingTranslationPolicy::fallback_original};
+    const auto update_started = std::chrono::steady_clock::now();
+    const bool update_accepted = runtime->set_display_policy(bilingual);
+    const auto update_elapsed =
+        std::chrono::steady_clock::now() - update_started;
+    expect(update_accepted && update_elapsed < std::chrono::milliseconds(150),
+           "policy update does not block on a blocked observation callback");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 2 &&
+               scene.lines[0].text == L"译 line" &&
+               scene.lines[1].text == L"Original line";
+    }, 2000), "policy refresh publishes the bilingual scene while observation blocks");
+    const auto stop_started = std::chrono::steady_clock::now();
+    runtime->request_stop();
+    expect(std::chrono::steady_clock::now() - stop_started <
+               std::chrono::milliseconds(150),
+           "request_stop returns while the observation callback is blocked");
+    expect(runtime->wait_until_stopped(600),
+           "stop clears the scene while observation remains blocked");
+    expect(!runtime->current_scene().visible &&
+               runtime->current_scene().lines.empty(),
+           "stop final scene stays hidden even after a blocked policy refresh");
+    {
+        std::lock_guard lock(state->mutex);
+        state->release_observer = true;
+    }
+    state->changed.notify_all();
+    runtime.reset();
+}
+
+void test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin() {
+    HMODULE version_module = LoadLibraryW(L"version.dll");
+    expect(version_module != nullptr, "version.dll loads for module pin contract");
+    if (version_module == nullptr) return;
+    int publish_cue_calls = 0;
+    int publish_calls = 0;
+    int observe_calls = 0;
+    TimelineScenePort port;
+    port.module_pin =
+        leonidaradio::hud::detail::PortModulePin(version_module);
+    port.publish_cue = [&publish_cue_calls](
+                           const SubtitleCue&,
+                           TimelineDisplayPolicy,
+                           const HudScene&,
+                           HudSceneCommitToken) {
+        ++publish_cue_calls;
+        return true;
+    };
+    port.publish = [&publish_calls](const HudScene&, HudSceneCommitToken) {
+        ++publish_calls;
+        return true;
+    };
+    port.observe = [&observe_calls]() {
+        ++observe_calls;
+        return TimelinePresentationObservation{true, false, false, false};
+    };
+    const SubtitleCue cue{
+        "port_audio", 0.0, 1.0, "src", "译", "host", "port_c001", 1};
+    HudScene visible_scene = hidden_template();
+    visible_scene.visible = true;
+
+    TimelineScenePort copied(port);
+    expect(copied.module_pin.handle != nullptr &&
+               copied.module_pin.handle == port.module_pin.handle,
+           "copy retains the module pin");
+    expect(static_cast<bool>(copied.publish_cue) &&
+               static_cast<bool>(copied.publish) &&
+               static_cast<bool>(copied.observe),
+           "copy keeps publish_cue, publish and observe callbacks");
+    if (copied.publish_cue && copied.observe) {
+        (void)copied.publish_cue(
+            cue, TimelineDisplayPolicy{}, visible_scene, {});
+        (void)copied.observe();
+    }
+    expect(publish_cue_calls == 1 && observe_calls == 1,
+           "copied callbacks still invoke publish_cue and observe targets");
+
+    TimelineScenePort moved(std::move(copied));
+    expect(copied.module_pin.handle == nullptr && !copied.publish_cue &&
+               !copied.publish && !copied.observe,
+           "move leaves callbacks and module pin empty in the source");
+    expect(moved.module_pin.handle != nullptr &&
+               static_cast<bool>(moved.publish_cue) &&
+               static_cast<bool>(moved.publish) &&
+               static_cast<bool>(moved.observe),
+           "move keeps publish_cue and module pin in the destination");
+    if (moved.publish) {
+        (void)moved.publish(visible_scene, {});
+    }
+    expect(publish_calls == 1, "moved publish callback still works");
+
+    int swapped_calls = 0;
+    TimelineScenePort other;
+    other.publish_cue = [&swapped_calls](
+                            const SubtitleCue&,
+                            TimelineDisplayPolicy,
+                            const HudScene&,
+                            HudSceneCommitToken) {
+        ++swapped_calls;
+        return true;
+    };
+    other.swap(port);
+    expect(port.module_pin.handle == nullptr &&
+               static_cast<bool>(port.publish_cue) && !port.publish &&
+               !port.observe,
+           "swap exchanges callbacks and moves the module pin out of the original port");
+    expect(other.module_pin.handle != nullptr &&
+               static_cast<bool>(other.publish_cue) &&
+               static_cast<bool>(other.publish) &&
+               static_cast<bool>(other.observe),
+           "swap moves pinned callbacks into the other port");
+    if (port.publish_cue) {
+        (void)port.publish_cue(
+            cue, TimelineDisplayPolicy{}, visible_scene, {});
+    }
+    if (other.publish_cue) {
+        (void)other.publish_cue(
+            cue, TimelineDisplayPolicy{}, visible_scene, {});
+    }
+    expect(publish_cue_calls == 2 && swapped_calls == 1,
+           "swap exchanges publish_cue targets instead of copying them");
+
+    moved = std::move(other);
+    expect(other.module_pin.handle == nullptr && !other.publish_cue &&
+               !other.publish && !other.observe,
+           "move assignment transfers callbacks and module pin");
+    moved.clear_callbacks();
+    expect(!moved.publish_cue && !moved.publish && !moved.observe &&
+               moved.module_pin.handle == nullptr,
+           "clear_callbacks clears publish_cue and releases the module pin");
+    expect(GetModuleHandleW(L"version.dll") == nullptr,
+           "clearing the final retained port releases the pinned module reference");
+}
+
 }  // namespace
 
 int main() {
@@ -2862,6 +3751,14 @@ int main() {
     test_preclear_rejection_recovers_while_query_stays_blocked();
     test_no_cue_compensation_recovers_after_clear_rejection();
     test_display_policy_modes_missing_fallback_and_deduplication();
+    test_public_format_caption_policy_contract();
+    test_display_policy_publishes_raw_cue_through_public_cue_port();
+    test_policy_change_while_query_blocked_is_nonblocking_and_latest_policy_wins();
+    test_policy_refresh_does_not_block_on_publish_and_stale_refresh_cannot_commit();
+    test_policy_refresh_scene_rejection_clears_old_caption_and_recovers();
+    test_policy_refresh_clear_rejection_retries_until_port_recovers();
+    test_policy_refresh_while_observation_blocked_updates_scene_and_stops();
+    test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin();
     test_start_allocation_failure_returns_safe_error_and_releases_cleanup();
     test_retry_allocation_failure_does_not_terminate_or_lose_runtime();
     if (failures != 0) {
