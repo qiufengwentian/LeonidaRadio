@@ -437,6 +437,96 @@ void test_spacing_only_save_follows_system_change_on_restart() {
     pump_messages(40);
 }
 
+void test_json_key_order_does_not_change_language_intent() {
+    const std::string mode_first =
+        "{\n  \"schema_version\": 1,\n"
+        "  \"ui_language_mode\": \"auto\",\n  \"ui_language\": \"zh-TW\"\n}\n";
+    const std::string language_first =
+        "{\n  \"schema_version\": 1,\n"
+        "  \"ui_language\": \"zh-TW\",\n  \"ui_language_mode\": \"auto\"\n}\n";
+    const std::string manual_mode_first =
+        "{\n  \"schema_version\": 1,\n"
+        "  \"ui_language_mode\": \"manual\",\n  \"ui_language\": \"zh-TW\"\n}\n";
+    const std::string manual_language_first =
+        "{\n  \"schema_version\": 1,\n"
+        "  \"ui_language\": \"zh-TW\",\n  \"ui_language_mode\": \"manual\"\n}\n";
+
+    auto load_text = [](const std::filesystem::path& path, const std::string& text) {
+        write_file(path, text);
+        SettingsState loaded{};
+        return std::pair{load_settings_file(path, loaded), loaded};
+    };
+
+    const std::filesystem::path config = config_path(L"i18n-json-order");
+    {
+        auto [status, loaded] = load_text(config, mode_first);
+        CHECK(status == LoadStatus::loaded);
+        CHECK(loaded.ui_language == UiLanguage::traditional_chinese);
+        CHECK(!loaded.ui_language_manual);
+    }
+    {
+        auto [status, loaded] = load_text(config, language_first);
+        CHECK(status == LoadStatus::loaded);
+        CHECK(loaded.ui_language == UiLanguage::traditional_chinese);
+        CHECK(!loaded.ui_language_manual);
+    }
+    {
+        auto [status, loaded] = load_text(config, manual_mode_first);
+        CHECK(status == LoadStatus::loaded);
+        CHECK(loaded.ui_language == UiLanguage::traditional_chinese);
+        CHECK(loaded.ui_language_manual);
+    }
+    {
+        auto [status, loaded] = load_text(config, manual_language_first);
+        CHECK(status == LoadStatus::loaded);
+        CHECK(loaded.ui_language == UiLanguage::traditional_chinese);
+        CHECK(loaded.ui_language_manual);
+    }
+
+    auto preferred = std::make_shared<std::vector<std::wstring>>(
+        std::vector<std::wstring>{L"zh-Hant-TW", L"en-US"});
+    SettingsOptions options = make_dynamic_options(config, preferred);
+    {
+        std::unique_ptr<SettingsController> controller;
+        CHECK(SettingsController::start(options, controller));
+        if (!controller) {
+            return;
+        }
+        CHECK(controller->diagnostics().load_status == LoadStatus::loaded);
+        CHECK(controller->state().ui_language == UiLanguage::traditional_chinese);
+        controller->request_stop();
+        CHECK(controller->wait_until_exited(3000));
+        pump_messages(40);
+    }
+
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    if (!restarted) {
+        return;
+    }
+    CHECK(restarted->diagnostics().load_status == LoadStatus::loaded);
+    CHECK(restarted->state().ui_language == UiLanguage::traditional_chinese);
+    restarted->request_stop();
+    CHECK(restarted->wait_until_exited(3000));
+    pump_messages(40);
+
+    {
+        auto [status, loaded] = load_text(config, language_first);
+        CHECK(status == LoadStatus::loaded);
+        CHECK(!loaded.ui_language_manual);
+    }
+    std::unique_ptr<SettingsController> language_first_restart;
+    CHECK(SettingsController::start(options, language_first_restart));
+    if (!language_first_restart) {
+        return;
+    }
+    CHECK(language_first_restart->diagnostics().load_status == LoadStatus::loaded);
+    CHECK(language_first_restart->state().ui_language == UiLanguage::traditional_chinese);
+    language_first_restart->request_stop();
+    CHECK(language_first_restart->wait_until_exited(3000));
+    pump_messages(40);
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +534,7 @@ int main() {
     test_unmatched_and_legacy_config();
     test_reset_redetects_current_provider_and_ui_click_marks_manual();
     test_spacing_only_save_follows_system_change_on_restart();
+    test_json_key_order_does_not_change_language_intent();
     if (failures != 0) {
         std::fprintf(stderr, "%d ui language checks failed\n", failures);
         return 1;

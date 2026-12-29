@@ -129,13 +129,15 @@ public:
     explicit FlatJsonParser(std::string_view input) noexcept : input_(input) {}
 
     bool parse(SettingsState& raw) noexcept {
+        has_ui_language_mode_ = false;
+        has_legacy_ui_language_ = false;
         skip_space();
         if (!consume('{')) {
             return false;
         }
         skip_space();
         if (consume('}')) {
-            return finish();
+            return finish() && resolve_ui_language_intent(raw);
         }
         for (;;) {
             std::string key;
@@ -180,7 +182,7 @@ public:
             }
             skip_space();
             if (consume('}')) {
-                return finish();
+                return finish() && resolve_ui_language_intent(raw);
             }
             if (!consume(',')) {
                 return false;
@@ -273,10 +275,11 @@ private:
             UiLanguage parsed = raw.ui_language;
             if (parse_ui_language(value, parsed)) {
                 raw.ui_language = parsed;
-                raw.ui_language_manual = true;
+                has_legacy_ui_language_ = true;
             }
         } else if (key == "ui_language_mode") {
             raw.ui_language_manual = value == kUiLanguageManual;
+            has_ui_language_mode_ = true;
         } else if (key == "lyrics_mode") {
             CaptionMode parsed = raw.lyrics_mode;
             if (parse_caption_mode(value, parsed)) {
@@ -329,8 +332,17 @@ private:
         return position_ == input_.size();
     }
 
+    bool resolve_ui_language_intent(SettingsState& raw) const noexcept {
+        if (!has_ui_language_mode_ && has_legacy_ui_language_) {
+            raw.ui_language_manual = true;
+        }
+        return true;
+    }
+
     std::string_view input_;
     std::size_t position_ = 0;
+    bool has_ui_language_mode_ = false;
+    bool has_legacy_ui_language_ = false;
 };
 
 bool read_file(const std::filesystem::path& path, std::string& text) {
