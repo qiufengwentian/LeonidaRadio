@@ -46,6 +46,28 @@ struct TimelineDisplayPolicy {
         settings::MissingTranslationPolicy::fallback_original;
 };
 
+[[nodiscard]] inline bool operator==(
+    const TimelineDisplayPolicy& left,
+    const TimelineDisplayPolicy& right) noexcept {
+    return left.mode == right.mode && left.order == right.order &&
+           left.missing == right.missing;
+}
+
+// Pure caption formatting result for one raw timeline cue under a display
+// policy. The runtime and host-side coordinators share this policy so modes,
+// missing-translation fallback, bilingual order, and identical-line
+// deduplication exist in one place.
+struct TimelineCaption {
+    bool visible = false;
+    bool bilingual = false;
+    std::wstring first_line;
+    std::wstring second_line;
+};
+
+[[nodiscard]] TimelineCaption format_caption(
+    const resources::SubtitleCue& cue,
+    TimelineDisplayPolicy policy);
+
 struct TimelineStatus {
     std::uint64_t generation = 0;
     // Latest processed generation, including rejected submissions.
@@ -175,6 +197,8 @@ public:
         std::unique_ptr<TimelineRuntime>& out);
 
     [[nodiscard]] bool set_display_policy(TimelineDisplayPolicy policy) noexcept;
+    // Requests an asynchronous re-format of the cached raw cue under the
+    // current policy. Never waits for blocked ports.
     [[nodiscard]] bool refresh_display_policy() noexcept;
 
     void submit_playback(PlaybackSnapshot snapshot) noexcept;

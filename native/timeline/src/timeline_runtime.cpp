@@ -119,22 +119,21 @@ hud::HudScene hidden_scene(const hud::HudScene& template_scene) {
 
 hud::HudScene visible_scene(
     const hud::HudScene& template_scene,
-    const std::wstring& first_text,
-    const std::wstring* second_text) {
+    const TimelineCaption& caption) {
     hud::HudScene scene = template_scene;
     scene.visible = true;
     scene.lines.clear();
     hud::HudLineSpec line;
-    line.text = first_text;
+    line.text = caption.first_line;
     line.design_font_size = 25.0;
     line.design_center_x = 960.0;
-    line.design_baseline_y = second_text == nullptr ? 934.0 : 909.0;
+    line.design_baseline_y = caption.bilingual ? 909.0 : 934.0;
     line.color = 0xFFFFFEF5u;
     line.opacity = 1.0;
     scene.lines.push_back(std::move(line));
-    if (second_text != nullptr) {
+    if (caption.bilingual) {
         hud::HudLineSpec second;
-        second.text = *second_text;
+        second.text = caption.second_line;
         second.design_font_size = 18.0;
         second.design_center_x = 960.0;
         second.design_baseline_y = 940.0;
@@ -167,15 +166,12 @@ bool same_scene(const hud::HudScene& left, const hud::HudScene& right) {
 }
 
 struct QueryOutcome {
-    bool shown = false;
+    // True when a trusted raw cue matched the snapshot and timing. Display
+    // policy is applied later from the cached raw cue so a policy update can
+    // re-format without re-entering the query port.
+    bool matched = false;
     TimelineHiddenReason reason = TimelineHiddenReason::no_playback;
-    std::string cue_id;
     resources::SubtitleCue cue;
-    std::wstring first_text;
-    std::wstring second_text;
-    bool bilingual = false;
-    double start_seconds = 0.0;
-    double end_seconds = 0.0;
 };
 
 TimelineHiddenReason map_resource_error(resources::ResourceError error) {
@@ -214,8 +210,7 @@ TimelineHiddenReason snapshot_rejection(const PlaybackSnapshot& snapshot) {
 QueryOutcome evaluate_snapshot(
     const resources::ExpectedIdentity& expected,
     const PlaybackSnapshot& snapshot,
-    const std::function<resources::QueryResult(const std::string&, double)>& query,
-    const TimelineDisplayPolicy& policy) {
+    const std::function<resources::QueryResult(const std::string&, double)>& query) {
     QueryOutcome outcome;
     const auto rejection = snapshot_rejection(snapshot);
     if (rejection != TimelineHiddenReason::none) {
@@ -261,39 +256,9 @@ QueryOutcome evaluate_snapshot(
         outcome.reason = TimelineHiddenReason::no_cue;
         return outcome;
     }
-    const std::wstring source = utf16_from_utf8(cue.source_text);
-    const std::wstring translation = utf16_from_utf8(cue.translated_text);
-    const bool has_source = !source.empty();
-    const bool has_translation = !translation.empty();
-    if (!has_source && !has_translation) {
-        outcome.reason = TimelineHiddenReason::no_display_text;
-        return outcome;
-    }
-    if (policy.mode == settings::CaptionMode::original ||
-        (policy.mode == settings::CaptionMode::translation &&
-         !has_translation &&
-         policy.missing == settings::MissingTranslationPolicy::hide)) {
-        if (!has_source) {
-            outcome.reason = TimelineHiddenReason::no_display_text;
-            return outcome;
-        }
-        outcome.first_text = source;
-    } else if (policy.mode == settings::CaptionMode::translation ||
-               !has_translation || !has_source || source == translation) {
-        outcome.first_text = has_translation ? translation : source;
-    } else {
-        const bool translation_first =
-            policy.order == settings::BilingualOrder::translation_first;
-        outcome.first_text = translation_first ? translation : source;
-        outcome.second_text = translation_first ? source : translation;
-        outcome.bilingual = true;
-    }
-    outcome.shown = true;
+    outcome.matched = true;
     outcome.reason = TimelineHiddenReason::none;
-    outcome.cue_id = cue.cue_id;
     outcome.cue = cue;
-    outcome.start_seconds = cue.start_seconds;
-    outcome.end_seconds = cue.end_seconds;
     return outcome;
 }
 
@@ -374,6 +339,49 @@ struct OverlayBridge {
 
 }  // namespace
 
+TimelineCaption format_caption(
+    const resources::SubtitleCue& cue,
+    TimelineDisplayPolicy policy) {
+    TimelineCaption caption;
+    const std::wstring source = utf16_from_utf8(cue.source_text);
+    const std::wstring translation = utf16_from_utf8(cue.translated_text);
+    const bool has_source = !source.empty();
+    const bool has_translation = !translation.empty();
+    if (!has_source && !has_translation) {
+        return caption;
+    }
+    if (policy.mode == settings::CaptionMode::original) {
+        if (!has_source) {
+            return caption;
+        }
+        caption.visible = true;
+        caption.first_line = source;
+        return caption;
+    }
+    if (!has_translation) {
+        if (policy.missing == settings::MissingTranslationPolicy::hide ||
+            !has_source) {
+            return caption;
+        }
+        caption.visible = true;
+        caption.first_line = source;
+        return caption;
+    }
+    if (policy.mode == settings::CaptionMode::translation ||
+        !has_source || source == translation) {
+        caption.visible = true;
+        caption.first_line = translation;
+        return caption;
+    }
+    const bool translation_first =
+        policy.order == settings::BilingualOrder::translation_first;
+    caption.visible = true;
+    caption.bilingual = true;
+    caption.first_line = translation_first ? translation : source;
+    caption.second_line = translation_first ? source : translation;
+    return caption;
+}
+
 struct TimelineRuntime::Impl {
     struct QueryTask {
         Impl* impl = nullptr;
@@ -394,7 +402,6 @@ struct TimelineRuntime::Impl {
     };
 
     resources::ExpectedIdentity expected;
-    TimelineDisplayPolicy display_policy;
     std::function<resources::QueryResult(const std::string&, double)> query;
     TimelineScenePort scenes;
     hud::HudScene template_scene;
@@ -403,7 +410,6 @@ struct TimelineRuntime::Impl {
 
     std::atomic<std::uint32_t> references{1};
     mutable std::mutex mutex;
-    mutable std::mutex policy_mutex;
     std::condition_variable coordinator_wake;
     std::condition_variable applied;
     std::condition_variable observer_wake;
@@ -426,8 +432,12 @@ struct TimelineRuntime::Impl {
     std::uint64_t visible_cue_start_ms = 0;
     std::uint64_t visible_cue_end_ms = 0;
     bool visible_cue_valid = false;
-    TimelineDisplayPolicy active_policy;
-    QueryResultMessage message;
+    TimelineDisplayPolicy display_policy;
+    bool policy_refresh_pending = false;
+    bool cached_cue_valid = false;
+    std::uint64_t cached_cue_generation = 0;
+    std::string cached_audio_id;
+    resources::SubtitleCue cached_cue;
     TimelineStatus status;
     hud::HudScene current;
 
@@ -448,6 +458,8 @@ struct TimelineRuntime::Impl {
             stop = true;
             pending.reset();
             query_result.reset();
+            policy_refresh_pending = false;
+            cached_cue_valid = false;
             status.stop_requested = true;
             coordinator_wake.notify_all();
             applied.notify_all();
@@ -463,6 +475,8 @@ struct TimelineRuntime::Impl {
             observer_exit = true;
             pending.reset();
             query_result.reset();
+            policy_refresh_pending = false;
+            cached_cue_valid = false;
             status.stop_requested = true;
             final_clear_done = true;
             coordinator_wake.notify_all();
@@ -537,6 +551,13 @@ struct TimelineRuntime::Impl {
         visible_cue_end_ms = 0;
     }
 
+    void clear_cached_cue_locked() noexcept {
+        cached_cue_valid = false;
+        cached_cue_generation = 0;
+        cached_audio_id.clear();
+        cached_cue = {};
+    }
+
     bool needs_preclear_locked(const PlaybackSnapshot& snapshot) const noexcept {
         if (!current.visible) return false;
         if (!visible_cue_valid) return true;
@@ -608,11 +629,6 @@ struct TimelineRuntime::Impl {
                 pending.has_value()) {
                 return;
             }
-            TimelineDisplayPolicy current_policy;
-            {
-                std::lock_guard policy_lock(policy_mutex);
-                current_policy = display_policy;
-            }
             query_result.emplace(QueryResultMessage{
                 generation,
                 std::move(audio_id),
@@ -635,21 +651,11 @@ struct TimelineRuntime::Impl {
             QueryOutcome outcome;
             try {
                 audio_id = task->snapshot.audio_id;
-                TimelineDisplayPolicy current_policy;
-                {
-                    std::lock_guard policy_lock(impl->policy_mutex);
-                    current_policy = impl->display_policy;
-                }
                 outcome = evaluate_snapshot(
-                    impl->expected, task->snapshot, impl->query, current_policy);
+                    impl->expected, task->snapshot, impl->query);
             } catch (...) {
-                outcome.shown = false;
+                outcome = {};
                 outcome.reason = TimelineHiddenReason::query_failed;
-                outcome.cue_id.clear();
-                outcome.first_text.clear();
-                outcome.cue = {};
-                outcome.second_text.clear();
-                outcome.bilingual = false;
             }
             task.reset();
             try {
@@ -713,39 +719,42 @@ struct TimelineRuntime::Impl {
             {
                 std::lock_guard lock(mutex);
                 current_generation =
-                    !stop && generation == submitted_generation &&
+                    !stop && generation != 0 &&
+                    generation == submitted_generation &&
                     !pending.has_value();
-                {
-                    std::lock_guard policy_lock(policy_mutex);
+                if (current_generation) {
                     current_policy = display_policy;
                 }
             }
             if (!current_generation) return;
-            QueryOutcome outcome = message.outcome;
-            const std::string message_audio_id = message.audio_id;
-            if (outcome.shown &&
-                (current_policy.mode != active_policy.mode ||
-                 current_policy.order != active_policy.order ||
-                 current_policy.missing != active_policy.missing)) {
-                outcome = evaluate_snapshot(
-                    expected,
-                    PlaybackSnapshot{
-                        message.audio_id, expected.audio_revision,
-                        static_cast<std::int64_t>(
-                            message.outcome.start_seconds * 1000.0), true},
-                    query, current_policy);
-                outcome.cue = message.outcome.cue;
-                outcome.start_seconds = message.outcome.start_seconds;
-                outcome.end_seconds = message.outcome.end_seconds;
-                outcome.cue_id = message.outcome.cue_id;
+            QueryOutcome& outcome = message.outcome;
+            TimelineHiddenReason hidden_reason = outcome.reason;
+            bool shown = false;
+            std::string shown_cue_id;
+            std::uint64_t shown_start_ms = 0;
+            std::uint64_t shown_end_ms = 0;
+            hud::HudScene next;
+            if (outcome.matched) {
+                const TimelineCaption caption =
+                    format_caption(outcome.cue, current_policy);
+                shown = caption.visible;
+                if (!shown) {
+                    hidden_reason = TimelineHiddenReason::no_display_text;
+                }
+                next = shown ? visible_scene(template_scene, caption)
+                             : hidden_scene(template_scene);
+                if (shown) {
+                    shown_cue_id = outcome.cue.cue_id;
+                    shown_start_ms = static_cast<std::uint64_t>(
+                        std::max(0.0, outcome.cue.start_seconds) * 1000.0);
+                    shown_end_ms = static_cast<std::uint64_t>(
+                        std::max(0.0, outcome.cue.end_seconds) * 1000.0);
+                }
+            } else {
+                next = hidden_scene(template_scene);
             }
-            hud::HudScene next = outcome.shown
-                ? visible_scene(
-                      template_scene, outcome.first_text,
-                      outcome.bilingual ? &outcome.second_text : nullptr)
-                : hidden_scene(template_scene);
             Impl::CommitContext commit_context;
-            const bool accepted = outcome.shown
+            const bool accepted = shown
                 ? call_publish_cue(
                       outcome.cue, current_policy, next,
                       commit_token(commit_context, generation))
@@ -757,35 +766,46 @@ struct TimelineRuntime::Impl {
                         generation != submitted_generation ||
                         pending.has_value();
                     current = std::move(next);
-                    active_policy = current_policy;
-                    message.outcome = outcome;
-                    message.audio_id = message_audio_id;
                     clear_pending = false;
                     ++presentation_epoch;
                     observer_wake.notify_all();
-                    if (outcome.shown) {
+                    if (shown) {
                         visible_cue_valid = true;
-                        visible_cue_start_ms = static_cast<std::uint64_t>(
-                            std::max(0.0, outcome.start_seconds) * 1000.0);
-                        visible_cue_end_ms = static_cast<std::uint64_t>(
-                            std::max(0.0, outcome.end_seconds) * 1000.0);
+                        visible_cue_start_ms = shown_start_ms;
+                        visible_cue_end_ms = shown_end_ms;
                     } else {
                         clear_visible_tracking_locked();
                     }
                     if (stale) {
                         return;
                     }
+                    if (outcome.matched) {
+                        try {
+                            cached_cue = outcome.cue;
+                            cached_audio_id = message.audio_id;
+                            cached_cue_generation = generation;
+                            cached_cue_valid = true;
+                        } catch (...) {
+                            clear_cached_cue_locked();
+                        }
+                    } else {
+                        clear_cached_cue_locked();
+                    }
+                    if (policy_refresh_pending &&
+                        current_policy == display_policy) {
+                        policy_refresh_pending = false;
+                    }
                     handled_generation =
                         std::max(handled_generation, generation);
                     status.generation = generation;
                     status.handled_generation = handled_generation;
-                    status.audio_id = message_audio_id;
+                    status.audio_id = std::move(message.audio_id);
                     applied_generation = generation;
                     status.applied_generation = generation;
-                    status.hidden_reason = outcome.reason;
-                    status.accepted_visible = outcome.shown;
-                    if (outcome.shown) {
-                        status.cue_id = outcome.cue_id;
+                    status.hidden_reason = hidden_reason;
+                    status.accepted_visible = shown;
+                    if (shown) {
+                        status.cue_id = std::move(shown_cue_id);
                     } else {
                         status.cue_id.clear();
                     }
@@ -811,9 +831,26 @@ struct TimelineRuntime::Impl {
             try {
                 std::lock_guard lock(mutex);
                 const bool still_current = !stop &&
+                    generation != 0 &&
                     generation == submitted_generation &&
                     !pending.has_value();
                 if (!still_current) return;
+                if (outcome.matched) {
+                    try {
+                        cached_cue = outcome.cue;
+                        cached_audio_id = message.audio_id;
+                        cached_cue_generation = generation;
+                        cached_cue_valid = true;
+                    } catch (...) {
+                        clear_cached_cue_locked();
+                    }
+                } else {
+                    clear_cached_cue_locked();
+                }
+                if (policy_refresh_pending &&
+                    current_policy == display_policy) {
+                    policy_refresh_pending = false;
+                }
                 const bool hidden_now = !had_visible || cleared_now;
                 handled_generation = std::max(handled_generation, generation);
                 status.generation = generation;
@@ -825,10 +862,10 @@ struct TimelineRuntime::Impl {
                 status.presented_visible = false;
                 status.presented_generation = 0;
                 observed_generation = 0;
-                if (!message.outcome.shown && hidden_now) {
+                if (!shown && hidden_now) {
                     applied_generation = generation;
                     status.applied_generation = generation;
-                    status.hidden_reason = message.outcome.reason;
+                    status.hidden_reason = hidden_reason;
                 } else {
                     status.hidden_reason = TimelineHiddenReason::scene_rejected;
                     if (!hidden_now) {
@@ -1084,7 +1121,8 @@ struct TimelineRuntime::Impl {
                     std::unique_lock lock(mutex);
                     const auto ready = [this]() {
                         return stop || pending.has_value() ||
-                               query_result.has_value();
+                               query_result.has_value() ||
+                               policy_refresh_pending;
                     };
                     if (clear_pending) {
                         coordinator_wake.wait_for(
@@ -1098,12 +1136,32 @@ struct TimelineRuntime::Impl {
                         pending.reset();
                         generation = submitted_generation;
                         needs_preclear = needs_preclear_locked(*snapshot);
+                        policy_refresh_pending = false;
                     } else if (query_result.has_value()) {
                         message.emplace(std::move(*query_result));
                         query_result.reset();
                         if (message->generation != submitted_generation) {
                             message.reset();
                             if (!clear_pending) continue;
+                        }
+                    } else if (policy_refresh_pending) {
+                        if (cached_cue_valid &&
+                            cached_cue_generation == submitted_generation &&
+                            !pending.has_value()) {
+                            try {
+                                QueryResultMessage refresh;
+                                refresh.generation = cached_cue_generation;
+                                refresh.audio_id = cached_audio_id;
+                                refresh.outcome.matched = true;
+                                refresh.outcome.reason =
+                                    TimelineHiddenReason::none;
+                                refresh.outcome.cue = cached_cue;
+                                message.emplace(std::move(refresh));
+                            } catch (...) {
+                                policy_refresh_pending = false;
+                            }
+                        } else {
+                            policy_refresh_pending = false;
                         }
                     }
                     if (!snapshot.has_value() && !message.has_value() &&
@@ -1191,113 +1249,6 @@ struct TimelineRuntime::Impl {
         CloseHandle(thread);
         return true;
     }
-    bool refresh_display_policy() noexcept {
-    if (impl_ == nullptr) return false;
-    std::uint64_t generation = 0;
-    std::string audio_id;
-    std::string cue_id;
-    double start_seconds = 0.0;
-    double end_seconds = 0.0;
-    resources::SubtitleCue cue;
-    try {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stop || !impl_->visible_cue_valid ||
-            impl_->status.hidden_reason != TimelineHiddenReason::none ||
-            impl_->status.cue_id.empty() ||
-            impl_->applied_generation != impl_->submitted_generation ||
-            impl_->pending.has_value() ||
-            !impl_->message.outcome.shown) {
-            return false;
-        }
-        generation = impl_->applied_generation;
-        audio_id = impl_->status.audio_id;
-        cue_id = impl_->status.cue_id;
-        start_seconds = impl_->message.outcome.start_seconds;
-        end_seconds = impl_->message.outcome.end_seconds;
-        cue = impl_->message.outcome.cue;
-    } catch (...) {
-        return false;
-    }
-    TimelineDisplayPolicy policy;
-    try {
-        std::lock_guard policy_lock(impl_->policy_mutex);
-        policy = impl_->display_policy;
-    } catch (...) {
-        return false;
-    }
-    QueryOutcome outcome;
-    try {
-        outcome = evaluate_snapshot(
-            impl_->expected,
-            PlaybackSnapshot{
-                audio_id, impl_->expected.audio_revision,
-                static_cast<std::int64_t>(start_seconds * 1000.0), true},
-            [&cue](const std::string&, double) {
-                resources::QueryResult result;
-                result.cue = cue;
-                return result;
-            },
-            policy);
-        outcome.cue = cue;
-        outcome.cue_id = cue_id;
-        outcome.start_seconds = start_seconds;
-        outcome.end_seconds = end_seconds;
-    } catch (...) {
-        return false;
-    }
-    hud::HudScene next;
-    try {
-        next = outcome.shown
-            ? visible_scene(
-                  impl_->template_scene, outcome.first_text,
-                  outcome.bilingual ? &outcome.second_text : nullptr)
-            : hidden_scene(impl_->template_scene);
-    } catch (...) {
-        return false;
-    }
-    Impl::CommitContext commit_context;
-    const bool accepted = outcome.shown
-        ? impl_->call_publish_cue(
-              outcome.cue, policy, next,
-              impl_->commit_token(commit_context, generation))
-        : impl_->call_publish(next, impl_->commit_token(commit_context, generation));
-    if (!accepted) return false;
-    try {
-        std::lock_guard lock(impl_->mutex);
-        const bool stale = impl_->stop ||
-            generation != impl_->submitted_generation ||
-            impl_->pending.has_value();
-        impl_->current = std::move(next);
-        impl_->active_policy = policy;
-        ++impl_->presentation_epoch;
-        impl_->observer_wake.notify_all();
-        if (outcome.shown) {
-            impl_->visible_cue_valid = true;
-            impl_->visible_cue_start_ms = static_cast<std::uint64_t>(
-                std::max(0.0, outcome.start_seconds) * 1000.0);
-            impl_->visible_cue_end_ms = static_cast<std::uint64_t>(
-                std::max(0.0, outcome.end_seconds) * 1000.0);
-        } else {
-            impl_->clear_visible_tracking_locked();
-        }
-        if (stale) return true;
-        impl_->handled_generation = std::max(impl_->handled_generation, generation);
-        impl_->status.generation = generation;
-        impl_->status.handled_generation = impl_->handled_generation;
-        impl_->status.hidden_reason = outcome.reason;
-        impl_->status.accepted_visible = outcome.shown;
-        impl_->status.cue_id = outcome.shown ? outcome.cue_id : std::string{};
-        impl_->status.presentation_observed = false;
-        impl_->status.presented_generation = 0;
-        impl_->status.presented_visible = false;
-        impl_->status.stop_requested = false;
-        impl_->observed_generation = 0;
-        impl_->applied.notify_all();
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
 
 };
 
@@ -1444,6 +1395,8 @@ void TimelineRuntime::submit_playback(PlaybackSnapshot snapshot) noexcept {
         impl_->pending = std::move(incoming);
         ++impl_->submitted_generation;
         impl_->query_result.reset();
+        impl_->policy_refresh_pending = false;
+        impl_->clear_cached_cue_locked();
         impl_->status.generation = impl_->submitted_generation;
         impl_->status.hidden_reason = TimelineHiddenReason::no_playback;
         impl_->status.presentation_observed = false;
@@ -1473,30 +1426,32 @@ TimelineStatus TimelineRuntime::status() const {
 bool TimelineRuntime::set_display_policy(TimelineDisplayPolicy policy) noexcept {
     if (impl_ == nullptr) return false;
     try {
-        bool refresh_needed = false;
-        {
-            std::lock_guard lock(impl_->mutex);
-            std::lock_guard policy_lock(impl_->policy_mutex);
-            if (impl_->stop) return false;
-            refresh_needed =
-                impl_->visible_cue_valid &&
-                impl_->status.hidden_reason == TimelineHiddenReason::none &&
-                !impl_->status.cue_id.empty() &&
-                impl_->applied_generation == impl_->submitted_generation &&
-                !impl_->pending.has_value() &&
-                (policy.mode != impl_->active_policy.mode ||
-                 policy.order != impl_->active_policy.order ||
-                 policy.missing != impl_->active_policy.missing);
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stop) return false;
+        if (!(policy == impl_->display_policy)) {
             impl_->display_policy = policy;
-        }
-        if (refresh_needed) {
-            return impl_->Impl::refresh_display_policy();
+            impl_->policy_refresh_pending = true;
+            impl_->coordinator_wake.notify_all();
         }
         return true;
     } catch (...) {
         return false;
     }
 }
+
+bool TimelineRuntime::refresh_display_policy() noexcept {
+    if (impl_ == nullptr) return false;
+    try {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stop) return false;
+        impl_->policy_refresh_pending = true;
+        impl_->coordinator_wake.notify_all();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 hud::HudScene TimelineRuntime::current_scene() const {
     if (impl_ == nullptr) return {};
     try {
