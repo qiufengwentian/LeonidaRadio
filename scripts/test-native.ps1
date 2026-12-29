@@ -303,7 +303,8 @@ function Assert-RealDepsMapping {
         [byte[]]$RulesPrefixBytes,
         [byte[]]$ProbedPrefixBytes,
         [int]$SelectedCodePage,
-        [string]$SummaryPath
+        [string]$SummaryPath,
+        [bool]$RequireSettingsMapping = $true
     )
     if (-not (Test-ByteArrayEqual -Left $RulesPrefixBytes -Right $ProbedPrefixBytes)) {
         throw "rules.ninja msvc_deps_prefix bytes do not match MSVC /showIncludes output bytes for code page $SelectedCodePage; Ninja header tracking is broken."
@@ -313,6 +314,13 @@ function Assert-RealDepsMapping {
     $counts = Get-DepsRecordCounts -DepsOutput $DepsOutput
     if ($counts.Total -eq 0 -or $counts.Zero -eq $counts.Total) {
         throw "ninja -t deps has no usable MSVC header dependency mapping (objects=$($counts.Total), zero_deps=$($counts.Zero))."
+    }
+    if (-not $RequireSettingsMapping) {
+        Write-ResultLine -Path $SummaryPath -Value (
+            "real_deps_mapping=OK codepage=$SelectedCodePage rules_prefix=$rulesPrefix probed_prefix=$probedPrefix " +
+            "rules_prefix_hex=$(Format-PrefixBytes -Bytes $RulesPrefixBytes) objects=$($counts.Total) " +
+            "mapped=$($counts.Mapped) zero_deps=$($counts.Zero) settings_core=NOT_IN_GRAPH")
+        return
     }
     $settingsCoreIndex = -1
     $settingsCoreDeps = 0
@@ -359,28 +367,34 @@ function Get-CTestSelection {
 
 function Get-CTestCounts {
     param([string]$Output)
+    # CTest pads short and long test names with a variable run of dots (>=3),
+    # and failure states are glued directly to the dots (e.g. "...***Failed").
     $resultMatches = [regex]::Matches($Output,
-        '(?m)^\s*(\d+)/\s*(\d+)\s+Test\s+#\d+:\s+(\S+)\s+\.\.\.\s+(Passed|\*\*\*Failed|Skipped|\*\*\*Timeout|Not Run|Timeout)\b')
-    $passed = 0; $failed = 0; $skipped = 0; $notRun = 0; $timeout = 0
+        '(?m)^\s*(\d+)/\s*(\d+)\s+Test\s+#\d+:\s+(.+?)\s+\.{3,}\s*(.*)$')
+    $passed = 0; $failed = 0; $skipped = 0; $notRun = 0; $timeout = 0; $exception = 0
     foreach ($match in $resultMatches) {
-        switch ($match.Groups[4].Value) {
-            'Passed' { $passed++ }
-            '***Failed' { $failed++ }
-            'Skipped' { $skipped++ }
-            'Not Run' { $notRun++ }
-            { $_ -in @('***Timeout', 'Timeout') } { $timeout++ }
+        $statusText = $match.Groups[4].Value.Trim()
+        if ($statusText -match '^\*\*\*Exception\b') {
+            $exception++
+            $failed++
+        } elseif ($statusText -match '^\*\*\*Failed\b') {
+            $failed++
+        } elseif ($statusText -match '^\*\*\*Skipped\b') {
+            $skipped++
+        } elseif ($statusText -match '^\*\*\*Not Run\b') {
+            $notRun++
+        } elseif ($statusText -match '^\*\*\*Timeout\b') {
+            $timeout++
+        } elseif ($statusText -match '^Passed\b') {
+            $passed++
         }
     }
-    $reported = [regex]::Match($Output, '(?m)^(\d+)% tests passed[,.]?\s+(\d+) tests failed out of\s+(\d+)(?:\s*,\s*(\d+) tests not run)?')
-    $shortSummary = [regex]::Match($Output, '(?m)^(\d+)% tests passed out of\s+(\d+)')
+    $reportedMatches = [regex]::Matches($Output,
+        '(?m)^\s*(\d+)%\s+tests passed(?:,\s*(\d+)\s+tests failed)?\s+out of\s+(\d+)(?:\s*,\s*(\d+)\s+tests not run)?')
     $totalSummary = [regex]::Match($Output, '(?m)^Total Tests:\s*(\d+)')
     $discovered = 0
-    $notRunReported = 0
-    if ($reported.Success) {
-        $discovered = [int]$reported.Groups[3].Value
-        if ($reported.Groups[4].Success) { $notRunReported = [int]$reported.Groups[4].Value }
-    } elseif ($shortSummary.Success) {
-        $discovered = [int]$shortSummary.Groups[2].Value
+    if ($reportedMatches.Count -gt 0) {
+        $discovered = [int]$reportedMatches[$reportedMatches.Count - 1].Groups[3].Value
     } elseif ($totalSummary.Success) {
         $discovered = [int]$totalSummary.Groups[1].Value
     }
@@ -390,9 +404,226 @@ function Get-CTestCounts {
         Passed = $passed
         Failed = $failed
         Skipped = $skipped
-        NotRun = [Math]::Max($notRun, $notRunReported)
+        NotRun = $notRun
         Timeout = $timeout
+        Exception = $exception
     }
+}
+
+function Get-CTestRoundOutcome {
+    param(
+        [int]$CtestExit,
+        [int]$SelectedCount,
+        [pscustomobject]$Counts
+    )
+    $missing = [Math]::Max(0, $SelectedCount - $Counts.Executed)
+    $totalMismatch = ($Counts.Discovered -ne $SelectedCount) -or ($Counts.Executed -ne $SelectedCount)
+    $status = ''
+    $wrapperExit = 0
+    if ($CtestExit -ne 0) {
+        $status = 'FAIL'
+        $wrapperExit = 2
+    } elseif ($totalMismatch -or $missing -gt 0 -or
+              $Counts.Failed -gt 0 -or $Counts.Timeout -gt 0 -or $Counts.NotRun -gt 0 -or
+              ($Counts.Passed + $Counts.Skipped) -ne $Counts.Executed) {
+        $status = 'INCOMPLETE'
+        $wrapperExit = 3
+    } elseif ($Counts.Skipped -gt 0) {
+        $status = 'COMPLETED_WITH_SKIPS'
+        $wrapperExit = 0
+    } else {
+        $status = 'PASS_WITH_EXACT_COUNTS'
+        $wrapperExit = 0
+    }
+    return [pscustomobject]@{
+        Status = $status
+        WrapperExit = $wrapperExit
+        TotalMismatch = $totalMismatch
+        Missing = $missing
+    }
+}
+
+function Invoke-CapturedTool {
+    param([string]$FilePath, [string[]]$Arguments)
+    $lines = @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    return [pscustomobject]@{
+        ExitCode = [int]$LASTEXITCODE
+        Lines = $lines
+        Text = ($lines -join "`n")
+    }
+}
+
+function Get-PeExportNames {
+    param([string]$Dumpbin, [string]$DllPath)
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $result = Invoke-CapturedTool -FilePath $Dumpbin -Arguments @('/nologo', '/exports', $DllPath)
+    if ($result.ExitCode -ne 0) {
+        return [pscustomobject]@{ ExitCode = $result.ExitCode; Names = $names }
+    }
+    $inTable = $false
+    foreach ($line in $result.Lines) {
+        if (-not $inTable) {
+            if ($line -match '^\s*ordinal\s+hint\s+RVA\s+name\s*$') { $inTable = $true }
+            continue
+        }
+        if ($line -match '^\s*Summary\s*$') { break }
+        $match = [regex]::Match($line, '^\s*\d+\s+[0-9A-Fa-f]+\s+(?:[0-9A-Fa-f]+\s+)?([^\s(]+)')
+        if ($match.Success) { [void]$names.Add($match.Groups[1].Value) }
+    }
+    return [pscustomobject]@{ ExitCode = $result.ExitCode; Names = $names }
+}
+
+function Get-PeImports {
+    param([string]$Dumpbin, [string]$BinaryPath)
+    $byDll = @{}
+    $result = Invoke-CapturedTool -FilePath $Dumpbin -Arguments @('/nologo', '/imports', $BinaryPath)
+    if ($result.ExitCode -ne 0) {
+        return [pscustomobject]@{ ExitCode = $result.ExitCode; ByDll = $byDll }
+    }
+    $current = $null
+    foreach ($line in $result.Lines) {
+        $dllMatch = [regex]::Match($line, '(?i)^\s+(\S+\.(?:dll|exe))\s*$')
+        if ($dllMatch.Success) {
+            $current = [IO.Path]::GetFileName($dllMatch.Groups[1].Value).ToLowerInvariant()
+            if (-not $byDll.ContainsKey($current)) {
+                $byDll[$current] = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            }
+            continue
+        }
+        if ($null -eq $current) { continue }
+        $symbolMatch = [regex]::Match($line, '^\s+[0-9A-Fa-f]+\s+([A-Za-z_?@$][^\s]*)\s*$')
+        if ($symbolMatch.Success) { [void]$byDll[$current].Add($symbolMatch.Groups[1].Value) }
+    }
+    return [pscustomobject]@{ ExitCode = $result.ExitCode; ByDll = $byDll }
+}
+
+function Get-ImportedSymbolsFromDll {
+    param(
+        [string]$Dumpbin,
+        [string]$BinaryPath,
+        [string]$DllName,
+        [hashtable]$ImportCache
+    )
+    $key = $BinaryPath.ToLowerInvariant()
+    if (-not $ImportCache.ContainsKey($key)) {
+        $ImportCache[$key] = Get-PeImports -Dumpbin $Dumpbin -BinaryPath $BinaryPath
+    }
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $imports = $ImportCache[$key]
+    if ($imports.ExitCode -ne 0) {
+        throw "dumpbin /imports failed for '$BinaryPath' with exit $($imports.ExitCode); cannot derive required DLL ABI."
+    }
+    $dllKey = $DllName.ToLowerInvariant()
+    if ($imports.ByDll.ContainsKey($dllKey)) {
+        foreach ($name in $imports.ByDll[$dllKey]) { [void]$names.Add($name) }
+    }
+    return ,$names
+}
+
+function Get-NinjaQueryDependencies {
+    param([string]$Ninja, [string]$BuildDir, [string]$RelativeTarget)
+    $dependencies = [Collections.Generic.List[string]]::new()
+    $result = Invoke-CapturedTool -FilePath $Ninja -Arguments @('-C', $BuildDir, '-t', 'query', $RelativeTarget)
+    if ($result.ExitCode -ne 0) {
+        return [pscustomobject]@{ ExitCode = $result.ExitCode; Dependencies = $dependencies }
+    }
+    $inInputs = $false
+    foreach ($line in $result.Lines) {
+        if ($line -match '^\S.*:$') { $inInputs = $true; continue }
+        if ($line -match '^\s+outputs:\s*$') { $inInputs = $false; continue }
+        if ($line -match '^\s+order-only inputs:\s*$') { $inInputs = $true; continue }
+        if (-not $inInputs) { continue }
+        foreach ($token in [regex]::Matches($line, '[^\s|]+')) {
+            if ($token.Value -match '\.(dll|asi)$') { $dependencies.Add($token.Value) }
+        }
+    }
+    return [pscustomobject]@{ ExitCode = $result.ExitCode; Dependencies = $dependencies }
+}
+
+function Get-RelativeBuildPath {
+    param([string]$BuildDir, [string]$Path)
+    $buildFull = [IO.Path]::GetFullPath($BuildDir).TrimEnd('\', '/') + '\'
+    $pathFull = [IO.Path]::GetFullPath($Path)
+    if ($pathFull.StartsWith($buildFull, [StringComparison]::OrdinalIgnoreCase)) {
+        return $pathFull.Substring($buildFull.Length).Replace('\', '/')
+    }
+    return $null
+}
+
+function Get-CTestPropertyValues {
+    param($Test, [string]$Name)
+    $values = [Collections.Generic.List[string]]::new()
+    foreach ($prop in @($Test.properties)) {
+        if ($null -ne $prop -and [string]$prop.name -eq $Name) {
+            foreach ($value in @($prop.value)) {
+                if ($null -ne $value) { $values.Add([string]$value) }
+            }
+        }
+    }
+    return ,$values
+}
+
+function Get-CompileDefinitionsFromCommands {
+    param([string]$Ninja, [string]$BuildDir, [string]$RelativeTarget)
+    $definitions = [Collections.Generic.List[object]]::new()
+    $result = Invoke-CapturedTool -FilePath $Ninja -Arguments @('-C', $BuildDir, '-t', 'commands', $RelativeTarget)
+    if ($result.ExitCode -ne 0) { return ,$definitions }
+    foreach ($line in $result.Lines) {
+        foreach ($match in [regex]::Matches($line, '-D([A-Za-z_][A-Za-z0-9_]*)=((?:"[^"]*")|(?:\S+))')) {
+            $value = $match.Groups[2].Value.Trim('"')
+            if ($value.StartsWith('\"') -and $value.EndsWith('\"')) {
+                $value = $value.Substring(2, $value.Length - 4)
+            }
+            $definitions.Add([pscustomobject]@{
+                Name = $match.Groups[1].Value
+                Value = $value
+            })
+        }
+    }
+    return ,$definitions
+}
+
+function Get-OutputSnapshot {
+    param([string]$Path)
+    $snapshot = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return ,$snapshot }
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    foreach ($item in @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        $relative = $item.FullName.Substring($rootFull.Length).TrimStart('\', '/')
+        $snapshot[$relative] = "$($item.Length):$($item.LastWriteTimeUtc.Ticks)"
+    }
+    return ,$snapshot
+}
+
+function Compare-OutputSnapshot {
+    param($Before, $After)
+    $added = 0; $changed = 0; $removed = 0
+    foreach ($key in $After.Keys) {
+        if (-not $Before.ContainsKey($key)) { $added++ }
+        elseif ($Before[$key] -ne $After[$key]) { $changed++ }
+    }
+    foreach ($key in $Before.Keys) {
+        if (-not $After.ContainsKey($key)) { $removed++ }
+    }
+    return [pscustomobject]@{
+        Before = $Before.Count
+        After = $After.Count
+        Added = $added
+        Changed = $changed
+        Removed = $removed
+    }
+}
+
+function Test-SafeOutputPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $false }
+    $root = [IO.Path]::GetPathRoot($full)
+    if ([string]::IsNullOrEmpty($root)) { return $false }
+    $trimmedFull = $full.TrimEnd('\', '/')
+    $trimmedRoot = $root.TrimEnd('\', '/')
+    if ([string]::Equals($trimmedFull, $trimmedRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return $true
 }
 
 $sourceRoot = if ($SourceDir -eq '') { Split-Path -Parent $PSScriptRoot } else { $SourceDir }
@@ -447,6 +678,10 @@ if ($BuildDir -eq '') {
 }
 if ($OutputRoot -eq '') { $artifactRoot = Split-Path -Parent $BuildDir }
 else { $artifactRoot = [IO.Path]::GetFullPath($OutputRoot) }
+if (Test-Path -LiteralPath $artifactRoot -PathType Leaf) {
+    throw "Output root is a file, not a directory: $artifactRoot"
+}
+New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
 if (-not (Test-WritableDirectory -Path $artifactRoot)) { throw "Output root is missing or not writable: $artifactRoot" }
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 if (-not (Test-WritableDirectory -Path $BuildDir)) { throw "Build directory is not writable: $BuildDir" }
@@ -466,6 +701,7 @@ Write-ResultLine -Path $summaryPath -Value "tools cmake=$CMake ctest=$CTest ninj
 
 $mutex = $null
 $acquired = $false
+$wrapperExit = 1
 try {
     $cachePath = Join-Path $BuildDir 'CMakeCache.txt'
     $needConfigure = -not (Test-Path -LiteralPath $cachePath -PathType Leaf)
@@ -690,9 +926,11 @@ try {
         -DecodeCodePage $selectedCodePage
     if ($depsAfter.ExitCode -ne 0) { throw "ninja -t deps failed after build with exit $($depsAfter.ExitCode); see $postDepsLog" }
     $rulesPrefixAfter = Get-RulesDepsPrefixBytes -Directory $BuildDir
+    $requireSettingsMapping = Test-Path -LiteralPath (Join-Path $sourceFull 'native/settings/CMakeLists.txt') -PathType Leaf
     Assert-RealDepsMapping -DepsOutput @($depsAfter.Output -split "`r?`n") `
         -RulesPrefixBytes $rulesPrefixAfter -ProbedPrefixBytes $selectedProbeBytes `
-        -SelectedCodePage $selectedCodePage -SummaryPath $summaryPath
+        -SelectedCodePage $selectedCodePage -SummaryPath $summaryPath `
+        -RequireSettingsMapping $requireSettingsMapping
 
     $selectionArgs = @('--test-dir', $BuildDir, '--show-only=json-v1')
     if ($CTestRegex -ne '') { $selectionArgs += @('-R', $CTestRegex) }
@@ -705,6 +943,22 @@ try {
     Write-ResultLine -Path $summaryPath -Value "ctest_selection=OK count=$($tests.Count) log=$selectionLog"
 
     $dumpbin = Join-Path (Split-Path -Parent $probeCl) 'dumpbin.exe'
+    if (-not (Test-Path -LiteralPath $dumpbin -PathType Leaf)) {
+        throw "dumpbin.exe not found next to cl.exe: $dumpbin; DLL ABI verification requires it."
+    }
+    $exportCache = @{}
+    $importCache = @{}
+    $queryCache = @{}
+    $viceHookCoreAbi = @(
+        'scriptRegister', 'scriptUnregister', 'scriptWait', 'unloadHandlerRegister',
+        'getHookVersion', 'logLine')
+    $hudLifecycleAbi = @(
+        'LeonidaHudTestReset', 'LeonidaHudTestStart', 'LeonidaHudTestStopAndRelease',
+        'LeonidaHudTestRelease', 'LeonidaHudTestExitCount', 'LeonidaHudTestDropOwner',
+        'LeonidaHudTestDrawCount', 'LeonidaHudTestCommitCount',
+        'LeonidaHudTestLineLayoutBuilds', 'LeonidaHudTestUseLargerText')
+    Write-ResultLine -Path $summaryPath -Value 'dll_verification_stage=POST_BUILD'
+
     foreach ($test in $tests) {
         $command = @($test.command)
         if ($command.Count -eq 0) { throw "CTest test '$($test.name)' has an empty command." }
@@ -713,29 +967,276 @@ try {
             Write-ResultLine -Path $summaryPath -Value "ctest_host=MISSING test=$($test.name) path=$executable"
             throw "CTest test '$($test.name)' has missing command '$executable'."
         }
-        $testDlls = @()
-        for ($argIndex = 1; $argIndex -lt $command.Count; $argIndex++) {
-            $arg = [string]$command[$argIndex]
-            $match = [regex]::Match($arg, '^-D[^=]*=(.+\.(exe|dll))$')
-            if ($match.Success) { $testDlls += $match.Groups[1].Value }
-            elseif ($arg -match '^-D[^=]*=(.+\.asi)$') { $testDlls += $Matches[1] }
-            elseif ($arg -match '^(.+\.(dll|asi))$') { $testDlls += $Matches[1] }
-        }
-        foreach ($dll in $testDlls) {
-            if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
-                Write-ResultLine -Path $summaryPath -Value "test_dll=MISSING test=$($test.name) path=$dll"
-                throw "Selected test '$($test.name)' depends on missing binary '$dll'. Restore the same-source build output; do not copy an unverified DLL."
-            }
-            if ($dll -match '(^|[\\/])ViceHook\.dll$' -and (Test-Path -LiteralPath $dumpbin -PathType Leaf)) {
-                $exports = & $dumpbin /exports $dll 2>&1
-                if ($LASTEXITCODE -ne 0 -or -not ($exports -match 'ViceHook')) {
-                    Write-ResultLine -Path $summaryPath -Value "test_dll=UNVERIFIED test=$($test.name) path=$dll"
-                    throw "ViceHook DLL does not export expected symbols: $dll"
+
+        $artifacts = [ordered]@{}
+        $consumers = [Collections.Generic.List[string]]::new()
+        $hostExecutables = [Collections.Generic.List[string]]::new()
+        $addArtifact = {
+            param([string]$Path, [string]$Source)
+            if ([string]::IsNullOrWhiteSpace($Path)) { return }
+            $full = [IO.Path]::GetFullPath($Path)
+            $key = $full.ToLowerInvariant()
+            if (-not $artifacts.Contains($key)) {
+                $artifacts[$key] = [pscustomobject]@{
+                    Path = $full
+                    Sources = [Collections.Generic.List[string]]::new()
                 }
             }
-            Write-ResultLine -Path $summaryPath -Value "test_dll=OK test=$($test.name) path=$dll bytes=$((Get-Item -LiteralPath $dll).Length)"
+            if (-not $artifacts[$key].Sources.Contains($Source)) {
+                $artifacts[$key].Sources.Add($Source)
+            }
+        }
+
+        if ($executable -match '\.(exe|asi)$') { $consumers.Add($executable) }
+        $executableRelative = Get-RelativeBuildPath -BuildDir $BuildDir -Path $executable
+        if ($null -ne $executableRelative -and $executable -match '\.exe$') {
+            $hostExecutables.Add($executable)
+        }
+
+        for ($argIndex = 1; $argIndex -lt $command.Count; $argIndex++) {
+            $arg = [string]$command[$argIndex]
+            $artifactPath = $null
+            if ($arg -match '^-DVICEHOOK_DLL=(.+)$') {
+                & $addArtifact $Matches[1] 'COMMAND_ARG'
+                continue
+            }
+            if ($arg -match '^-D[^=]*=(.+\.(exe|dll|asi))$') {
+                $artifactPath = $Matches[1]
+            } elseif ($arg -match '^(.+\.(dll|asi|exe))$') {
+                $artifactPath = $Matches[1]
+            }
+            if ($null -ne $artifactPath) {
+                & $addArtifact $artifactPath 'COMMAND_ARG'
+                if ($artifactPath -match '\.(exe|asi)$') { $consumers.Add($artifactPath) }
+                $relative = Get-RelativeBuildPath -BuildDir $BuildDir -Path $artifactPath
+                if ($null -ne $relative -and $artifactPath -match '\.exe$') {
+                    $hostExecutables.Add($artifactPath)
+                }
+            }
+        }
+
+        $pathModificationCandidates = [Collections.Generic.List[object]]::new()
+        foreach ($mod in (Get-CTestPropertyValues -Test $test -Name 'ENVIRONMENT_MODIFICATION')) {
+            if ($mod -match '^PATH=(?:path_list_prepend|path_list_append):(.+)$') {
+                foreach ($dir in ($Matches[1] -split ';')) {
+                    $trimmedDir = $dir.Trim().Trim('"')
+                    if ([string]::IsNullOrWhiteSpace($trimmedDir)) { continue }
+                    $pathModificationCandidates.Add([pscustomobject]@{
+                        Path = (Join-Path $trimmedDir 'ViceHook.dll')
+                        Source = 'ENVIRONMENT_MODIFICATION'
+                    })
+                }
+            }
+        }
+
+        foreach ($hostExe in @($hostExecutables | Select-Object -Unique)) {
+            $relative = Get-RelativeBuildPath -BuildDir $BuildDir -Path $hostExe
+            if ($null -eq $relative) { continue }
+            $cacheKey = $relative.ToLowerInvariant()
+            if (-not $queryCache.ContainsKey($cacheKey)) {
+                $queryCache[$cacheKey] = Get-NinjaQueryDependencies -Ninja $Ninja -BuildDir $BuildDir -RelativeTarget $relative
+            }
+            $query = $queryCache[$cacheKey]
+            if ($query.ExitCode -ne 0) {
+                Write-ResultLine -Path $summaryPath -Value "ninja_query=FAIL test=$($test.name) target=$relative exit=$($query.ExitCode)"
+                throw "ninja -t query failed for selected test host '$relative' with exit $($query.ExitCode)."
+            }
+            foreach ($dependency in $query.Dependencies) {
+                $depPath = if ([IO.Path]::IsPathRooted($dependency)) {
+                    $dependency
+                } else {
+                    Join-Path $BuildDir ($dependency -replace '/', '\')
+                }
+                & $addArtifact $depPath 'NINJA_QUERY'
+            }
+        }
+
+        $requiredViceHookImports = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($consumer in @($consumers | Select-Object -Unique)) {
+            if (-not (Test-Path -LiteralPath $consumer -PathType Leaf)) { continue }
+            $imported = Get-ImportedSymbolsFromDll -Dumpbin $dumpbin -BinaryPath $consumer `
+                -DllName 'ViceHook.dll' -ImportCache $importCache
+            foreach ($name in $imported) { [void]$requiredViceHookImports.Add($name) }
+            if ($imported.Count -gt 0 -and $consumer -match '\.exe$') {
+                $sibling = Join-Path (Split-Path -Parent $consumer) 'ViceHook.dll'
+                if (Test-Path -LiteralPath $sibling -PathType Leaf) {
+                    & $addArtifact $sibling 'SIBLING_IMPORT'
+                }
+            }
+        }
+        foreach ($candidate in $pathModificationCandidates) {
+            if (Test-Path -LiteralPath $candidate.Path -PathType Leaf) {
+                & $addArtifact $candidate.Path $candidate.Source
+            }
+        }
+
+        $viceHookCandidates = [Collections.Generic.List[object]]::new()
+        foreach ($artifact in @($artifacts.Values)) {
+            $sourceText = ($artifact.Sources -join ',')
+            if (-not (Test-Path -LiteralPath $artifact.Path -PathType Leaf)) {
+                Write-ResultLine -Path $summaryPath -Value "test_dll=MISSING test=$($test.name) path=$($artifact.Path) source=$sourceText"
+                throw "Selected test '$($test.name)' depends on missing binary '$($artifact.Path)' (source=$sourceText). Restore the same-source build output; do not copy an unverified DLL."
+            }
+            $baseName = [IO.Path]::GetFileName($artifact.Path)
+            $bytes = (Get-Item -LiteralPath $artifact.Path).Length
+            if ([string]::Equals($baseName, 'ViceHook.dll', [StringComparison]::OrdinalIgnoreCase)) {
+                $viceHookCandidates.Add($artifact)
+                $required = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($name in $viceHookCoreAbi) { [void]$required.Add($name) }
+                foreach ($name in $requiredViceHookImports) { [void]$required.Add($name) }
+                $key = $artifact.Path.ToLowerInvariant()
+                if (-not $exportCache.ContainsKey($key)) {
+                    $exportCache[$key] = Get-PeExportNames -Dumpbin $dumpbin -DllPath $artifact.Path
+                }
+                $exportInfo = $exportCache[$key]
+                $missing = @($required | Where-Object { -not $exportInfo.Names.Contains($_) } | Sort-Object)
+                if ($exportInfo.ExitCode -ne 0 -or $missing.Count -gt 0) {
+                    Write-ResultLine -Path $summaryPath -Value (
+                        "test_dll=UNVERIFIED test=$($test.name) path=$($artifact.Path) source=$sourceText " +
+                        "abi=ViceHook dumpbin_exit=$($exportInfo.ExitCode) required=$($required.Count) missing=$($missing -join ',')")
+                    throw "ViceHook DLL does not export the required ABI symbols: $($artifact.Path) (missing: $($missing -join ', '))"
+                }
+                Write-ResultLine -Path $summaryPath -Value (
+                    "test_dll=OK test=$($test.name) path=$($artifact.Path) source=$sourceText bytes=$bytes " +
+                    "abi=ViceHook required=$($required.Count) exports=$($exportInfo.Names.Count)")
+            } elseif ([string]::Equals($baseName, 'leonidaradio_hud_lifecycle_dll.dll', [StringComparison]::OrdinalIgnoreCase)) {
+                $key = $artifact.Path.ToLowerInvariant()
+                if (-not $exportCache.ContainsKey($key)) {
+                    $exportCache[$key] = Get-PeExportNames -Dumpbin $dumpbin -DllPath $artifact.Path
+                }
+                $exportInfo = $exportCache[$key]
+                $missing = @($hudLifecycleAbi | Where-Object { -not $exportInfo.Names.Contains($_) } | Sort-Object)
+                if ($exportInfo.ExitCode -ne 0 -or $missing.Count -gt 0) {
+                    Write-ResultLine -Path $summaryPath -Value (
+                        "test_dll=UNVERIFIED test=$($test.name) path=$($artifact.Path) source=$sourceText " +
+                        "abi=HudLifecycle dumpbin_exit=$($exportInfo.ExitCode) required=$($hudLifecycleAbi.Count) missing=$($missing -join ',')")
+                    throw "Dynamic HUD DLL does not export the required ABI symbols: $($artifact.Path) (missing: $($missing -join ', '))"
+                }
+                Write-ResultLine -Path $summaryPath -Value (
+                    "test_dll=OK test=$($test.name) path=$($artifact.Path) source=$sourceText bytes=$bytes " +
+                    "abi=HudLifecycle required=$($hudLifecycleAbi.Count) exports=$($exportInfo.Names.Count)")
+            } else {
+                Write-ResultLine -Path $summaryPath -Value "test_dll=OK test=$($test.name) path=$($artifact.Path) source=$sourceText bytes=$bytes"
+            }
+        }
+
+        foreach ($candidate in $pathModificationCandidates) {
+            if (Test-Path -LiteralPath $candidate.Path -PathType Leaf) { continue }
+            if ($viceHookCandidates.Count -eq 0 -and $requiredViceHookImports.Count -gt 0) {
+                Write-ResultLine -Path $summaryPath -Value "test_dll=MISSING test=$($test.name) path=$($candidate.Path) source=$($candidate.Source)"
+                throw "Selected test '$($test.name)' needs ViceHook.dll from $($candidate.Source) but it is missing after build: $($candidate.Path)"
+            }
+            Write-ResultLine -Path $summaryPath -Value "test_dll=PENDING_GENERATION test=$($test.name) path=$($candidate.Path) source=$($candidate.Source)"
+        }
+        if ($requiredViceHookImports.Count -gt 0 -and $viceHookCandidates.Count -eq 0) {
+            Write-ResultLine -Path $summaryPath -Value "test_dll=MISSING test=$($test.name) reason=NO_VICEHOOK_CANDIDATE imports=$($requiredViceHookImports.Count)"
+            throw "Selected test '$($test.name)' imports ViceHook.dll but no built ViceHook candidate was found."
         }
         Write-ResultLine -Path $summaryPath -Value "ctest_host=OK test=$($test.name) command=$executable"
+    }
+
+    $testOutputDir = Join-Path $BuildDir 'test-output'
+    $outputDirectories = [ordered]@{}
+    $addOutputDirectory = {
+        param([string]$Path, [string]$Source)
+        if ([string]::IsNullOrWhiteSpace($Path)) { return }
+        $trimmed = $Path.Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { return }
+        if (-not [IO.Path]::IsPathRooted($trimmed)) {
+            $trimmed = Join-Path $BuildDir $trimmed
+        }
+        $full = [IO.Path]::GetFullPath($trimmed)
+        $key = $full.ToLowerInvariant()
+        if (-not $outputDirectories.Contains($key)) {
+            $outputDirectories[$key] = [pscustomobject]@{
+                Path = $full
+                Sources = [Collections.Generic.List[string]]::new()
+            }
+        }
+        if (-not $outputDirectories[$key].Sources.Contains($Source)) {
+            $outputDirectories[$key].Sources.Add($Source)
+        }
+    }
+    & $addOutputDirectory $testOutputDir 'DEFAULT'
+    $compileDefCache = @{}
+    foreach ($test in $tests) {
+        $workingDirectory = $BuildDir
+        $workingValues = Get-CTestPropertyValues -Test $test -Name 'WORKING_DIRECTORY'
+        if ($workingValues.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($workingValues[0])) {
+            $workingDirectory = [string]$workingValues[0]
+        }
+        foreach ($envValue in (Get-CTestPropertyValues -Test $test -Name 'ENVIRONMENT')) {
+            foreach ($assignment in ($envValue -split ';')) {
+                if ($assignment -match '^([^=]+)=(.*)$') {
+                    $name = $Matches[1].Trim()
+                    $value = $Matches[2].Trim().Trim('"')
+                    if ($name -match '(?i)(OUTPUT_DIR|OUTPUT_ROOT|TEMP_ROOT)$' -and -not [string]::IsNullOrWhiteSpace($value)) {
+                        $resolved = if ([IO.Path]::IsPathRooted($value)) { $value } else { Join-Path $workingDirectory $value }
+                        & $addOutputDirectory $resolved "ENVIRONMENT:$($test.name):$name"
+                    }
+                }
+            }
+        }
+        foreach ($modValue in (Get-CTestPropertyValues -Test $test -Name 'ENVIRONMENT_MODIFICATION')) {
+            if ($modValue -match '^([^=]+)=(?:set|string_append|string_prepend):(.*)$') {
+                $name = $Matches[1].Trim()
+                $value = $Matches[2].Trim().Trim('"')
+                if ($name -match '(?i)(OUTPUT_DIR|OUTPUT_ROOT|TEMP_ROOT)$' -and -not [string]::IsNullOrWhiteSpace($value)) {
+                    $resolved = if ([IO.Path]::IsPathRooted($value)) { $value } else { Join-Path $workingDirectory $value }
+                    & $addOutputDirectory $resolved "ENVIRONMENT_MODIFICATION:$($test.name):$name"
+                }
+            }
+        }
+        $hostExes = [Collections.Generic.List[string]]::new()
+        $command = @($test.command)
+        if ($command.Count -gt 0) {
+            $first = [string]$command[0]
+            $rel = Get-RelativeBuildPath -BuildDir $BuildDir -Path $first
+            if ($null -ne $rel -and $first -match '\.exe$') { $hostExes.Add($first) }
+            for ($argIndex = 1; $argIndex -lt $command.Count; $argIndex++) {
+                $arg = [string]$command[$argIndex]
+                if ($arg -match '^-D[^=]*=(.+\.exe)$') {
+                    $candidate = $Matches[1]
+                    $rel = Get-RelativeBuildPath -BuildDir $BuildDir -Path $candidate
+                    if ($null -ne $rel) { $hostExes.Add($candidate) }
+                }
+            }
+        }
+        foreach ($hostExe in @($hostExes | Select-Object -Unique)) {
+            $relative = Get-RelativeBuildPath -BuildDir $BuildDir -Path $hostExe
+            if ($null -eq $relative) { continue }
+            $cacheKey = $relative.ToLowerInvariant()
+            if (-not $compileDefCache.ContainsKey($cacheKey)) {
+                $compileDefCache[$cacheKey] = Get-CompileDefinitionsFromCommands -Ninja $Ninja -BuildDir $BuildDir -RelativeTarget $relative
+            }
+            foreach ($definition in $compileDefCache[$cacheKey]) {
+                if ($definition.Name -match '(?i)(OUTPUT_DIR|OUTPUT_ROOT|TEMP_ROOT)$' -and -not [string]::IsNullOrWhiteSpace($definition.Value)) {
+                    $value = $definition.Value.Trim().Trim('"')
+                    $resolved = if ([IO.Path]::IsPathRooted($value)) { $value } else { Join-Path $BuildDir $value }
+                    & $addOutputDirectory $resolved "COMPILE_DEFINITION:$($test.name):$($definition.Name)"
+                }
+            }
+        }
+    }
+
+    $outputEntries = @($outputDirectories.Values | Sort-Object Path)
+    foreach ($entry in $outputEntries) {
+        $sourceText = ($entry.Sources -join ',')
+        Write-ResultLine -Path $summaryPath -Value "output_dir=$($entry.Path) source=$sourceText"
+        if (-not (Test-SafeOutputPath -Path $entry.Path)) {
+            Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=UNSAFE_TARGET"
+            throw "Output directory target is not a safe directory path: $($entry.Path) (source=$sourceText)"
+        }
+        if (Test-Path -LiteralPath $entry.Path -PathType Leaf) {
+            Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=NOT_A_DIRECTORY"
+            throw "Output directory path exists as a file, not a directory: $($entry.Path) (source=$sourceText)"
+        }
+        New-Item -ItemType Directory -Force -Path $entry.Path | Out-Null
+        if (-not (Test-WritableDirectory -Path $entry.Path)) {
+            Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=NOT_WRITABLE"
+            throw "Output directory is not writable: $($entry.Path) (source=$sourceText)"
+        }
+        Write-ResultLine -Path $summaryPath -Value "writable_output_dir=OK path=$($entry.Path) source=$sourceText"
     }
 
     try {
@@ -750,39 +1251,46 @@ try {
     }
     Write-ResultLine -Path $summaryPath -Value "desktop_mutex=ACQUIRED name=$MutexName wait_ms=$MutexWaitMilliseconds"
 
-    $testOutputDir = Join-Path $BuildDir 'test-output'
-    New-Item -ItemType Directory -Force -Path $testOutputDir | Out-Null
-    if (-not (Test-WritableDirectory -Path $testOutputDir)) {
-        throw "CTest output directory is not writable: $testOutputDir"
-    }
-    Write-ResultLine -Path $summaryPath -Value "writable_output_dir=OK path=$testOutputDir"
     $env:LEONIDARADIO_TEST_OUTPUT_DIR = $testOutputDir
-
+    $roundSnapshots = @{}
+    $wrapperExit = 0
     for ($round = 1; $round -le $Repeat; $round++) {
+        foreach ($entry in $outputEntries) {
+            $roundSnapshots[$entry.Path] = Get-OutputSnapshot -Path $entry.Path
+        }
         $ctestLog = Join-Path $runDir ("ctest-round$round.log")
         $ctestArgs = @('--test-dir', $BuildDir, '-j', '1', '--output-on-failure')
         if ($CTestRegex -ne '') { $ctestArgs += @('-R', $CTestRegex) }
         $ctestResult = Invoke-Tool -FilePath $CTest -Arguments $ctestArgs -LogPath $ctestLog
         $counts = Get-CTestCounts -Output ([IO.File]::ReadAllText($ctestLog, [Text.Encoding]::UTF8))
         $ctestExit = [int]$ctestResult.ExitCode
-        $totalMismatch = ($counts.Discovered -ne $tests.Count -or $counts.Executed -ne $tests.Count)
-        $status = if ($ctestExit -eq 0 -and -not $totalMismatch -and
-                      $counts.Passed + $counts.Skipped -eq $counts.Executed -and
-                      $counts.Failed -eq 0 -and $counts.NotRun -eq 0 -and $counts.Timeout -eq 0) {
-            'PASS_WITH_EXACT_COUNTS'
-        } elseif ($ctestExit -eq 0) { 'SUSPECT_EXIT0' }
-        else { 'FAIL' }
+        $outcome = Get-CTestRoundOutcome -CtestExit $ctestExit -SelectedCount $tests.Count -Counts $counts
         Write-ResultLine -Path $summaryPath -Value (
-            "ctest_round=$round status=$status exit=$ctestExit " +
+            "ctest_round=$round status=$($outcome.Status) exit=$ctestExit wrapper_exit=$($outcome.WrapperExit) " +
             "discovered=$($counts.Discovered) executed=$($counts.Executed) selected=$($tests.Count) " +
             "P=$($counts.Passed) F=$($counts.Failed) S=$($counts.Skipped) " +
-            "NotRun=$($counts.NotRun) Timeout=$($counts.Timeout) total_mismatch=$totalMismatch log=$ctestLog")
-        Write-Output "round=$round status=$status exit=$ctestExit discovered=$($counts.Discovered) executed=$($counts.Executed) P=$($counts.Passed) F=$($counts.Failed) S=$($counts.Skipped) NotRun=$($counts.NotRun) Timeout=$($counts.Timeout) total_mismatch=$totalMismatch"
-        if ($status -ne 'PASS_WITH_EXACT_COUNTS') {
-            throw "CTest round $round did not pass with exact discovered/executed counts; see $ctestLog and $summaryPath"
+            "NotRun=$($counts.NotRun) Timeout=$($counts.Timeout) total_mismatch=$($outcome.TotalMismatch) " +
+            "missing=$($outcome.Missing) log=$ctestLog")
+        Write-Output (
+            "round=$round status=$($outcome.Status) exit=$ctestExit wrapper_exit=$($outcome.WrapperExit) " +
+            "discovered=$($counts.Discovered) executed=$($counts.Executed) P=$($counts.Passed) F=$($counts.Failed) " +
+            "S=$($counts.Skipped) NotRun=$($counts.NotRun) Timeout=$($counts.Timeout) total_mismatch=$($outcome.TotalMismatch)")
+        foreach ($entry in $outputEntries) {
+            $before = $roundSnapshots[$entry.Path]
+            $after = Get-OutputSnapshot -Path $entry.Path
+            $diff = Compare-OutputSnapshot -Before $before -After $after
+            Write-ResultLine -Path $summaryPath -Value (
+                "output_residue round=$round path=$($entry.Path) added=$($diff.Added) changed=$($diff.Changed) " +
+                "removed=$($diff.Removed) before=$($diff.Before) after=$($diff.After)")
+        }
+        if ($outcome.WrapperExit -ne 0) {
+            $wrapperExit = $outcome.WrapperExit
+            break
         }
     }
+    Write-ResultLine -Path $summaryPath -Value "wrapper_exit=$wrapperExit"
 } finally {
     if ($acquired -and $null -ne $mutex) { $mutex.ReleaseMutex() }
     if ($null -ne $mutex) { $mutex.Dispose() }
 }
+exit $wrapperExit
