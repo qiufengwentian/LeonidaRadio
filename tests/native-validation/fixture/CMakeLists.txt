@@ -48,6 +48,22 @@ add_test(NAME command-output-written COMMAND
         "-DTEST_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/command-output"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/command_output.cmake")
 
+# Records the TEMP/TMP a child process actually sees, so the harness can prove
+# the child runs inside the project .tmp instead of the system temp directory.
+add_test(NAME probe-temp-env COMMAND
+    "${CMAKE_COMMAND}"
+        "-DTEST_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/temp-env"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/probe_temp_env.cmake")
+
+# Declares an output directory on C:. The validation script has to reject it
+# during the output preflight, before CTest runs and before anything is
+# created there.
+add_test(NAME c-drive-output-blocked COMMAND
+    "${CMAKE_COMMAND}" -E echo c-drive-output-blocked)
+set_tests_properties(c-drive-output-blocked PROPERTIES
+    ENVIRONMENT
+        "LEONIDARADIO_TEST_OUTPUT_DIR=C:/lr-native-validation-output-blocked")
+
 add_library(dynamic_hud SHARED dynamic_dll.cpp)
 set_target_properties(dynamic_hud PROPERTIES
     OUTPUT_NAME "leonidaradio_hud_lifecycle_dll")

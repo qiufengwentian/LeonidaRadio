@@ -13,15 +13,46 @@ $ScriptPath = [IO.Path]::GetFullPath($ScriptPath)
 $powershell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $versionDll = 'C:\Windows\System32\version.dll'
 
-# Keep the build root short: CMake's 250-character object path budget is tight
-# under the long worktree path on Windows.
-$runTag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-$tempBase = [IO.Path]::GetTempPath()
-if ($tempBase.Length -gt 48) { $tempBase = 'C:\' }
-$runRoot = Join-Path $tempBase ('nvcf-' + $runTag)
-$sourceDir = Join-Path $runRoot 'source'
+# Resolve the main project root so a worktree checkout still writes into the
+# short project .tmp instead of a deep .worktrees path.
+function Get-ProjectRoot {
+    param([string]$RepoRoot)
+    $candidate = [IO.Path]::GetFullPath($RepoRoot)
+    while (-not [string]::IsNullOrWhiteSpace($candidate)) {
+        $dotGit = Join-Path $candidate '.git'
+        if (Test-Path -LiteralPath $dotGit -PathType Container) {
+            return $candidate
+        }
+        if (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+            $gitFile = [IO.File]::ReadAllText($dotGit).Trim()
+            if ($gitFile -match '^gitdir:\s*(.+?)[/\\]\.git[/\\]worktrees[/\\]') {
+                return [IO.Path]::GetFullPath($Matches[1])
+            }
+        }
+        $parent = Split-Path -Parent $candidate
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $candidate) { break }
+        $candidate = $parent
+    }
+    return [IO.Path]::GetFullPath($RepoRoot)
+}
 
-New-Item -ItemType Directory -Force -Path $sourceDir | Out-Null
+# Keep the build root short: CMake's 250-character object path budget is tight
+# under the long worktree path on Windows. Every artifact stays under the
+# project .tmp directory; nothing is written to C:.
+$projectRoot = Get-ProjectRoot -RepoRoot $repoRoot
+$projectArtifactRoot = Join-Path $projectRoot '.tmp'
+$runTag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$runRoot = Join-Path $projectArtifactRoot (Join-Path 'nvt' $runTag)
+$sourceDir = Join-Path $runRoot 'src'
+
+# The runner keeps its own TEMP/TMP inside the project .tmp as well.
+$originalTemp = $env:TEMP
+$originalTmp = $env:TMP
+$runnerTemp = Join-Path $runRoot 'probe-temp'
+$env:TEMP = $runnerTemp
+$env:TMP = $runnerTemp
+
+New-Item -ItemType Directory -Force -Path $sourceDir, $runnerTemp | Out-Null
 Copy-Item -Path (Join-Path $PSScriptRoot 'fixture\*') -Destination $sourceDir -Recurse -Force
 
 $badDir = Join-Path $sourceDir '.tmp\bad'
@@ -38,9 +69,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $fixtureSdk 'inc'), (Join-P
 [IO.File]::WriteAllText((Join-Path $fixtureSdk 'lib\ViceHook.lib'), '')
 
 $script:Failures = [Collections.Generic.List[string]]::new()
+$script:TotalChecks = 0
 
 function Check-Condition {
     param([bool]$Condition, [string]$Message)
+    $script:TotalChecks = $script:TotalChecks + 1
     if ($Condition) {
         Write-Output "PASS: $Message"
     } else {
@@ -79,14 +112,17 @@ function Invoke-ValidationScript {
 }
 
 function Get-SingleSummary {
-    param([string]$ArtifactRoot)
-    if (-not (Test-Path -LiteralPath $ArtifactRoot -PathType Container)) { return $null }
-    $runs = @(Get-ChildItem -LiteralPath $ArtifactRoot -Directory -Filter 'validation-*' -ErrorAction SilentlyContinue)
-    if ($runs.Count -ne 1) { return $null }
-    $summary = Join-Path $runs[0].FullName 'summary.txt'
+    param([string]$ArtifactRoot, [string]$RunDirectory = '')
+    if ($RunDirectory -eq '') {
+        if (-not (Test-Path -LiteralPath $ArtifactRoot -PathType Container)) { return $null }
+        $runs = @(Get-ChildItem -LiteralPath $ArtifactRoot -Directory -Filter 'validation-*' -ErrorAction SilentlyContinue)
+        if ($runs.Count -ne 1) { return $null }
+        $RunDirectory = $runs[0].FullName
+    }
+    $summary = Join-Path $RunDirectory 'summary.txt'
     if (-not (Test-Path -LiteralPath $summary -PathType Leaf)) { return $null }
     return [pscustomobject]@{
-        RunDirectory = $runs[0].FullName
+        RunDirectory = $RunDirectory
         SummaryPath = $summary
         Text = [IO.File]::ReadAllText($summary, [Text.Encoding]::UTF8)
     }
@@ -102,24 +138,258 @@ function New-OutputRoot {
 Write-Output "run_root=$runRoot"
 Write-Output "script=$ScriptPath"
 
-# 1. Public CLI with default OutputRoot/BuildDir and a fresh TEMP.
+# 1. Public CLI with default OutputRoot/BuildDir: the default build/output root
+#    must live under the project .tmp directory and never on C:.
 $defaultTemp = New-OutputRoot 'default-temp'
+$defaultArtifactRoot = Join-Path $projectArtifactRoot 'native-validation'
+$beforeRuns = @(Get-ChildItem -LiteralPath $defaultArtifactRoot -Directory -Filter 'validation-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 $defaultResult = Invoke-ValidationScript -Arguments @(
     '-SourceDir', $sourceDir,
     '-CTestRegex', '^pass$'
 ) -EnvironmentOverrides @{ TEMP = $defaultTemp; TMP = $defaultTemp }
-$defaultArtifact = Join-Path $defaultTemp 'leonidaradio-native-validation'
-$defaultSummary = Get-SingleSummary -ArtifactRoot $defaultArtifact
+$afterRuns = @(Get-ChildItem -LiteralPath $defaultArtifactRoot -Directory -Filter 'validation-*' -ErrorAction SilentlyContinue)
+$newRuns = @($afterRuns | Where-Object { $beforeRuns -notcontains $_.FullName })
+$defaultSummary = if ($newRuns.Count -eq 1) { Get-SingleSummary -RunDirectory $newRuns[0].FullName } else { $null }
 Check-Condition ($defaultResult.ExitCode -eq 0 -and $null -ne $defaultSummary -and
     $defaultSummary.Text -match 'configure=OK' -and
     $defaultSummary.Text -match 'ctest_round=1 status=PASS_WITH_EXACT_COUNTS exit=0 wrapper_exit=0 .*P=1 F=0 S=0 NotRun=0 Timeout=0') `
     'default OutputRoot/BuildDir creates directories and completes exact pass'
-$buildDir = ''
-if ($null -ne $defaultSummary -and $defaultSummary.Text -match '(?m)^build_dir=(.+)$') {
-    $buildDir = $Matches[1].Trim()
+$defaultOutputRoot = ''
+$defaultBuildDir = ''
+if ($null -ne $defaultSummary) {
+    if ($defaultSummary.Text -match '(?m)^output_root=(.+)$') { $defaultOutputRoot = $Matches[1].Trim() }
+    if ($defaultSummary.Text -match '(?m)^build_dir=(.+)$') { $defaultBuildDir = $Matches[1].Trim() }
 }
+Check-Condition (-not [string]::IsNullOrWhiteSpace($defaultOutputRoot) -and
+    $defaultOutputRoot.StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $defaultOutputRoot.StartsWith('C:', [StringComparison]::OrdinalIgnoreCase)) `
+    'default output root stays under the project artifact root and not on C:'
+Check-Condition (-not [string]::IsNullOrWhiteSpace($defaultBuildDir) -and
+    $defaultBuildDir.StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $defaultBuildDir.StartsWith('C:', [StringComparison]::OrdinalIgnoreCase)) `
+    'default build directory stays under the project artifact root and not on C:'
+$buildDir = $defaultBuildDir
 Check-Condition (-not [string]::IsNullOrWhiteSpace($buildDir) -and (Test-Path -LiteralPath $buildDir -PathType Container)) `
     'default build directory was created'
+
+# 1b. An explicit C: build/output path is rejected before anything is created.
+$rejectRoot = 'C:\lr-native-validation-reject-' + $runTag
+$rejectBuildDir = Join-Path $rejectRoot 'build'
+$rejectResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $rejectBuildDir,
+    '-CTestRegex', '^pass$'
+)
+$rejectText = (($rejectResult.Output -join '') -replace '\s', '')
+Check-Condition ($rejectResult.ExitCode -ne 0 -and
+    $rejectText -match [regex]::Escape(($projectArtifactRoot -replace '\s', '')) -and
+    $rejectText -match [regex]::Escape(($rejectBuildDir -replace '\s', ''))) `
+    'explicit C: BuildDir is rejected and points at the project artifact root'
+Check-Condition (-not (Test-Path -LiteralPath $rejectRoot)) `
+    'rejected C: BuildDir was not created'
+
+$rejectOutputRoot = Join-Path $rejectRoot 'out'
+$rejectOutResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-OutputRoot', $rejectOutputRoot,
+    '-CTestRegex', '^pass$'
+)
+$rejectOutText = (($rejectOutResult.Output -join '') -replace '\s', '')
+Check-Condition ($rejectOutResult.ExitCode -ne 0 -and
+    $rejectOutText -match [regex]::Escape(($projectArtifactRoot -replace '\s', '')) -and
+    $rejectOutText -match [regex]::Escape(($rejectOutputRoot -replace '\s', ''))) `
+    'explicit C: OutputRoot is rejected and points at the project artifact root'
+Check-Condition (-not (Test-Path -LiteralPath $rejectRoot)) `
+    'rejected C: OutputRoot was not created'
+
+# 1b1. Even an early throw restores the caller TEMP/TMP in the same process.
+$earlyThrowTemp = New-OutputRoot 'early-throw-temp'
+$earlyThrowProbe = Join-Path $runRoot 'early-throw-probe.ps1'
+$earlyThrowScript = @'
+param([string]$Candidate, [string]$Source, [string]$RejectBuild, [string]$CallerTemp)
+$env:TEMP = $CallerTemp
+$env:TMP = $CallerTemp
+try {
+    & $Candidate -SourceDir $Source -BuildDir $RejectBuild -CTestRegex '^pass$' | Out-Null
+} catch {
+}
+"$env:TEMP|$env:TMP"
+'@
+[IO.File]::WriteAllText($earlyThrowProbe, $earlyThrowScript, [Text.UTF8Encoding]::new($false))
+$earlyThrowRestore = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $earlyThrowProbe `
+    -Candidate $ScriptPath -Source $sourceDir `
+    -RejectBuild ('C:\lr-native-validation-reject-' + $runTag) -CallerTemp $earlyThrowTemp
+Check-Condition ($earlyThrowRestore -eq "$earlyThrowTemp|$earlyThrowTemp") `
+    'early explicit-path throw restores the caller TEMP and TMP'
+
+# 1b2. Absolute C: denial must precede the source-root union; the C: path
+# inputs are pure path checks and AST order, so no C: file is created.
+$cSourceTokens = $null
+$cSourceErrors = $null
+$cSourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    $ScriptPath, [ref]$cSourceTokens, [ref]$cSourceErrors)
+$noCDriveFunction = $cSourceAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Test-NoCDrivePath'
+}, $true)
+$unionPreflight = $cSourceAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text -match 'Test-PathUnderRoot\s+-Path\s+\$entry\.Path\s+-Root\s+\$sourceArtifactRoot'
+}, $true)
+$noCDriveBeforeUnion = $false
+$extendedPrefixChecks = $false
+$combinedPrefixPreflight = $false
+if ($null -ne $noCDriveFunction -and $null -ne $unionPreflight -and
+    $cSourceTokens -ne $null -and $cSourceErrors.Count -eq 0) {
+    Invoke-Expression $noCDriveFunction.Extent.Text
+    foreach ($helperName in @('Test-SafeOutputPath', 'Test-PathUnderRoot')) {
+        $helper = $cSourceAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq $helperName
+        }, $true)
+        if ($null -ne $helper) { Invoke-Expression $helper.Extent.Text }
+    }
+    $denyInSameLoop = $unionPreflight.Parent.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text -match 'Test-NoCDrivePath\s+-Path\s+\$entry\.Path'
+    }, $true)
+    $noCDriveBeforeUnion = $null -ne $denyInSameLoop -and
+        $denyInSameLoop.Extent.StartOffset -lt $unionPreflight.Extent.StartOffset -and
+        -not (Test-NoCDrivePath -Path 'C:\Windows\System32') -and
+        -not (Test-NoCDrivePath -Path 'C:/Windows/System32') -and
+        (Test-NoCDrivePath -Path $projectArtifactRoot)
+    $extendedPrefixChecks = -not (Test-NoCDrivePath -Path '\\?\C:\Windows\System32') -and
+        -not (Test-NoCDrivePath -Path '\\.\C:\Windows\System32') -and
+        -not (Test-NoCDrivePath -Path '//?/C:/Windows/System32') -and
+        -not (Test-NoCDrivePath -Path '//./C:/Windows/System32') -and
+        -not (Test-NoCDrivePath -Path '\\?\c:/Windows/System32') -and
+        (Test-NoCDrivePath -Path ('\\?\' + $projectArtifactRoot))
+    $extendedCEntry = '\\?\C:\Windows\System32\.tmp\x-out'
+    $combinedPrefixPreflight = -not (
+        (Test-NoCDrivePath -Path $extendedCEntry) -and
+        (Test-SafeOutputPath -Path $extendedCEntry) -and
+        (Test-PathUnderRoot -Path $extendedCEntry -Root '\\?\C:\Windows\System32\.tmp'))
+}
+Check-Condition ($noCDriveBeforeUnion) `
+    'absolute C: denial precedes the source-root union in output preflight'
+Check-Condition ($extendedPrefixChecks) `
+    'extended Windows C: drive prefixes are denied while extended F: project paths remain allowed'
+Check-Condition ($combinedPrefixPreflight) `
+    'extended C: output cannot pass the combined NoCDrive/SafeOutput/source-root preflight'
+
+# 1c. An explicit project-local F: path is accepted.
+$legalOutputRoot = New-OutputRoot 'out-legal'
+$legalBuildDir = Join-Path $runRoot 'bld-legal'
+$legalResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $legalBuildDir,
+    '-OutputRoot', $legalOutputRoot,
+    '-CTestRegex', '^pass$'
+)
+Check-Condition ($legalResult.ExitCode -eq 0) `
+    'explicit project-local F: BuildDir and OutputRoot are accepted'
+
+# 1d. Child processes run with the project TEMP/TMP, not the caller override.
+$probeOutputRoot = New-OutputRoot 'out-temp-probe'
+$probeBuildDir = Join-Path $runRoot 'bld-temp-probe'
+$probeResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $probeBuildDir,
+    '-OutputRoot', $probeOutputRoot,
+    '-CTestRegex', '^probe-temp-env$'
+)
+$probeFile = Join-Path $sourceDir '.tmp\temp-env\temp-env.txt'
+$probeText = if (Test-Path -LiteralPath $probeFile -PathType Leaf) {
+    [IO.File]::ReadAllText($probeFile, [Text.Encoding]::UTF8)
+} else { '' }
+$probeTemp = ''
+$probeTmp = ''
+if ($probeText -match 'TEMP=(.*)') { $probeTemp = $Matches[1].Trim() }
+if ($probeText -match 'TMP=(.*)') { $probeTmp = $Matches[1].Trim() }
+Check-Condition ($probeResult.ExitCode -eq 0 -and
+    -not [string]::IsNullOrWhiteSpace($probeTemp) -and
+    $probeTemp.StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $probeTemp.StartsWith('C:', [StringComparison]::OrdinalIgnoreCase)) `
+    'child processes run with the project TEMP directory'
+Check-Condition (-not [string]::IsNullOrWhiteSpace($probeTmp) -and
+    $probeTmp.StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $probeTmp.StartsWith('C:', [StringComparison]::OrdinalIgnoreCase)) `
+    'child processes run with the project TMP directory'
+Check-Condition ($probeTemp -ne $runnerTemp -and $probeTmp -ne $runnerTemp) `
+    'child TEMP and TMP differ from the caller override'
+
+# 1d2. Early tool invocations (cmake --version) receive the project TEMP/TMP.
+$cmakeWrapper = Join-Path $runRoot 'cmake-wrapper.cmd'
+[IO.File]::WriteAllText($cmakeWrapper, (
+    '@echo off',
+    'echo WRAPPER_TEMP=%TEMP% 1>&2',
+    'echo WRAPPER_TMP=%TMP% 1>&2',
+    '"C:\Program Files\CMake\bin\cmake.exe" %*',
+    'exit /b %ERRORLEVEL%'
+) -join "`r`n", [Text.UTF8Encoding]::new($false))
+$earlyTemp = New-OutputRoot 'early-temp'
+$earlyBuildDir = Join-Path $runRoot 'bld-early-temp'
+$earlyOut = New-OutputRoot 'out-early-temp'
+$earlyResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $earlyBuildDir,
+    '-OutputRoot', $earlyOut,
+    '-CMake', $cmakeWrapper,
+    '-CTestRegex', '^pass$'
+) -EnvironmentOverrides @{ TEMP = $earlyTemp; TMP = $earlyTemp }
+$earlySummary = Get-SingleSummary -ArtifactRoot $earlyOut
+$earlyVersionLog = if ($null -ne $earlySummary -and $earlySummary.Text -match '(?m)^tools .*cmake=([^\s]+)' ) {
+    $Matches[1]
+} else { '' }
+$earlyEnvText = if ($null -ne $earlyResult) {
+    @($earlyResult.Output | Where-Object { $_ -match '^WRAPPER_TEMP=|^WRAPPER_TMP=' }) -join "`n"
+} else { '' }
+Check-Condition ($earlyResult.ExitCode -eq 0 -and
+    $earlyVersionLog -eq $cmakeWrapper -and
+    $earlyEnvText -match '(?m)^WRAPPER_TEMP=(.+)\r?\nWRAPPER_TMP=(.+)$' -and
+    $Matches[1].StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    $Matches[2].StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $Matches[1].StartsWith('C:', [StringComparison]::OrdinalIgnoreCase) -and
+    -not $Matches[2].StartsWith('C:', [StringComparison]::OrdinalIgnoreCase)) `
+    'early cmake --version wrapper receives project TEMP/TMP instead of caller override'
+# 1e. The validation run leaves the caller environment untouched.
+$tempBefore = $env:TEMP
+$tmpBefore = $env:TMP
+$restoreOutputRoot = New-OutputRoot 'out-restore'
+$restoreBuildDir = Join-Path $runRoot 'bld-restore'
+$restoreResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $restoreBuildDir,
+    '-OutputRoot', $restoreOutputRoot,
+    '-CTestRegex', '^pass$'
+)
+Check-Condition ($restoreResult.ExitCode -eq 0 -and
+    $env:TEMP -eq $tempBefore -and $env:TMP -eq $tmpBefore) `
+    'the validation run restores the caller TEMP and TMP'
+
+# 1f. A CTest output directory on C: is rejected during the output preflight.
+$cOutputRoot = 'C:\lr-native-validation-output-blocked'
+Check-Condition (-not (Test-Path -LiteralPath $cOutputRoot)) `
+    'the C: output target does not exist before the preflight run'
+$cOutputOut = New-OutputRoot 'out-c-drive-output'
+$cOutputResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $buildDir,
+    '-OutputRoot', $cOutputOut,
+    '-CTestRegex', '^c-drive-output-blocked$'
+)
+$cOutputSummary = Get-SingleSummary -ArtifactRoot $cOutputOut
+Check-Condition ($cOutputResult.ExitCode -eq 1 -and $null -ne $cOutputSummary -and
+    $cOutputSummary.Text -match 'writable_output_dir=FAIL path=C:\\lr-native-validation-output-blocked.*reason=OUTSIDE_PROJECT_ARTIFACT_ROOT' -and
+    $cOutputSummary.Text -match 'ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=OUTSIDE_PROJECT_ARTIFACT_ROOT path=C:\\lr-native-validation-output-blocked' -and
+    $cOutputSummary.Text -notmatch 'ctest_round=') `
+    'a C: CTest output directory is rejected before CTest runs'
+Check-Condition (-not (Test-Path -LiteralPath $cOutputRoot)) `
+    'the rejected C: output directory was not created'
 
 # 2. Incremental reuse of the same cache.
 $incrementalOut = New-OutputRoot 'out-incremental'
@@ -320,6 +590,34 @@ if ($null -ne $countsFunction -and $null -ne $outcomeFunction) {
     Invoke-Expression $countsFunction.Extent.Text
     Invoke-Expression $outcomeFunction.Extent.Text
 
+    $definitionsFunction = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Get-CompileDefinitionsFromCommands'
+    }, $true)
+    $command = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixture\ninja-command.txt'), [Text.Encoding]::UTF8).TrimEnd("`r", "`n")
+    $ninjaStub = Join-Path $runRoot 'ninja-commands-stub.cmd'
+    [IO.File]::WriteAllText($ninjaStub, ('@echo off' + "`r`n" + 'echo ' + $command + "`r`n" + 'exit /b 0' + "`r`n"),
+        [Text.UTF8Encoding]::new($false))
+    if ($null -ne $definitionsFunction) {
+        Invoke-Expression $definitionsFunction.Extent.Text
+        $capturedToolFunction = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Invoke-CapturedTool'
+        }, $true)
+        if ($null -ne $capturedToolFunction) { Invoke-Expression $capturedToolFunction.Extent.Text }
+        $realDefs = @(Get-CompileDefinitionsFromCommands -Ninja $ninjaStub -BuildDir $buildDir `
+            -RelativeTarget 'tests/online_selection_wiring_tests.cpp.obj')
+        $outputDefs = @($realDefs | Where-Object { $_.Name -eq 'LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR' })
+        Check-Condition ($outputDefs.Count -eq 1 -and
+            $outputDefs[0].Value -eq 'F:/Porject/LeonidaRadio/.tmp/i16d/.tmp/online-selection-output' -and
+            $outputDefs[0].Value -notmatch '\\"') `
+            'real build.ninja escaped compile definition is extracted without literal quotes'
+    } else {
+        Check-Condition $false 'Get-CompileDefinitionsFromCommands is available for AST checks'
+    }
+
     $mixedText = @'
 1/6 Test #1: pass .............................   Passed    0.01 sec
 2/6 Test #2: fail .............................***Failed    0.02 sec
@@ -364,7 +662,12 @@ if ($null -ne $countsFunction -and $null -ne $outcomeFunction) {
         'missing result line remains explicitly INCOMPLETE'
 }
 
-Write-Output ("failures=" + $script:Failures.Count)
+$failedChecks = $script:Failures.Count
+$passedChecks = $script:TotalChecks - $failedChecks
+Write-Output ("failures=" + $failedChecks)
+Write-Output ("harness_summary total=$($script:TotalChecks) pass=$passedChecks fail=$failedChecks skip=0 notrun=0")
+$env:TEMP = $originalTemp
+$env:TMP = $originalTmp
 if ($script:Failures.Count -ne 0) {
     exit 1
 }
