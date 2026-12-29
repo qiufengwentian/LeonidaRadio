@@ -202,6 +202,60 @@ Check-Condition ($rejectOutResult.ExitCode -ne 0 -and
 Check-Condition (-not (Test-Path -LiteralPath $rejectRoot)) `
     'rejected C: OutputRoot was not created'
 
+# 1b1. Even an early throw restores the caller TEMP/TMP in the same process.
+$earlyThrowTemp = New-OutputRoot 'early-throw-temp'
+$earlyThrowProbe = Join-Path $runRoot 'early-throw-probe.ps1'
+$earlyThrowScript = @'
+param([string]$Candidate, [string]$Source, [string]$RejectBuild, [string]$CallerTemp)
+$env:TEMP = $CallerTemp
+$env:TMP = $CallerTemp
+try {
+    & $Candidate -SourceDir $Source -BuildDir $RejectBuild -CTestRegex '^pass$' | Out-Null
+} catch {
+}
+"$env:TEMP|$env:TMP"
+'@
+[IO.File]::WriteAllText($earlyThrowProbe, $earlyThrowScript, [Text.UTF8Encoding]::new($false))
+$earlyThrowRestore = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $earlyThrowProbe `
+    -Candidate $ScriptPath -Source $sourceDir `
+    -RejectBuild ('C:\lr-native-validation-reject-' + $runTag) -CallerTemp $earlyThrowTemp
+Check-Condition ($earlyThrowRestore -eq "$earlyThrowTemp|$earlyThrowTemp") `
+    'early explicit-path throw restores the caller TEMP and TMP'
+
+# 1b2. Absolute C: denial must precede the source-root union; the C: path
+# inputs are pure path checks and AST order, so no C: file is created.
+$cSourceTokens = $null
+$cSourceErrors = $null
+$cSourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    $ScriptPath, [ref]$cSourceTokens, [ref]$cSourceErrors)
+$noCDriveFunction = $cSourceAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Test-NoCDrivePath'
+}, $true)
+$unionPreflight = $cSourceAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text -match 'Test-PathUnderRoot\s+-Path\s+\$entry\.Path\s+-Root\s+\$sourceArtifactRoot'
+}, $true)
+$noCDriveBeforeUnion = $false
+if ($null -ne $noCDriveFunction -and $null -ne $unionPreflight -and
+    $cSourceTokens -ne $null -and $cSourceErrors.Count -eq 0) {
+    Invoke-Expression $noCDriveFunction.Extent.Text
+    $denyInSameLoop = $unionPreflight.Parent.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text -match 'Test-NoCDrivePath\s+-Path\s+\$entry\.Path'
+    }, $true)
+    $noCDriveBeforeUnion = $null -ne $denyInSameLoop -and
+        $denyInSameLoop.Extent.StartOffset -lt $unionPreflight.Extent.StartOffset -and
+        -not (Test-NoCDrivePath -Path 'C:\Windows\System32') -and
+        -not (Test-NoCDrivePath -Path 'C:/Windows/System32') -and
+        (Test-NoCDrivePath -Path $projectArtifactRoot)
+}
+Check-Condition ($noCDriveBeforeUnion) `
+    'absolute C: denial precedes the source-root union in output preflight'
+
 # 1c. An explicit project-local F: path is accepted.
 $legalOutputRoot = New-OutputRoot 'out-legal'
 $legalBuildDir = Join-Path $runRoot 'bld-legal'
@@ -243,6 +297,40 @@ Check-Condition (-not [string]::IsNullOrWhiteSpace($probeTmp) -and
 Check-Condition ($probeTemp -ne $runnerTemp -and $probeTmp -ne $runnerTemp) `
     'child TEMP and TMP differ from the caller override'
 
+# 1d2. Early tool invocations (cmake --version) receive the project TEMP/TMP.
+$cmakeWrapper = Join-Path $runRoot 'cmake-wrapper.cmd'
+[IO.File]::WriteAllText($cmakeWrapper, (
+    '@echo off',
+    'echo WRAPPER_TEMP=%TEMP% 1>&2',
+    'echo WRAPPER_TMP=%TMP% 1>&2',
+    '"C:\Program Files\CMake\bin\cmake.exe" %*',
+    'exit /b %ERRORLEVEL%'
+) -join "`r`n", [Text.UTF8Encoding]::new($false))
+$earlyTemp = New-OutputRoot 'early-temp'
+$earlyBuildDir = Join-Path $runRoot 'bld-early-temp'
+$earlyOut = New-OutputRoot 'out-early-temp'
+$earlyResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $earlyBuildDir,
+    '-OutputRoot', $earlyOut,
+    '-CMake', $cmakeWrapper,
+    '-CTestRegex', '^pass$'
+) -EnvironmentOverrides @{ TEMP = $earlyTemp; TMP = $earlyTemp }
+$earlySummary = Get-SingleSummary -ArtifactRoot $earlyOut
+$earlyVersionLog = if ($null -ne $earlySummary -and $earlySummary.Text -match '(?m)^tools .*cmake=([^\s]+)' ) {
+    $Matches[1]
+} else { '' }
+$earlyEnvText = if ($null -ne $earlyResult) {
+    @($earlyResult.Output | Where-Object { $_ -match '^WRAPPER_TEMP=|^WRAPPER_TMP=' }) -join "`n"
+} else { '' }
+Check-Condition ($earlyResult.ExitCode -eq 0 -and
+    $earlyVersionLog -eq $cmakeWrapper -and
+    $earlyEnvText -match '(?m)^WRAPPER_TEMP=(.+)\r?\nWRAPPER_TMP=(.+)$' -and
+    $Matches[1].StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    $Matches[2].StartsWith($projectArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $Matches[1].StartsWith('C:', [StringComparison]::OrdinalIgnoreCase) -and
+    -not $Matches[2].StartsWith('C:', [StringComparison]::OrdinalIgnoreCase)) `
+    'early cmake --version wrapper receives project TEMP/TMP instead of caller override'
 # 1e. The validation run leaves the caller environment untouched.
 $tempBefore = $env:TEMP
 $tmpBefore = $env:TMP
@@ -271,8 +359,8 @@ $cOutputResult = Invoke-ValidationScript -Arguments @(
 )
 $cOutputSummary = Get-SingleSummary -ArtifactRoot $cOutputOut
 Check-Condition ($cOutputResult.ExitCode -eq 1 -and $null -ne $cOutputSummary -and
-    $cOutputSummary.Text -match 'writable_output_dir=FAIL.*reason=OUTSIDE_PROJECT_ARTIFACT_ROOT' -and
-    $cOutputSummary.Text -match 'ctest_not_run=' -and
+    $cOutputSummary.Text -match 'writable_output_dir=FAIL path=C:\\lr-native-validation-output-blocked.*reason=OUTSIDE_PROJECT_ARTIFACT_ROOT' -and
+    $cOutputSummary.Text -match 'ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=OUTSIDE_PROJECT_ARTIFACT_ROOT path=C:\\lr-native-validation-output-blocked' -and
     $cOutputSummary.Text -notmatch 'ctest_round=') `
     'a C: CTest output directory is rejected before CTest runs'
 Check-Condition (-not (Test-Path -LiteralPath $cOutputRoot)) `
@@ -476,6 +564,34 @@ Check-Condition ($null -ne $countsFunction -and $null -ne $outcomeFunction) `
 if ($null -ne $countsFunction -and $null -ne $outcomeFunction) {
     Invoke-Expression $countsFunction.Extent.Text
     Invoke-Expression $outcomeFunction.Extent.Text
+
+    $definitionsFunction = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Get-CompileDefinitionsFromCommands'
+    }, $true)
+    $command = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixture\ninja-command.txt'), [Text.Encoding]::UTF8).TrimEnd("`r", "`n")
+    $ninjaStub = Join-Path $runRoot 'ninja-commands-stub.cmd'
+    [IO.File]::WriteAllText($ninjaStub, ('@echo off' + "`r`n" + 'echo ' + $command + "`r`n" + 'exit /b 0' + "`r`n"),
+        [Text.UTF8Encoding]::new($false))
+    if ($null -ne $definitionsFunction) {
+        Invoke-Expression $definitionsFunction.Extent.Text
+        $capturedToolFunction = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Invoke-CapturedTool'
+        }, $true)
+        if ($null -ne $capturedToolFunction) { Invoke-Expression $capturedToolFunction.Extent.Text }
+        $realDefs = @(Get-CompileDefinitionsFromCommands -Ninja $ninjaStub -BuildDir $buildDir `
+            -RelativeTarget 'tests/online_selection_wiring_tests.cpp.obj')
+        $outputDefs = @($realDefs | Where-Object { $_.Name -eq 'LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR' })
+        Check-Condition ($outputDefs.Count -eq 1 -and
+            $outputDefs[0].Value -eq 'F:/Porject/LeonidaRadio/.tmp/i16d/.tmp/online-selection-output' -and
+            $outputDefs[0].Value -notmatch '\\"') `
+            'real build.ninja escaped compile definition is extracted without literal quotes'
+    } else {
+        Check-Condition $false 'Get-CompileDefinitionsFromCommands is available for AST checks'
+    }
 
     $mixedText = @'
 1/6 Test #1: pass .............................   Passed    0.01 sec
