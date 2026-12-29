@@ -2953,6 +2953,7 @@ void test_display_policy_publishes_raw_cue_through_public_cue_port() {
     state->cue = SubtitleCue{
         "policy_audio", 0.0, 10.0, "Original line", "译 line", "host",
         "policy_c001", 1};
+    std::atomic<int> invalidate_calls{0};
     TimelineQueryPort query;
     query.query_at_seconds = [state](const std::string&, double) {
         QueryResult result;
@@ -2981,6 +2982,9 @@ void test_display_policy_publishes_raw_cue_through_public_cue_port() {
         state->scenes.push_back(scene);
         return true;
     };
+    port.invalidate_commit = [&invalidate_calls]() {
+        invalidate_calls.fetch_add(1, std::memory_order_acq_rel);
+    };
     port.observe = [state]() {
         std::lock_guard lock(state->mutex);
         const bool visible =
@@ -3002,6 +3006,10 @@ void test_display_policy_publishes_raw_cue_through_public_cue_port() {
     runtime->submit_playback(
         PlaybackSnapshot{"policy_audio", "policy-rev", 1000, true});
     expect(runtime->wait_until_presented(2000), "publish_cue caption presents");
+    const int invalidates_after_submit =
+        invalidate_calls.load(std::memory_order_acquire);
+    expect(invalidates_after_submit >= 1,
+           "new playback invalidates the previous commit generation");
     {
         std::lock_guard lock(state->mutex);
         const TimelineDisplayPolicy default_policy{};
@@ -3032,6 +3040,9 @@ void test_display_policy_publishes_raw_cue_through_public_cue_port() {
                scene.lines[0].text == L"Original line" &&
                scene.lines[1].text == L"译 line";
     }, 2000), "publish_cue port republishes the reversed bilingual scene");
+    expect(invalidate_calls.load(std::memory_order_acquire) ==
+               invalidates_after_submit,
+           "policy refresh keeps the current commit generation valid");
     {
         std::lock_guard lock(state->mutex);
         expect(state->cue_publishes == 2 && state->last_policy == reversed,
@@ -3065,6 +3076,9 @@ void test_display_policy_publishes_raw_cue_through_public_cue_port() {
     }
     runtime->request_stop();
     expect(runtime->wait_until_stopped(2000), "publish_cue runtime stops");
+    expect(invalidate_calls.load(std::memory_order_acquire) >
+               invalidates_after_submit,
+           "stop invalidates the previous commit generation");
 }
 
 void test_policy_change_while_query_blocked_is_nonblocking_and_latest_policy_wins() {
@@ -3619,6 +3633,7 @@ void test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin() {
     int publish_cue_calls = 0;
     int publish_calls = 0;
     int observe_calls = 0;
+    int invalidate_calls = 0;
     TimelineScenePort port;
     port.module_pin =
         leonidaradio::hud::detail::PortModulePin(version_module);
@@ -3638,6 +3653,9 @@ void test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin() {
         ++observe_calls;
         return TimelinePresentationObservation{true, false, false, false};
     };
+    port.invalidate_commit = [&invalidate_calls]() {
+        ++invalidate_calls;
+    };
     const SubtitleCue cue{
         "port_audio", 0.0, 1.0, "src", "译", "host", "port_c001", 1};
     HudScene visible_scene = hidden_template();
@@ -3649,24 +3667,29 @@ void test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin() {
            "copy retains the module pin");
     expect(static_cast<bool>(copied.publish_cue) &&
                static_cast<bool>(copied.publish) &&
-               static_cast<bool>(copied.observe),
-           "copy keeps publish_cue, publish and observe callbacks");
+               static_cast<bool>(copied.observe) &&
+               static_cast<bool>(copied.invalidate_commit),
+           "copy keeps publish_cue, publish, observe and invalidate callbacks");
     if (copied.publish_cue && copied.observe) {
         (void)copied.publish_cue(
             cue, TimelineDisplayPolicy{}, visible_scene, {});
         (void)copied.observe();
+        copied.invalidate_commit();
     }
-    expect(publish_cue_calls == 1 && observe_calls == 1,
-           "copied callbacks still invoke publish_cue and observe targets");
+    expect(publish_cue_calls == 1 && observe_calls == 1 &&
+               invalidate_calls == 1,
+           "copied callbacks still invoke publish_cue, observe and invalidate targets");
 
     TimelineScenePort moved(std::move(copied));
     expect(copied.module_pin.handle == nullptr && !copied.publish_cue &&
-               !copied.publish && !copied.observe,
+               !copied.publish && !copied.observe &&
+               !copied.invalidate_commit,
            "move leaves callbacks and module pin empty in the source");
     expect(moved.module_pin.handle != nullptr &&
                static_cast<bool>(moved.publish_cue) &&
                static_cast<bool>(moved.publish) &&
-               static_cast<bool>(moved.observe),
+               static_cast<bool>(moved.observe) &&
+               static_cast<bool>(moved.invalidate_commit),
            "move keeps publish_cue and module pin in the destination");
     if (moved.publish) {
         (void)moved.publish(visible_scene, {});
@@ -3686,12 +3709,13 @@ void test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin() {
     other.swap(port);
     expect(port.module_pin.handle == nullptr &&
                static_cast<bool>(port.publish_cue) && !port.publish &&
-               !port.observe,
+               !port.observe && !port.invalidate_commit,
            "swap exchanges callbacks and moves the module pin out of the original port");
     expect(other.module_pin.handle != nullptr &&
                static_cast<bool>(other.publish_cue) &&
                static_cast<bool>(other.publish) &&
-               static_cast<bool>(other.observe),
+               static_cast<bool>(other.observe) &&
+               static_cast<bool>(other.invalidate_commit),
            "swap moves pinned callbacks into the other port");
     if (port.publish_cue) {
         (void)port.publish_cue(
@@ -3706,12 +3730,14 @@ void test_scene_port_copy_move_swap_clear_preserves_callbacks_and_module_pin() {
 
     moved = std::move(other);
     expect(other.module_pin.handle == nullptr && !other.publish_cue &&
-               !other.publish && !other.observe,
+               !other.publish && !other.observe &&
+               !other.invalidate_commit,
            "move assignment transfers callbacks and module pin");
     moved.clear_callbacks();
     expect(!moved.publish_cue && !moved.publish && !moved.observe &&
+               !moved.invalidate_commit &&
                moved.module_pin.handle == nullptr,
-           "clear_callbacks clears publish_cue and releases the module pin");
+           "clear_callbacks clears all callbacks and releases the module pin");
     expect(GetModuleHandleW(L"version.dll") == nullptr,
            "clearing the final retained port releases the pinned module reference");
 }
