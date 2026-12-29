@@ -50,8 +50,11 @@ public:
     LanguageResourceService(LanguageResourceService&&) = delete;
     LanguageResourceService& operator=(LanguageResourceService&&) = delete;
 
-    // 与 SettingsController::resource_worker 的执行语义配套：submit 同步执行当前
-    // 请求，长期 IO 与解压不会在 UI 线程执行；Settings 已有单层串行队列。
+    // 与 SettingsController::resource_worker 的执行语义配套：离线请求由 submit
+    // 在 settings worker 线程里同步执行完；在线请求只在 submit 里同步接纳，
+    // 随后由服务自己的后台线程异步完成。
+    // 完成情况看 snapshot 的 download 阶段与 task 计数；阶段与结果变化时服务会
+    // 唤醒已注册的 observer，设置侧据此刷新。
     [[nodiscard]] settings::ResourceServicePort create_port(HMODULE module);
     [[nodiscard]] settings::ResourceSnapshot snapshot() const;
 

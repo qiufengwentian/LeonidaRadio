@@ -58,9 +58,26 @@ fs::path source_root() {
     return fs::path(root != nullptr ? root : ".");
 }
 
+// 受控产物根：显式环境变量优先，其次编译期注入的每构建默认根；未经 CMake
+// 构建时回退到源码树下的 .tmp 目录，不落回固定系统根。空环境变量视为未设置；
+// 结果规范成绝对路径，清理只发生在该根之下的固定子目录。
 fs::path output_root() {
-    const char* root = std::getenv("LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR");
-    return fs::path(root != nullptr ? root : "C:/i15fix-online-out");
+    const char* configured =
+        std::getenv("LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR");
+    fs::path root;
+    if (configured != nullptr && configured[0] != '\0') {
+        root = fs::path(configured);
+    } else {
+#ifdef LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR
+        root = fs::path(LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR);
+#else
+        root = source_root() / ".tmp" / "online-selection-output";
+#endif
+    }
+    if (!root.is_absolute()) {
+        root = fs::absolute(root);
+    }
+    return root.lexically_normal();
 }
 
 fs::path font_path() {
