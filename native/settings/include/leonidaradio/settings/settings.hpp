@@ -158,6 +158,8 @@ struct SettingsDiagnostics {
     RECT lyrics_selector_rect{};
     RECT bottom_selector_rect{};
     RECT order_selector_rect{};
+    RECT missing_selector_rect{};
+    RECT police_selector_rect{};
     RECT reset_page_rect{};
     RECT reset_all_rect{};
     RECT spacing_card_rect{};

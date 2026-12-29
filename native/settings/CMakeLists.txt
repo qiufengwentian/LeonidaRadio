@@ -67,6 +67,7 @@ if(BUILD_TESTING)
     set(LEONIDARADIO_SETTINGS_SCENARIOS
         defaults
         caption-policy
+        caption-policy-ui
         persistence
         hotkey
         captions

@@ -2021,11 +2021,130 @@ void test_caption_policy_defaults_persistence_and_runtime_updates() {
     pump_messages(60);
 }
 
+template <typename Predicate>
+bool wait_for_caption_ui(
+    SettingsController& controller,
+    std::uint32_t timeout_ms,
+    Predicate&& predicate) {
+    return wait_until(timeout_ms, [&]() {
+        if (controller.diagnostics().open && own_settings_window() != nullptr &&
+            IsWindowVisible(own_settings_window()) != FALSE) {
+            return predicate();
+        }
+        (void)controller.set_open(true);
+        return false;
+    });
+}
+
+void test_caption_policy_ui_controls_and_preview() {
+    HostWindow host;
+    CHECK(host.create(100, 70, 1280, 800));
+    if (host.hwnd == nullptr) {
+        return;
+    }
+    pump_messages(80);
+    SettingsOptions options;
+    options.config_path = test_config(L"caption-policy-ui");
+    options.font_path = font_path();
+    options.owner_window = host.hwnd;
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(wait_until(2500, [&]() {
+        const auto current = controller->diagnostics();
+        if (!current.open || own_settings_window() == nullptr ||
+            IsWindowVisible(own_settings_window()) == FALSE) {
+            (void)controller->set_open(true);
+            return false;
+        }
+        if (current.page == SettingsPage::captions) {
+            return true;
+        }
+        const RECT nav = current.nav_rects[static_cast<std::size_t>(SettingsPage::captions)];
+        click_client(own_settings_window(), {
+            (nav.left + nav.right) / 2,
+            (nav.top + nav.bottom) / 2,
+        });
+        return false;
+    }));
+    CHECK(wait_until(2500, [&]() {
+        InvalidateRect(own_settings_window(), nullptr, FALSE);
+        UpdateWindow(own_settings_window());
+        return controller->diagnostics().visible_ui_text.find(L"缺译策略") !=
+               std::wstring::npos &&
+               controller->diagnostics().visible_ui_text.find(L"警频字幕") !=
+               std::wstring::npos;
+    }));
+    SettingsDiagnostics initial = controller->diagnostics();
+    CHECK(initial.visible_ui_text.find(L"回退原文") != std::wstring::npos);
+    CHECK(initial.visible_ui_text.find(L"译文") != std::wstring::npos);
+    CHECK(initial.preview_chinese_visible && initial.preview_english_visible);
+
+    CHECK(initial.missing_selector_rect.right > initial.missing_selector_rect.left);
+    CHECK(initial.police_selector_rect.right > initial.police_selector_rect.left);
+    const HWND window = own_settings_window();
+    const DWORD foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    const DWORD own_thread = GetWindowThreadProcessId(window, nullptr);
+    const bool attached = foreground_thread != 0 && foreground_thread != own_thread &&
+        AttachThreadInput(own_thread, foreground_thread, TRUE) != FALSE;
+    SetForegroundWindow(window);
+    SetFocus(window);
+    if (attached) {
+        AttachThreadInput(own_thread, foreground_thread, FALSE);
+    }
+    pump_messages(60);
+    auto click_rect = [&](const RECT& rect) {
+        click_client(window, {
+            (rect.left + rect.right) / 2,
+            (rect.top + rect.bottom) / 2,
+        });
+        pump_messages(120);
+    };
+    click_rect(initial.missing_selector_rect);
+    initial = controller->diagnostics();
+    CHECK(wait_until(1200, [&]() {
+        const auto current = controller->diagnostics();
+        return current.state.missing_translation_policy ==
+                   MissingTranslationPolicy::hide &&
+               current.visible_ui_text.find(L"隐藏") != std::wstring::npos;
+    }));
+    click_rect(initial.police_selector_rect);
+    CHECK(wait_until(1200, [&]() {
+        return controller->diagnostics().state.police_caption_mode ==
+               CaptionMode::original;
+    }));
+    CHECK(controller->set_ui_language(UiLanguage::traditional_chinese));
+    CHECK(wait_for_caption_ui(
+        *controller, 2000, [&]() {
+        const auto current = controller->diagnostics();
+        return current.state.ui_language == UiLanguage::traditional_chinese &&
+               current.visible_ui_text.find(L"缺譯策略") != std::wstring::npos &&
+               current.visible_ui_text.find(L"警頻字幕") != std::wstring::npos;
+    }));
+    CHECK(controller->set_ui_language(UiLanguage::english));
+    CHECK(wait_for_caption_ui(
+        *controller, 2000, [&]() {
+        const auto current = controller->diagnostics();
+        return current.state.ui_language == UiLanguage::english &&
+               current.visible_ui_text.find(L"Missing translation") !=
+                   std::wstring::npos &&
+               current.visible_ui_text.find(L"Police captions") !=
+                   std::wstring::npos;
+    }));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "all";
     std::fprintf(stderr, "RUN %s\n", only.c_str());
     if (only == "defaults") test_defaults_and_spacing_endpoints();
     else if (only == "caption-policy") test_caption_policy_defaults_persistence_and_runtime_updates();
+    else if (only == "caption-policy-ui") test_caption_policy_ui_controls_and_preview();
     else if (only == "persistence") test_persistence_and_recovery_contract();
     else if (only == "hotkey") test_hotkey_controls_live_hud_autosave_and_restart();
     else if (only == "captions") test_caption_mode_and_order_drive_hud_and_preview();

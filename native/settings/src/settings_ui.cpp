@@ -318,6 +318,24 @@ const wchar_t* order_label(UiLanguage language, BilingualOrder order) noexcept {
     return order == BilingualOrder::translation_first ? L"译文在上" : L"原文在上";
 }
 
+const wchar_t* missing_policy_label(
+    UiLanguage language,
+    MissingTranslationPolicy policy) noexcept {
+    if (language == UiLanguage::english) {
+        return policy == MissingTranslationPolicy::fallback_original
+            ? L"Fall back to original"
+            : L"Hide";
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        return policy == MissingTranslationPolicy::fallback_original
+            ? L"回退原文"
+            : L"隱藏";
+    }
+    return policy == MissingTranslationPolicy::fallback_original
+        ? L"回退原文"
+        : L"隐藏";
+}
+
 const wchar_t* language_label(UiLanguage language) noexcept {
     if (language == UiLanguage::english) return L"English";
     if (language == UiLanguage::traditional_chinese) return L"繁體中文";
@@ -1110,28 +1128,38 @@ void paint_window(HWND window) noexcept {
                     arrow_rx + 4 - step, arrow_ry + 1 + step}, 0xFFB5C3CBu, 1.0, 0.5f);
             }
         } else if (active_page == SettingsPage::captions) {
-            card(kPanelY + 168.0, 186.0);
-            const wchar_t* labels[3] = {};
+            card(kPanelY + 168.0, 248.0);
+            const wchar_t* labels[5] = {};
             if (language == UiLanguage::english) {
                 labels[0] = L"Right-side lyrics";
                 labels[1] = L"Bottom captions";
                 labels[2] = L"Bilingual order";
+                labels[3] = L"Missing translation";
+                labels[4] = L"Police captions";
             } else if (language == UiLanguage::traditional_chinese) {
                 labels[0] = L"右側歌詞";
                 labels[1] = L"底部字幕";
                 labels[2] = L"雙語顯示順序";
+                labels[3] = L"缺譯策略";
+                labels[4] = L"警頻字幕";
             } else {
                 labels[0] = L"右侧歌词";
                 labels[1] = L"底部字幕";
                 labels[2] = L"双语显示顺序";
+                labels[3] = L"缺译策略";
+                labels[4] = L"警频字幕";
             }
-            const RECT* selectors[3] = {
-                &d.lyrics_selector_rect, &d.bottom_selector_rect, &d.order_selector_rect};
-            const wchar_t* values[3] = {
+            const RECT* selectors[5] = {
+                &d.lyrics_selector_rect, &d.bottom_selector_rect,
+                &d.order_selector_rect, &d.missing_selector_rect,
+                &d.police_selector_rect};
+            const wchar_t* values[5] = {
                 caption_label(language, state.lyrics_mode),
                 caption_label(language, state.bottom_caption_mode),
-                order_label(language, state.bilingual_order)};
-            for (int index = 0; index < 3; ++index) {
+                order_label(language, state.bilingual_order),
+                missing_policy_label(language, state.missing_translation_policy),
+                caption_label(language, state.police_caption_mode)};
+            for (int index = 0; index < 5; ++index) {
                 const LONG row_top = selectors[index]->top;
                 draw_ui_text(ui, *resources.ui_layouts, labels[index], 15.0,
                     kContentX + 16.0, row_top + 23.0, 0xFFE1E8EDu);
@@ -1143,7 +1171,7 @@ void paint_window(HWND window) noexcept {
             }
             // 字幕页同样使用旧预览块样式，置于选项卡下方 10px。
             RECT preview = d.preview_rect;
-            preview.top = static_cast<LONG>(kPanelY + 364.0);
+            preview.top = static_cast<LONG>(kPanelY + 426.0);
             preview.bottom = preview.top + 112;
             fill_round(target, brush, preview, 0x2A0C141Bu, 1.0, 9.0f);
             fill_round(target, brush, preview, 0x2018252Cu, 1.0, 9.0f);
@@ -1622,6 +1650,29 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                     state.bilingual_order = state.bilingual_order == BilingualOrder::translation_first
                         ? BilingualOrder::original_first
                         : BilingualOrder::translation_first;
+                },
+                SettingsPage::captions, std::nullopt, true);
+            return;
+        }
+        if (hit(d.missing_selector_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) {
+                    state.missing_translation_policy =
+                        state.missing_translation_policy ==
+                                MissingTranslationPolicy::fallback_original
+                            ? MissingTranslationPolicy::hide
+                            : MissingTranslationPolicy::fallback_original;
+                },
+                SettingsPage::captions, std::nullopt, true);
+            return;
+        }
+        if (hit(d.police_selector_rect, x, y)) {
+            apply_mutation(control,
+                [](SettingsState& state) {
+                    state.police_caption_mode =
+                        state.police_caption_mode == CaptionMode::translation
+                            ? CaptionMode::original
+                            : CaptionMode::translation;
                 },
                 SettingsPage::captions, std::nullopt, true);
             return;
@@ -2167,6 +2218,12 @@ void layout_rects(SettingsControl& control) noexcept {
     d.order_selector_rect = RECT{
         static_cast<LONG>(kContentX + kContentWidth - 170.0), static_cast<LONG>(kPanelY + 304.0),
         static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 338.0)};
+    d.missing_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 190.0), static_cast<LONG>(kPanelY + 365.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 399.0)};
+    d.police_selector_rect = RECT{
+        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 426.0),
+        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 460.0)};
 
     d.resource_list_rect = RECT{
         static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 252.0),
@@ -2382,6 +2439,7 @@ void request_window_open(SettingsControl* control) noexcept {
         control->focused = false;
         control->page = SettingsPage::appearance;
         control->diagnostics.focused_control = "nav.0";
+        layout_rects(*control);
         control->preview_channel = PreviewChannel::lyrics;
         refresh_preview(*control);
         publish_locked(*control);

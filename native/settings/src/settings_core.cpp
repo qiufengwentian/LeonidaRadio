@@ -76,16 +76,20 @@ PreviewLines preview_for(
             ? state.bottom_caption_mode
             : state.lyrics_mode;
     }
+    if (mode == CaptionMode::bilingual) {
+        const bool chinese_first =
+            state.bilingual_order == BilingualOrder::translation_first;
+        result.first = chinese_first ? kPreviewChinese : kPreviewEnglish;
+        result.second = chinese_first ? kPreviewEnglish : kPreviewChinese;
+        result.chinese_visible = true;
+        result.english_visible = true;
+        return result;
+    }
     bool show_chinese = mode != CaptionMode::original;
     bool show_english = mode != CaptionMode::translation;
     result.chinese_visible = show_chinese;
     result.english_visible = show_english;
-    const bool chinese_first =
-        state.bilingual_order == BilingualOrder::translation_first;
-    if (show_chinese && show_english) {
-        result.first = chinese_first ? kPreviewChinese : kPreviewEnglish;
-        result.second = chinese_first ? kPreviewEnglish : kPreviewChinese;
-    } else if (show_chinese) {
+    if (show_chinese) {
         result.first = kPreviewChinese;
     } else if (show_english) {
         result.first = kPreviewEnglish;
