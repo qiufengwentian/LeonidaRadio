@@ -1,4 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <atomic>
@@ -13,17 +12,15 @@
 using leonidaradio::radio::RadioNativeSampler;
 using leonidaradio::radio::SamplerConfig;
 using leonidaradio::radio::SamplerHost;
+using leonidaradio::radio::sampler_log_line_fits;
+using leonidaradio::radio::sampler_stop_pressed;
+using leonidaradio::radio::sampler_trigger_pressed;
 
 namespace {
 
-constexpr DWORD kTriggerKey = '9';
-constexpr DWORD kStopKey = '8';
-constexpr std::size_t kLogBufferBytes = 384;
-
 HMODULE g_module = nullptr;
-bool g_unloaded = false;
-bool g_trigger_down = false;
-bool g_key_handler_registered = false;
+std::atomic<bool> g_unloaded{false};
+std::atomic<bool> g_key_handler_registered{false};
 std::atomic<bool> g_trigger_pending{false};
 std::atomic<bool> g_stop_pending{false};
 
@@ -31,18 +28,17 @@ bool modifier_held() {
     return keyIsDown(VK_CONTROL) != FALSE && keyIsDown(VK_MENU) != FALSE;
 }
 
-bool trigger_combo(DWORD key, WORD repeats, BOOL isUpNow) {
-    return key == kTriggerKey && repeats == 0 && isUpNow == FALSE && modifier_held();
-}
-
-void keyboard_handler(DWORD key, WORD repeats, BYTE, BOOL, BOOL, BOOL, BOOL isUpNow) {
-    const bool down = trigger_combo(key, repeats, isUpNow);
-    const bool edge = down && !g_trigger_down;
-    g_trigger_down = down;
-    if (edge) {
+void keyboard_handler(DWORD key, WORD repeats, BYTE, BOOL, BOOL, BOOL wasDownBefore,
+                      BOOL isUpNow) {
+    const bool modifiers = modifier_held();
+    if (sampler_trigger_pressed(static_cast<std::uint32_t>(key),
+                                static_cast<std::uint16_t>(repeats), wasDownBefore != FALSE,
+                                isUpNow != FALSE, modifiers)) {
         g_trigger_pending.store(true, std::memory_order_relaxed);
     }
-    if (key == kStopKey && repeats == 0 && isUpNow == FALSE && modifier_held()) {
+    if (sampler_stop_pressed(static_cast<std::uint32_t>(key),
+                             static_cast<std::uint16_t>(repeats), wasDownBefore != FALSE,
+                             isUpNow != FALSE, modifiers)) {
         g_stop_pending.store(true, std::memory_order_relaxed);
     }
 }
@@ -85,7 +81,7 @@ bool stop_edge_adapter(void*) {
 }
 
 void emit(const std::string& line) {
-    if (line.empty() || g_module == nullptr || line.size() >= kLogBufferBytes) {
+    if (g_module == nullptr || !sampler_log_line_fits(line.size())) {
         return;
     }
     wchar_t path[MAX_PATH];
@@ -103,7 +99,7 @@ void emit(const std::string& line) {
         return;
     }
     FILE* file = nullptr;
-    if (_wfopen_s(&file, path, L"a, ccs=UTF-8") != 0 || file == nullptr) {
+    if (_wfopen_s(&file, path, L"ab") != 0 || file == nullptr) {
         return;
     }
     std::fwrite(line.data(), 1, line.size(), file);
@@ -130,20 +126,21 @@ void samplerMain() {
          " trigger_key=Ctrl+Alt+9 stop_key=Ctrl+Alt+8 duration_ms=75000 max_triggers=3"
          " candidate_raw_only=yes trusted_radio_position=no audio_id=unmapped");
     for (;;) {
-        if (g_unloaded) {
+        if (g_unloaded.load(std::memory_order_relaxed)) {
             break;
         }
         emit(sampler.sample());
         WAIT(0);
     }
+    // Best effort only: ViceHook terminates the script fiber when the unload
+    // handler returns, so reload/process-exit stop logging is not guaranteed.
     emit(sampler.stop());
 }
 
 void unloadHandler() {
-    g_unloaded = true;
-    if (g_key_handler_registered) {
+    g_unloaded.store(true, std::memory_order_relaxed);
+    if (g_key_handler_registered.exchange(false, std::memory_order_relaxed)) {
         keyboardHandlerUnregister(keyboard_handler);
-        g_key_handler_registered = false;
     }
 }
 
@@ -156,12 +153,11 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         scriptRegister(module, samplerMain);
         unloadHandlerRegister(module, unloadHandler);
         keyboardHandlerRegister(keyboard_handler);
-        g_key_handler_registered = true;
+        g_key_handler_registered.store(true, std::memory_order_relaxed);
     } else if (reason == DLL_PROCESS_DETACH) {
-        g_unloaded = true;
-        if (g_key_handler_registered) {
+        g_unloaded.store(true, std::memory_order_relaxed);
+        if (g_key_handler_registered.exchange(false, std::memory_order_relaxed)) {
             keyboardHandlerUnregister(keyboard_handler);
-            g_key_handler_registered = false;
         }
         scriptUnregister(module);
     }

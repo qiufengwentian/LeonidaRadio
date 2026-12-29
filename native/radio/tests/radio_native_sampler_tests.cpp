@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string>
 
 using namespace leonidaradio::radio;
@@ -157,6 +158,7 @@ void test_station_switch_is_read_on_every_sample_with_five_hundred_ms_cadence() 
     fake.trigger = true;
     RadioNativeSampler sampler(host_api(fake), config());
     const std::string trigger = sampler.sample();
+    const std::string first = sampler.sample();
     fake.trigger = false;
     fake.now_ms = 1250;
     expect(sampler.sample().empty(), "a sample before 500 ms is throttled");
@@ -166,6 +168,8 @@ void test_station_switch_is_read_on_every_sample_with_five_hundred_ms_cadence() 
     const std::string switched = sampler.sample();
     expect(trigger.find("trigger=1") != std::string::npos,
            "explicit trigger starts the sampled run");
+    expect(!first.empty() && first.find("host_monotonic_ms=1000") != std::string::npos,
+           "the trigger tick takes the first sample");
     expect(switched.find("station=22136") != std::string::npos &&
                switched.find("get_music_playtime_raw=4321") != std::string::npos,
            "the next sample reads the new station at the same instant as the raw clock");
@@ -202,6 +206,7 @@ void test_sampling_stops_at_limit_with_one_bounded_stop_line() {
     fake.trigger = true;
     RadioNativeSampler sampler(host_api(fake), config());
     const std::string trigger = sampler.sample();
+    const std::string first = sampler.sample();
     fake.trigger = false;
     fake.now_ms = 1500;
     const std::string second = sampler.sample();
@@ -210,7 +215,7 @@ void test_sampling_stops_at_limit_with_one_bounded_stop_line() {
     fake.now_ms = 2500;
     const std::string overflow = sampler.sample();
     const std::string stop = sampler.stop();
-    expect(trigger.find("trigger=1") != std::string::npos && !second.empty(),
+    expect(trigger.find("trigger=1") != std::string::npos && !first.empty() && !second.empty(),
            "triggered run emits its trigger and first sample");
     expect(fake.playtime_calls == 3 && sampler.sample_count() == 3 && !sampler.running() &&
                second.find("host_monotonic_ms=1500") != std::string::npos &&
@@ -271,6 +276,112 @@ void test_stop_before_first_trigger_is_bounded() {
     expect(first.empty() && second.empty(), "no stop line without an active run");
 }
 
+void test_missing_native_is_rechecked_and_never_called_on_retrigger() {
+    FakeHost fake;
+    fake.has_native = false;
+    fake.trigger = true;
+    RadioNativeSampler sampler(host_api(fake), config());
+    const std::string first_trigger = sampler.sample();
+    fake.trigger = false;
+    fake.now_ms = 1200;
+    const std::string first_missing = sampler.sample();
+    fake.now_ms = 2000;
+    fake.trigger = true;
+    const std::string second_trigger = sampler.sample();
+    fake.trigger = false;
+    fake.now_ms = 2200;
+    const std::string second_missing = sampler.sample();
+    expect(first_trigger.find("trigger=1") != std::string::npos &&
+               second_trigger.find("trigger=2") != std::string::npos,
+           "each explicit trigger starts its own run");
+    expect(first_missing.find("reason=native_missing") != std::string::npos &&
+               second_missing.find("reason=native_missing") != std::string::npos,
+           "a missing native is reported once per triggered run");
+    expect(fake.native_exists_calls == 2 && fake.playtime_calls == 0 && !sampler.running(),
+           "a missing native is rechecked and playtime is never called on retrigger");
+}
+
+void test_each_trigger_gets_its_own_max_sample_budget() {
+    FakeHost fake;
+    fake.trigger = true;
+    SamplerConfig limited = config();
+    limited.max_samples = 2;
+    RadioNativeSampler sampler(host_api(fake), limited);
+    const std::string first_trigger = sampler.sample();
+    const std::string first_sample = sampler.sample();
+    fake.trigger = false;
+    fake.now_ms = 1500;
+    const std::string first_limit = sampler.sample();
+    fake.now_ms = 2000;
+    fake.trigger = true;
+    const std::string second_trigger = sampler.sample();
+    const std::string second_first_sample = sampler.sample();
+    fake.trigger = false;
+    fake.now_ms = 2500;
+    const std::string second_limit = sampler.sample();
+    expect(first_trigger.find("trigger=1") != std::string::npos &&
+               second_trigger.find("trigger=2") != std::string::npos,
+           "both explicit triggers start their own bounded run");
+    expect(!first_sample.empty() && first_limit.find("reason=sample_limit") != std::string::npos,
+           "the first run stops at its own sample limit");
+    expect(!second_first_sample.empty() &&
+               second_limit.find("reason=sample_limit") != std::string::npos,
+           "the second run receives a fresh sample budget");
+    expect(sampler.sample_count() == 4 && fake.playtime_calls == 4 && !sampler.running(),
+           "per-run limits preserve cumulative sequence counts and stop after the second run");
+}
+
+void test_keyboard_edges_ignore_repeats_and_use_callback_transitions() {
+    expect(sampler_trigger_pressed(static_cast<std::uint32_t>('9'), 1, false, false, true),
+           "Ctrl+Alt+9 triggers on the callback press transition even with repeats=1");
+    expect(!sampler_trigger_pressed(static_cast<std::uint32_t>('9'), 1, true, false, true),
+           "a held Ctrl+Alt+9 repeat does not trigger again");
+    expect(!sampler_trigger_pressed(static_cast<std::uint32_t>('9'), 1, false, true, true),
+           "releasing Ctrl+Alt+9 does not trigger");
+    expect(!sampler_trigger_pressed(static_cast<std::uint32_t>('8'), 1, false, false, true),
+           "Ctrl+Alt+8 never triggers sampling");
+    expect(!sampler_trigger_pressed(static_cast<std::uint32_t>('9'), 1, false, false, false),
+           "key 9 without Ctrl+Alt does not trigger");
+
+    expect(sampler_stop_pressed(static_cast<std::uint32_t>('8'), 1, false, false, true),
+           "Ctrl+Alt+8 stops on the callback press transition even with repeats=1");
+    expect(!sampler_stop_pressed(static_cast<std::uint32_t>('8'), 1, true, false, true),
+           "a held Ctrl+Alt+8 repeat does not stop again");
+    expect(!sampler_stop_pressed(static_cast<std::uint32_t>('8'), 1, false, true, true),
+           "releasing Ctrl+Alt+8 does not stop");
+    expect(!sampler_stop_pressed(static_cast<std::uint32_t>('9'), 1, false, false, true),
+           "Ctrl+Alt+9 never stops sampling");
+    expect(!sampler_stop_pressed(static_cast<std::uint32_t>('8'), 1, false, false, false),
+           "key 8 without Ctrl+Alt does not stop");
+}
+
+void test_maximum_legal_sample_line_preserves_fields_and_stop_reason() {
+    SamplerSample sample;
+    sample.sample_sequence = 150;
+    sample.host_monotonic_ms = 1234567890;
+    sample.station_hash = std::numeric_limits<std::uint32_t>::max();
+    sample.game_state = std::numeric_limits<std::uint32_t>::max();
+    sample.game_state_known = std::numeric_limits<std::uint32_t>::max();
+    sample.get_music_playtime_exists = true;
+    sample.get_music_playtime_raw = std::numeric_limits<std::int32_t>::max();
+    sample.get_music_playtime_called = true;
+    std::string line = format_sampler_line(sample) + " reason=sample_limit";
+
+    expect(line.size() == 385 && sampler_log_line_fits(line.size()),
+           "the maximum legal 385-byte sample line fits the shared log bound");
+    expect(line.find("sample_sequence=150") != std::string::npos &&
+               line.find("host_monotonic_ms=1234567890") != std::string::npos &&
+               line.find("station=4294967295") != std::string::npos &&
+               line.find("game_state=0xFFFFFFFF") != std::string::npos &&
+               line.find("game_state_known=0xFFFFFFFF") != std::string::npos &&
+               line.find("get_music_playtime_raw=2147483647") != std::string::npos &&
+               line.find("reason=sample_limit") != std::string::npos,
+           "all maximum-value fields and the sample-limit reason remain intact");
+    expect(sampler_log_line_fits(kMaxSamplerLogLineBytes) &&
+               !sampler_log_line_fits(kMaxSamplerLogLineBytes + 1),
+           "the shared log bound is inclusive and rejects oversize lines");
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +393,10 @@ int main() {
     test_sampling_stops_at_limit_with_one_bounded_stop_line();
     test_explicit_stop_and_limited_retrigger();
     test_stop_before_first_trigger_is_bounded();
+    test_missing_native_is_rechecked_and_never_called_on_retrigger();
+    test_each_trigger_gets_its_own_max_sample_budget();
+    test_keyboard_edges_ignore_repeats_and_use_callback_transitions();
+    test_maximum_legal_sample_line_preserves_fields_and_stop_reason();
     if (failures != 0) {
         std::cerr << failures << " radio native sampler assertion(s) failed\n";
         return 1;

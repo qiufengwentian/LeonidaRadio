@@ -8,9 +8,17 @@
 
 临时诊断快捷键避开设置窗口的 `Ctrl+Alt+0`，产品设置键保持不变。
 
-- `Ctrl+Alt+9`：上升沿启动一次采样。加载 ASI 时写一条 `event=radio_native_sampler_ready` 就绪行，触发前不调用候选 native，也不写采样行。
-- `Ctrl+Alt+8`：提前停止当前采样。
-- 每次触发窗口 `duration_ms=75000`（75 秒），每 `500 ms` 一条，最多 `150` 条；最多 `max_triggers=3` 轮。每轮写一条 `event=radio_native_sampler_trigger`，结束时写一条 `event=radio_native_sampler_stop`，原因可能是 `duration_limit`、`sample_limit`、`stopped` 或 `native_missing`。
+- `Ctrl+Alt+9`：按回调的按下边沿（`!isUpNow && !wasDownBefore`）启动一次采样。ViceHook `v0.37.0` 的键盘回调实际始终传 `repeats=1`，因此不能用 `repeats==0` 判别；按住产生的重复回调不会再次触发。加载 ASI 时写一条 `event=radio_native_sampler_ready` 就绪行，触发前不调用候选 native，也不写采样行。
+- `Ctrl+Alt+8`：按回调的按下边沿提前停止当前采样；按住产生的重复回调不会重复停止。
+- 每次触发窗口 `duration_ms=75000`（75 秒），每 `500 ms` 一条，每轮最多 `150` 条；最多 `max_triggers=3` 轮。每轮开始都重新检查 `nativeExists` 并重置该轮样本预算，`sample_sequence` 则跨轮累计。每轮写一条 `event=radio_native_sampler_trigger`。
+
+结束记录按原因区分：
+
+- 提前按 `Ctrl+Alt+8` 写 `event=radio_native_sampler_stop reason=stopped`。
+- 达到 75 秒写 `event=radio_native_sampler_stop reason=duration_limit`。
+- 达到该轮 150 条时，末条样本行追加 `reason=sample_limit`，不另写独立 stop 行。
+- `nativeExists` 为假时，只写一条含 `native_exists=0 reason=native_missing` 的缺 native 记录并结束本轮，不调用 `GET_MUSIC_PLAYTIME`，不另写独立 stop 行；下一轮触发会重新检查，绝不复用缺失结果绕过检查。
+- ViceHook 的卸载 handler 返回后会立即终止脚本 fiber，因此插件重载（reload）、手动卸载或正常进程退出时不保证写出 stop 行；游戏正常退出也不调用该卸载 handler。诊断以 `ready`、`trigger`、样本行及既有宿主记录为准，不要求把 stop 行作为完整性判据。
 
 推荐分段操作，使 30 秒开台、15 秒切台、10 秒关机的窗口均落在采样窗内：
 
@@ -26,6 +34,10 @@
 每行候选样本包含 `native_id=0x3BEBAF84185F2DC2`、`native_exists=0|1`、`get_music_playtime_raw`、`get_music_playtime_called`、`station`、`game_state`、`game_state_known`，并固定标注：
 
 `candidate_raw_only=yes trusted_radio_position=no audio_id=unmapped recording_identity=absent audible=unverified`
+
+日志单行上限为 `512` 字节，完整容纳最大合法字段及 `reason=sample_limit`（例如序号 `150`、`host_monotonic_ms=1234567890`、`station=4294967295`、`game_state=0xFFFFFFFF`、`game_state_known=0xFFFFFFFF`、`get_music_playtime_raw=2147483647` 时为 385 字节），不做截断或吞行。超过上限的异常行不会写入。
+
+日志以原始字节二进制追加写入，每行以单个 LF 结束，不写 BOM，不做 UTF-16 转码或 CRLF 转换。
 
 该整数仅为候选时钟原值，不能标为可信 radio position，不能据此映射 `audio_id` 或渲染字幕。`native_exists=0` 时只写一行缺 native 记录并停止本轮，绝不调用 `GET_MUSIC_PLAYTIME`。本采样不采集音频、不做指纹、不读猜测 slot/offset、不操纵播放状态。0 游戏样本表示本改动尚未实机采集，需用户按上述步骤回传日志。
 

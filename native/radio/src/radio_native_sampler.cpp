@@ -12,7 +12,29 @@ std::string hex32(std::uint32_t value) {
     return buffer;
 }
 
+bool sampler_press_edge(std::uint32_t key, std::uint32_t expected_key, std::uint16_t repeats,
+                        bool was_down_before, bool is_up_now, bool modifiers_held) noexcept {
+    static_cast<void>(repeats);
+    return key == expected_key && !was_down_before && !is_up_now && modifiers_held;
+}
+
 }  // namespace
+
+bool sampler_trigger_pressed(std::uint32_t key, std::uint16_t repeats, bool was_down_before,
+                             bool is_up_now, bool modifiers_held) noexcept {
+    return sampler_press_edge(key, static_cast<std::uint32_t>('9'), repeats, was_down_before,
+                              is_up_now, modifiers_held);
+}
+
+bool sampler_stop_pressed(std::uint32_t key, std::uint16_t repeats, bool was_down_before,
+                          bool is_up_now, bool modifiers_held) noexcept {
+    return sampler_press_edge(key, static_cast<std::uint32_t>('8'), repeats, was_down_before,
+                              is_up_now, modifiers_held);
+}
+
+bool sampler_log_line_fits(std::size_t byte_count) noexcept {
+    return byte_count > 0 && byte_count <= kMaxSamplerLogLineBytes;
+}
 
 std::string format_sampler_line(const SamplerSample& sample) {
     return std::string("event=radio_native_sampler sample_sequence=") +
@@ -55,6 +77,9 @@ std::string RadioNativeSampler::sample() {
         running_ = true;
         stop_logged_for_run_ = false;
         stop_reason_.clear();
+        native_exists_checked_ = false;
+        native_exists_ = false;
+        run_sample_count_ = 0;
         has_sampled_ = false;
         run_started_ms_ = now;
         last_sample_ms_ = 0;
@@ -88,6 +113,7 @@ std::string RadioNativeSampler::sample() {
             stop_reason_ = "native_missing";
             SamplerSample line;
             line.sample_sequence = ++sample_count_;
+            ++run_sample_count_;
             line.host_monotonic_ms = now;
             line.station_hash = host_.station_hash(host_.context);
             line.get_music_playtime_exists = false;
@@ -99,13 +125,14 @@ std::string RadioNativeSampler::sample() {
             return text;
         }
     }
-    if (sample_count_ >= config_.max_samples) {
+    if (run_sample_count_ >= config_.max_samples) {
         running_ = false;
         stop_reason_ = "sample_limit";
         return {};
     }
     SamplerSample current;
     current.sample_sequence = ++sample_count_;
+    ++run_sample_count_;
     current.host_monotonic_ms = now;
     current.station_hash = host_.station_hash(host_.context);
     current.game_state = host_.game_state(&current.game_state_known, host_.context);
@@ -115,7 +142,7 @@ std::string RadioNativeSampler::sample() {
     has_sampled_ = true;
     last_sample_ms_ = now;
     std::string text = format_sampler_line(current);
-    if (sample_count_ >= config_.max_samples) {
+    if (run_sample_count_ >= config_.max_samples) {
         running_ = false;
         stop_reason_ = "sample_limit";
         text += " reason=sample_limit";
