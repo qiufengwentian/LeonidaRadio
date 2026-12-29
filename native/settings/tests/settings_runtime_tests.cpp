@@ -2164,6 +2164,46 @@ void test_caption_policy_ui_controls_and_preview() {
     CHECK(initial.captions_card_rect.top <= initial.police_selector_rect.top);
     CHECK(initial.captions_card_rect.bottom >= initial.police_selector_rect.bottom);
     CHECK(initial.captions_preview_rect.top >= initial.police_selector_rect.bottom);
+    // 预览块必须整块位于页脚两个重置按钮之上，两者都要留出净空。
+    constexpr LONG kFooterClearance = 12;
+    // 21px 中文行的下伸部约 0.22em，取 8px 作为文字下沿的保守余量。
+    constexpr double kPreviewDescentAllowance = 8.0;
+    auto preview_clears_footer = [](const SettingsDiagnostics& current) {
+        return current.captions_preview_rect.bottom + kFooterClearance <=
+                   current.reset_page_rect.top &&
+               current.captions_preview_rect.bottom + kFooterClearance <=
+                   current.reset_all_rect.top;
+    };
+    auto preview_text_clears_footer = [](const SettingsDiagnostics& current) {
+        const double text_bottom =
+            current.preview_second_baseline + kPreviewDescentAllowance;
+        return current.preview_first_baseline > current.captions_preview_rect.top &&
+               text_bottom <= static_cast<double>(current.captions_preview_rect.bottom) &&
+               text_bottom + kFooterClearance <=
+                   static_cast<double>(current.reset_page_rect.top) &&
+               text_bottom + kFooterClearance <=
+                   static_cast<double>(current.reset_all_rect.top);
+    };
+    CHECK(preview_clears_footer(initial));
+    CHECK(wait_until(2000, [&]() {
+        const auto current = controller->diagnostics();
+        return current.preview_first_text == L"海岸公路畅通，在旧餐馆旁会合。" &&
+               preview_text_clears_footer(current);
+    }));
+    // 换成另一种双语顺序后，重绘出来的预览文字同样要让开页脚。
+    const double translation_first_baseline =
+        controller->diagnostics().preview_first_baseline;
+    CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
+    CHECK(wait_until(2000, [&]() {
+        const auto current = controller->diagnostics();
+        return current.state.bilingual_order == BilingualOrder::original_first &&
+               current.preview_first_text ==
+                   L"The coast road is clear. Meet me by the old diner." &&
+               current.preview_first_baseline > 0.0 &&
+               current.preview_first_baseline != translation_first_baseline &&
+               preview_text_clears_footer(current);
+    }));
+    CHECK(preview_clears_footer(controller->diagnostics()));
     const HWND window = own_settings_window();
     const DWORD foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
     const DWORD own_thread = GetWindowThreadProcessId(window, nullptr);

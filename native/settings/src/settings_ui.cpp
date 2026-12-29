@@ -201,10 +201,19 @@ constexpr double kContentWidth = kPanelX + kPanelWidth - 24.0 - kContentX;
 constexpr double kResourceRowHeight = 58.0;
 constexpr std::size_t kResourceVisibleRows = 5;
 // 字幕页几何：五行选项卡所在卡片，以及卡片下方的实时预览块。
+// 行距收紧后整块预览必须落在页脚按钮上缘（kPanelHeight - 43）之上，
+// 卡片与预览的位置全部由行距和边距推导，不再手写绝对坐标。
 constexpr double kCaptionsCardTop = 168.0;
-constexpr double kCaptionsCardBottom = 476.0;
-constexpr double kCaptionsPreviewTop = 486.0;
+constexpr double kCaptionsRowTop = 182.0;
+constexpr double kCaptionsRowHeight = 34.0;
+constexpr double kCaptionsRowPitch = 51.0;
+constexpr double kCaptionsCardBottomMargin = 16.0;
+constexpr double kCaptionsPreviewGap = 10.0;
 constexpr double kCaptionsPreviewHeight = 112.0;
+constexpr double kCaptionsCardBottom =
+    kCaptionsRowTop + 4.0 * kCaptionsRowPitch + kCaptionsRowHeight +
+    kCaptionsCardBottomMargin;
+constexpr double kCaptionsPreviewTop = kCaptionsCardBottom + kCaptionsPreviewGap;
 
 struct ResourceListWindow {
     std::size_t first_row = 0;
@@ -2216,22 +2225,21 @@ void layout_rects(SettingsControl& control) noexcept {
         static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 451.0),
         static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 485.0)};
 
-    // 字幕页：三行选项卡与下方最近通道预览。
-    d.lyrics_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 182.0),
-        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 216.0)};
-    d.bottom_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 243.0),
-        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 277.0)};
-    d.order_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 170.0), static_cast<LONG>(kPanelY + 304.0),
-        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 338.0)};
-    d.missing_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 190.0), static_cast<LONG>(kPanelY + 365.0),
-        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 399.0)};
-    d.police_selector_rect = RECT{
-        static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 426.0),
-        static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 460.0)};
+    // 字幕页：五行选项卡按固定行距排布，下方紧跟实时预览块。
+    const auto captions_row_rect = [](double left_inset, std::size_t row) {
+        const double top =
+            kCaptionsRowTop + static_cast<double>(row) * kCaptionsRowPitch;
+        return RECT{
+            static_cast<LONG>(kContentX + kContentWidth - left_inset),
+            static_cast<LONG>(kPanelY + top),
+            static_cast<LONG>(kContentX + kContentWidth - 18.0),
+            static_cast<LONG>(kPanelY + top + kCaptionsRowHeight)};
+    };
+    d.lyrics_selector_rect = captions_row_rect(150.0, 0);
+    d.bottom_selector_rect = captions_row_rect(150.0, 1);
+    d.order_selector_rect = captions_row_rect(170.0, 2);
+    d.missing_selector_rect = captions_row_rect(190.0, 3);
+    d.police_selector_rect = captions_row_rect(150.0, 4);
 
     d.resource_list_rect = RECT{
         static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 252.0),
