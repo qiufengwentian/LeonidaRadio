@@ -83,6 +83,9 @@ std::wstring resource_status_line(
         }
         return localized_service_message(language, message_view);
     };
+    if (resources.download.running) {
+        return download_progress_line(language, resources.download);
+    }
     if (resources.task.running) {
         return std::wstring(text.processing);
     }
@@ -93,6 +96,30 @@ std::wstring resource_status_line(
         return localize(resources.status_message);
     }
     return std::wstring(text.ready);
+}
+
+std::wstring download_progress_line(
+    UiLanguage language,
+    const ResourceDownloadSnapshot& download) {
+    const ResourceUiText text = resource_ui_text(language);
+    std::wstring label;
+    switch (download.stage) {
+        case ResourceDownloadStage::fetching_index:
+            label = std::wstring(text.download_stage_index);
+            break;
+        case ResourceDownloadStage::installing:
+            label = std::wstring(text.download_stage_install);
+            break;
+        default:
+            label = std::wstring(text.download_progress);
+            break;
+    }
+    if (download.expected_bytes == 0) {
+        return label;
+    }
+    const std::uint64_t percent =
+        (download.received_bytes * 100) / download.expected_bytes;
+    return label + L" " + std::to_wstring(percent) + L"%";
 }
 
 std::wstring localized_service_message(
@@ -346,11 +373,142 @@ std::wstring format_size(std::uint64_t bytes) {
     return decimal2(bytes * 100u / kGib) + L" GB";
 }
 
+// 资源列表的行模型：已安装包在前，可下载完整包在后；发行索引尚未获取时
+// 追加一行获取入口。
+enum class ResourceRowKind {
+    installed = 0,
+    release_pack = 1,
+    fetch_index = 2,
+};
+
+struct ResourceRowRef {
+    ResourceRowKind kind = ResourceRowKind::installed;
+    std::size_t index = 0;
+};
+
+std::vector<ResourceRowRef> resource_rows(const ResourceSnapshot& snapshot) {
+    std::vector<ResourceRowRef> rows;
+    if (resource_release_chooser_visible(snapshot)) {
+        // 在线发行选择区：只列可下载完整包。失效占位行按 #14 保持抑制，
+        // 既不参与选择，也不与引导内容叠绘。
+        rows.reserve(snapshot.release_packs.size());
+        for (std::size_t index = 0;
+             index < snapshot.release_packs.size();
+             ++index) {
+            rows.push_back({ResourceRowKind::release_pack, index});
+        }
+        return rows;
+    }
+    rows.reserve(snapshot.packs.size() + snapshot.release_packs.size() + 1);
+    for (std::size_t index = 0; index < snapshot.packs.size(); ++index) {
+        rows.push_back({ResourceRowKind::installed, index});
+    }
+    for (std::size_t index = 0; index < snapshot.release_packs.size(); ++index) {
+        rows.push_back({ResourceRowKind::release_pack, index});
+    }
+    if (snapshot.online_release_available && snapshot.release_packs.empty()) {
+        rows.push_back({ResourceRowKind::fetch_index, 0});
+    }
+    return rows;
+}
+
+// 选中行对应的在线动作：获取发行索引，或下载该 locale 的完整包。
+enum class ResourceOnlineAction {
+    none = 0,
+    fetch_catalog = 1,
+    download_pack = 2,
+};
+
+ResourceOnlineAction online_action_for(
+    const std::vector<ResourceRowRef>& rows,
+    std::size_t active_index) noexcept {
+    if (active_index >= rows.size()) {
+        return ResourceOnlineAction::none;
+    }
+    switch (rows[active_index].kind) {
+        case ResourceRowKind::release_pack:
+            return ResourceOnlineAction::download_pack;
+        case ResourceRowKind::fetch_index:
+            return ResourceOnlineAction::fetch_catalog;
+        default:
+            return ResourceOnlineAction::none;
+    }
+}
+
+std::string online_action_locale(
+    const ResourceSnapshot& snapshot,
+    const std::vector<ResourceRowRef>& rows,
+    std::size_t active_index) {
+    if (active_index >= rows.size() ||
+        rows[active_index].kind != ResourceRowKind::release_pack) {
+        return {};
+    }
+    return snapshot.release_packs[rows[active_index].index].locale;
+}
+
+// 引导态的在线入口：发行目录尚未取回时先取目录，让玩家能看见并改选
+// 完整语言包；已取回时下载当前选中的可下载完整包。同一个 locale 的
+// 下载失败后，这里就是重试入口。
+struct GuidanceOnlineAction {
+    ResourceOnlineAction action = ResourceOnlineAction::none;
+    std::string locale;
+    bool retry = false;
+};
+
+GuidanceOnlineAction guidance_online_action(
+    const ResourceSnapshot& snapshot,
+    const ResourceOnlineAction row_action,
+    const std::string& row_locale) {
+    GuidanceOnlineAction result;
+    if (snapshot.release_packs.empty()) {
+        result.action = ResourceOnlineAction::fetch_catalog;
+        return result;
+    }
+    if (row_action != ResourceOnlineAction::download_pack) {
+        return result;
+    }
+    result.action = ResourceOnlineAction::download_pack;
+    result.locale = row_locale;
+    result.retry = snapshot.download.retry_available &&
+        !snapshot.download.locale.empty() &&
+        snapshot.download.locale == row_locale;
+    return result;
+}
+
 const wchar_t* resource_action_label(
     UiLanguage language,
     std::size_t index,
-    bool guidance) noexcept {
+    bool guidance,
+    const ResourceDownloadSnapshot& download,
+    ResourceOnlineAction online,
+    const std::string& locale,
+    const GuidanceOnlineAction& guidance_online) noexcept {
     const ResourceUiText text = resource_ui_text(language);
+    if (guidance && index == 0) {
+        if (guidance_online.action == ResourceOnlineAction::fetch_catalog) {
+            return text.download_fetch_action.data();
+        }
+        if (guidance_online.action == ResourceOnlineAction::download_pack) {
+            // 上一次下载失败：同一个入口变成重试，不再另开一个按钮。
+            return guidance_online.retry
+                ? text.download_retry.data()
+                : text.download_pack_action.data();
+        }
+        return text.guidance_actions[index].data();
+    }
+    if (!guidance && index == 2) {
+        if (online == ResourceOnlineAction::fetch_catalog) {
+            return text.download_fetch_action.data();
+        }
+        if (online == ResourceOnlineAction::download_pack) {
+            if (download.retry_available && !locale.empty() &&
+                locale == download.locale) {
+                // 同一个 locale 的下载失败后，这里就是重试入口。
+                return text.download_retry.data();
+            }
+            return text.download_pack_action.data();
+        }
+    }
     return (guidance ? text.guidance_actions[index] : text.actions[index]).data();
 }
 
@@ -892,9 +1050,22 @@ void paint_window(HWND window) noexcept {
                 resource_guidance_card_visible(resource_data);
             const bool guidance_active =
                 resource_guidance_active(resource_data, d.resource_guidance_deferred);
-            const std::size_t total = resource_data.packs.size();
+            // 发行目录已取回时，列表区域交给发行包行；引导卡片与列表
+            // 不同时占位，避免失效卡片与列表叠绘或误命中。
+            const bool release_chooser =
+                resource_release_chooser_visible(resource_data);
+            const bool card_owns_list = guidance_card && !release_chooser;
+            const std::vector<ResourceRowRef> rows =
+                resource_rows(resource_data);
+            const std::size_t total = rows.size();
             const ResourceListWindow list_window =
                 resource_list_window(ui.resource_active_index, total);
+            const ResourceOnlineAction online_action =
+                online_action_for(rows, list_window.active_index);
+            const std::string online_locale =
+                online_action_locale(resource_data, rows, list_window.active_index);
+            const GuidanceOnlineAction guidance_online = guidance_online_action(
+                resource_data, online_action, online_locale);
             // 绘制观测：记录这一帧真正写出的列表内容，供公开诊断核对
             // 引导卡片是否与语言包行叠绘。
             std::size_t rows_drawn = 0;
@@ -912,13 +1083,19 @@ void paint_window(HWND window) noexcept {
                         (list_window.active_index < total)) &&
                     (index != 3 ||
                         (list_window.active_index < total &&
-                            resource_data.packs[list_window.active_index].external_readonly));
+                            rows[list_window.active_index].kind ==
+                                ResourceRowKind::installed &&
+                            resource_data.packs[
+                                rows[list_window.active_index].index]
+                                .external_readonly));
                 if (guidance_active) {
                     // 缺失引导：下载官方资源 / 选择目录 / 导入 ZIP / 稍后设置。
                     switch (index) {
                         case 0:
                             enabled = available &&
-                                is_web_url(resource_data.guidance.download_url);
+                                is_web_url(resource_data.guidance.download_url) &&
+                                guidance_online.action !=
+                                    ResourceOnlineAction::none;
                             break;
                         case 1:
                             enabled = available &&
@@ -934,7 +1111,9 @@ void paint_window(HWND window) noexcept {
                             break;
                     }
                 }
-                const wchar_t* label = resource_action_label(language, index, guidance_active);
+                const wchar_t* label = resource_action_label(
+                    language, index, guidance_active, resource_data.download,
+                    online_action, online_locale, guidance_online);
                 fill_round(target, brush, d.resource_action_rects[index],
                     enabled ? 0x10FFFFFFu : 0x06FFFFFFu, enabled ? 0.8 : 0.5, 6.0f);
                 stroke_round(target, brush, d.resource_action_rects[index],
@@ -949,7 +1128,7 @@ void paint_window(HWND window) noexcept {
             const RECT& list = d.resource_list_rect;
             fill_round(target, brush, list, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, list, 0x16FFFFFFu, 10.0f);
-            if (guidance_card) {
+            if (card_owns_list) {
                 const double card_width =
                     static_cast<double>(list.right - list.left) - 28.0;
                 const std::wstring title = d.resource_guidance_deferred
@@ -971,10 +1150,17 @@ void paint_window(HWND window) noexcept {
                         fit_text(*resources.ui_layouts, url_line, 9.5, card_width).c_str(),
                         9.5, list.left + 14.0, list.top + 78.0, 0xFF8D9BA4u);
                 }
+                if (resource_data.download.running) {
+                    const std::wstring progress =
+                        detail::download_progress_line(language, resource_data.download);
+                    draw_ui_text(ui, *resources.ui_layouts,
+                        fit_text(*resources.ui_layouts, progress, 11.0, card_width).c_str(),
+                        11.0, list.left + 14.0, list.top + 104.0, 0xFF93C8C0u);
+                }
                 if (!d.resource_guidance_status.empty()) {
                     draw_ui_text(ui, *resources.ui_layouts,
                         fit_text(*resources.ui_layouts, d.resource_guidance_status, 11.0, card_width).c_str(),
-                        11.0, list.left + 14.0, list.top + 104.0,
+                        11.0, list.left + 14.0, list.top + 126.0,
                         d.resource_guidance_status_error
                             ? 0xFFFF9B8Eu
                             : 0xFF93C8C0u);
@@ -986,12 +1172,12 @@ void paint_window(HWND window) noexcept {
             }
             // 引导卡片独占列表区域：卡片可见时不能再画语言包行与分页指示，
             // 否则失效占位行会压在引导正文与下载地址上。
-            if (!guidance_card) {
+            if (!card_owns_list) {
                 const double text_width =
                     static_cast<double>(list.right - list.left) - 28.0;
                 for (std::size_t row = 0; row < list_window.visible; ++row) {
                     const std::size_t index = list_window.first_row + row;
-                    const ResourcePackSnapshot& pack = resource_data.packs[index];
+                    const ResourceRowRef& row_ref = rows[index];
                     const LONG top =
                         list.top + static_cast<LONG>(row * kResourceRowHeight);
                     const RECT row_rect{list.left + 1, top, list.right - 1,
@@ -1004,6 +1190,35 @@ void paint_window(HWND window) noexcept {
                             RECT{row_rect.left + 8, top, row_rect.right - 8, top + 1},
                             0x14FFFFFFu, 1.0, 0.0f);
                     }
+                    if (row_ref.kind != ResourceRowKind::installed) {
+                        // 可下载完整包与索引入口行：只展示发行信息，不占用
+                        // 已安装包的选择、解除关联语义。
+                        std::wstring online_title;
+                        std::wstring online_meta;
+                        std::uint32_t online_color = 0xFF8CE5E8u;
+                        if (row_ref.kind == ResourceRowKind::release_pack) {
+                            const ResourceReleasePackSnapshot& release =
+                                resource_data.release_packs[row_ref.index];
+                            online_title = to_wide(release.locale) + L"  ·  " +
+                                std::wstring(text.release_row_available);
+                            online_meta = to_wide(release.subtitle_revision) +
+                                L"  ·  " + format_size(release.bundle_bytes);
+                        } else {
+                            online_title = std::wstring(text.release_row_fetch_title);
+                            online_meta = std::wstring(text.release_row_fetch_meta);
+                            online_color = 0xFF93C8C0u;
+                        }
+                        draw_ui_text(ui, *resources.ui_layouts,
+                            fit_text(*resources.ui_layouts, online_title, 12.5, text_width).c_str(),
+                            12.5, list.left + 14.0, top + 20.0, online_color);
+                        draw_ui_text(ui, *resources.ui_layouts,
+                            fit_text(*resources.ui_layouts, online_meta, 10.0, text_width).c_str(),
+                            10.0, list.left + 14.0, top + 38.0, 0xFF98A8B1u);
+                        ++rows_drawn;
+                        continue;
+                    }
+                    const ResourcePackSnapshot& pack =
+                        resource_data.packs[row_ref.index];
                     const std::wstring title = fit_text(*resources.ui_layouts,
                         to_wide(pack.locale) + L"  ·  v" + to_wide(pack.version) +
                             (pack.selected ? L"  [✓]" : L""),
@@ -1041,7 +1256,7 @@ void paint_window(HWND window) noexcept {
             {
                 std::lock_guard lock(control->mutex);
                 control->diagnostics.resource_page_paint_count += 1;
-                if (guidance_card) {
+                if (card_owns_list) {
                     control->diagnostics.resource_list_guidance_paint_count += 1;
                 }
                 control->diagnostics.resource_list_rows_drawn = rows_drawn;
@@ -1246,26 +1461,59 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 return;
             }
             if (guidance_active) {
-                const ResourceUiText text = resource_ui_text(d.state.ui_language);
                 if (index == 0) {
-                    // 下载官方资源：交给系统 URL 边界，失败时给出可见反馈。
-                    const std::wstring url = resources.guidance.download_url;
-                    bool opened = false;
-                    if (is_web_url(url) && control.options.open_url) {
-                        opened = control.options.open_url(url);
+                    // 发行地址不是网页时拒绝进入在线流程：既不提交资源
+                    // 请求，也不交给系统打开，沿用 #14 既有边界。
+                    if (!is_web_url(resources.guidance.download_url)) {
+                        {
+                            std::lock_guard lock(control.mutex);
+                            control.resource_guidance_status =
+                                std::wstring(resource_ui_text(d.state.ui_language)
+                                                 .download_refused);
+                            control.resource_guidance_status_error = true;
+                            publish_locked(control);
+                        }
+                        const HWND refused_window =
+                            control.window.load(std::memory_order_acquire);
+                        if (refused_window != nullptr) {
+                            InvalidateRect(refused_window, nullptr, FALSE);
+                        }
+                        return;
                     }
-                    {
-                        std::lock_guard lock(control.mutex);
-                        control.resource_guidance_status = opened
-                            ? std::wstring(text.download_opened)
-                            : std::wstring(text.download_failed);
-                        control.resource_guidance_status_error = !opened;
-                        publish_locked(control);
+                    // 下载官方资源：先取回发行目录，玩家才能看见并改选
+                    // 完整语言包；已取回时下载当前选中的完整包。进入真实
+                    // 在线服务流程，由资源服务完成下载、校验、安装与启用；
+                    // 进度与失败原因通过资源快照回到本页。
+                    const std::vector<ResourceRowRef> online_rows =
+                        resource_rows(resources);
+                    const UiResources* ui_state = ui_resources(control);
+                    const ResourceListWindow online_window =
+                        resource_list_window(
+                            ui_state != nullptr
+                                ? ui_state->resource_active_index
+                                : 0,
+                            online_rows.size());
+                    const GuidanceOnlineAction online =
+                        guidance_online_action(
+                            resources,
+                            online_action_for(
+                                online_rows, online_window.active_index),
+                            online_action_locale(
+                                resources, online_rows,
+                                online_window.active_index));
+                    if (online.action == ResourceOnlineAction::fetch_catalog) {
+                        (void)try_request_resource(
+                            control,
+                            ResourceRequest{
+                                ResourceRequestKind::fetch_release_catalog,
+                                L"", ""});
+                        return;
                     }
-                    const HWND ui_window =
-                        control.window.load(std::memory_order_acquire);
-                    if (ui_window != nullptr) {
-                        InvalidateRect(ui_window, nullptr, FALSE);
+                    if (online.action == ResourceOnlineAction::download_pack) {
+                        (void)try_request_resource(
+                            control,
+                            ResourceRequest{ResourceRequestKind::download_release,
+                                            L"", online.locale});
                     }
                     return;
                 }
@@ -1314,14 +1562,40 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                     control, ResourceRequest{kind, path, ""});
                 return;
             }
+            const std::vector<ResourceRowRef> rows = resource_rows(resources);
             const ResourceListWindow list_window = resource_list_window(
                 ui_resources(control)->resource_active_index,
-                resources.packs.size());
-            if (list_window.active_index >= resources.packs.size()) {
+                rows.size());
+            if (list_window.active_index >= rows.size()) {
+                return;
+            }
+            const ResourceRowRef& row_ref = rows[list_window.active_index];
+            if (row_ref.kind == ResourceRowKind::release_pack) {
+                // 选中可下载完整包：从同一个入口启动下载。
+                if (index != 2) {
+                    return;
+                }
+                (void)try_request_resource(
+                    control,
+                    ResourceRequest{
+                        ResourceRequestKind::download_release,
+                        L"",
+                        resources.release_packs[row_ref.index].locale});
+                return;
+            }
+            if (row_ref.kind == ResourceRowKind::fetch_index) {
+                // 发行索引尚未获取：这一行就是获取入口。
+                if (index != 2) {
+                    return;
+                }
+                (void)try_request_resource(
+                    control,
+                    ResourceRequest{ResourceRequestKind::fetch_release_catalog,
+                                    L"", ""});
                 return;
             }
             const ResourcePackSnapshot& pack =
-                resources.packs[list_window.active_index];
+                resources.packs[row_ref.index];
             if (index == 3 && !pack.external_readonly) {
                 return;
             }
@@ -1332,12 +1606,17 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 control, ResourceRequest{kind, pack.path, pack.locale});
             return;
         }
+        const std::vector<ResourceRowRef> list_rows =
+            resource_rows(d.resources);
         // 引导卡片覆盖列表区域时，列表不再可选：点击不能改写当前选中的语言包行。
-        if (!resource_guidance_card_visible(d.resources) &&
-            hit(d.resource_list_rect, x, y) && !d.resources.packs.empty()) {
+        const bool card_owns_list =
+            resource_guidance_card_visible(d.resources) &&
+            !resource_release_chooser_visible(d.resources);
+        if (!card_owns_list &&
+            hit(d.resource_list_rect, x, y) && !list_rows.empty()) {
             const ResourceListWindow list_window = resource_list_window(
                 ui_resources(control)->resource_active_index,
-                d.resources.packs.size());
+                list_rows.size());
             const LONG row_y = y - d.resource_list_rect.top;
             if (row_y >= 0 && list_window.visible > 0) {
                 const std::size_t row = static_cast<std::size_t>(row_y) /
@@ -1365,18 +1644,21 @@ void scroll_resource_page(SettingsControl& control, int direction) noexcept {
         std::lock_guard lock(control.mutex);
         diagnostic = control.diagnostics;
     }
+    const std::size_t row_total =
+        resource_rows(diagnostic.resources).size();
     if (diagnostic.page != SettingsPage::resources ||
-        diagnostic.resources.packs.size() <= kResourceVisibleRows ||
-        resource_guidance_card_visible(diagnostic.resources)) {
+        row_total <= kResourceVisibleRows ||
+        (resource_guidance_card_visible(diagnostic.resources) &&
+            !resource_release_chooser_visible(diagnostic.resources))) {
         return;
     }
     const ResourceListWindow list_window = resource_list_window(
         ui->resource_active_index,
-        diagnostic.resources.packs.size());
+        row_total);
     std::size_t next_index = ui->resource_active_index;
     if (direction < 0) {
         if (list_window.first_row + kResourceVisibleRows <
-            diagnostic.resources.packs.size()) {
+            row_total) {
             next_index = list_window.first_row + kResourceVisibleRows;
         }
     } else if (list_window.first_row >= kResourceVisibleRows) {

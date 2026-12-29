@@ -55,6 +55,36 @@ struct ResourceGuidanceSnapshot {
     bool allow_later = false;
 };
 
+// 在线语言包下载阶段。下载在资源服务自己的后台线程执行，设置侧只观察
+// 阶段与字节数，不参与传输。
+enum class ResourceDownloadStage : std::uint8_t {
+    idle = 0,
+    fetching_index = 1,
+    downloading_pack = 2,
+    installing = 3,
+    succeeded = 4,
+    failed = 5,
+};
+
+struct ResourceDownloadSnapshot {
+    ResourceDownloadStage stage = ResourceDownloadStage::idle;
+    bool running = false;
+    std::string locale;
+    std::uint64_t received_bytes = 0;
+    std::uint64_t expected_bytes = 0;
+    // 失败原因使用固定文案，便于按界面语言翻译；技术细节另存，不参与翻译。
+    std::wstring failure_reason;
+    std::wstring failure_detail;
+    bool retry_available = false;
+};
+
+// 在线发行索引里可下载的完整语言包。同一 locale 只有一项。
+struct ResourceReleasePackSnapshot {
+    std::string locale;
+    std::string subtitle_revision;
+    std::uint64_t bundle_bytes = 0;
+};
+
 struct ResourceTaskSnapshot {
     bool running = false;
     std::uint64_t accepted_count = 0;
@@ -75,6 +105,13 @@ struct ResourceSnapshot {
     bool discovery_completed = false;
     ResourceDiscoverySnapshot discovery;
     ResourceGuidanceSnapshot guidance;
+    ResourceDownloadSnapshot download;
+    std::vector<ResourceReleasePackSnapshot> release_packs;
+    // 资源服务当前的首选语言；为空表示系统语言没有对应发行语言包。
+    std::string preferred_locale;
+    // 资源服务是否提供在线发行源。为真时资源页可以获取发行索引并
+    // 下载完整包；为假时资源页只保留已安装包与离线入口。
+    bool online_release_available = false;
 };
 
 enum class ResourceRequestKind : std::uint8_t {
@@ -83,6 +120,8 @@ enum class ResourceRequestKind : std::uint8_t {
     import_archive = 2,
     select_pack = 3,
     unlink_external = 4,
+    fetch_release_catalog = 5,
+    download_release = 6,
 };
 
 struct ResourceRequest {

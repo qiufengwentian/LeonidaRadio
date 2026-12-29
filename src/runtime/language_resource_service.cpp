@@ -1,6 +1,8 @@
 #include "language_resource_service.hpp"
 
 #include "leonidaradio/resources/offline_pack_import.hpp"
+#include "leonidaradio/resources/pack_download.hpp"
+#include "leonidaradio/resources/release_catalog.hpp"
 #include "leonidaradio/resources/windows_path.hpp"
 
 #include <windows.h>
@@ -11,7 +13,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -90,6 +94,10 @@ std::wstring widen_path(const std::filesystem::path& path) {
     return result;
 }
 
+std::wstring widen_ascii(const std::string& text) {
+    return std::wstring(text.begin(), text.end());
+}
+
 std::wstring format_coverage(const leonidaradio::resources::ManagedPack& pack) {
     std::wstring text = L"cues ";
     text += std::to_wstring(pack.translated_cues);
@@ -115,6 +123,9 @@ std::wstring action_name(leonidaradio::settings::ResourceRequestKind kind) {
         case ResourceRequestKind::import_archive: return L"import_archive";
         case ResourceRequestKind::select_pack: return L"select_pack";
         case ResourceRequestKind::unlink_external: return L"unlink_external";
+        case ResourceRequestKind::fetch_release_catalog:
+            return L"fetch_release_catalog";
+        case ResourceRequestKind::download_release: return L"download_release";
     }
     return L"unknown";
 }
@@ -173,8 +184,34 @@ constexpr std::size_t kMaxStatusLength = 512;
 constexpr std::wstring_view kOfficialV142ReleaseUrl =
     L"https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/releases/tag/v1.4.2";
 
+// 官方 v1.4.2 发行索引：与发行页同源，声明每个语言的完整包地址、
+// 字节数与 SHA-256。下载只信任索引自身声明的校验值。
+constexpr std::string_view kOfficialV142IndexUrl =
+    "https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/"
+    "releases/download/v1.4.2/index.json";
+
+// 官方发行源身份：仓库、标签与完整包地址前缀。发行索引自报的三项必须
+// 与之一致，否则拒绝该索引，不做静默降级。
+constexpr std::string_view kOfficialV142Repository =
+    "liusihang/GTAVI-LocalizationPlus-Translations";
+constexpr std::string_view kOfficialV142ReleaseTag = "v1.4.2";
+constexpr std::string_view kOfficialV142BundlePrefix =
+    "https://github.com/liusihang/GTAVI-LocalizationPlus-Translations/"
+    "releases/download/v1.4.2/";
+
+// 进度发布节流：中间进度最多每 100 毫秒汇报一次，传输结束一定再汇报
+// 一次。避免大文件传输把唤醒频率放大到每个网络块，同时保证进度可见。
+constexpr ULONGLONG kDownloadProgressIntervalMs = 100;
+
 constexpr std::size_t kMaxDiscoveryCandidates = 256;
 constexpr std::size_t kMaxDiscoveryVisits = 512;
+
+enum class ServiceLifecycle : std::uint8_t {
+    open,
+    active,
+    committing,
+    stopped,
+};
 
 std::wstring widen_error_message(const std::error_code& error) {
     const std::string message = error.message();
@@ -315,10 +352,11 @@ std::vector<std::filesystem::path> bounded_discovery_candidates(
     const std::filesystem::path& companion_directory,
     leonidaradio::settings::ResourceDiscoverySnapshot& discovery,
     std::size_t& visits,
-    const std::atomic<bool>& stopped) {
+    const std::atomic<ServiceLifecycle>& lifecycle) {
     std::vector<std::filesystem::path> candidates;
     const auto budget_exhausted = [&]() noexcept {
-        return stopped.load(std::memory_order_acquire) ||
+        return lifecycle.load(std::memory_order_acquire) ==
+                   ServiceLifecycle::stopped ||
                candidates.size() >= kMaxDiscoveryCandidates ||
                visits >= kMaxDiscoveryVisits;
     };
@@ -456,11 +494,18 @@ struct LanguageResourceService::Impl {
     std::mutex operation_mutex;
     mutable std::mutex state_mutex;
     mutable std::mutex observer_mutex;
-    std::atomic<bool> stopped{false};
+    std::atomic<ServiceLifecycle> lifecycle{ServiceLifecycle::open};
     std::optional<resources::LanguagePackManager> manager;
     settings::ResourceSnapshot published;
     std::weak_ptr<ObserverState> observer;
     std::thread discovery_worker;
+    // 在线下载在服务自己的后台线程执行：设置侧只通过观察者唤醒读取
+    // 阶段与字节数，不阻塞 UI 线程，也不把唤醒退化成轮询。
+    std::thread download_worker;
+    std::atomic<bool> download_active{false};
+    std::atomic<bool> download_cancelled{false};
+    // 已核验的发行索引：只在当前服务实例内复用，不落盘为可信来源。
+    std::optional<resources::ReleaseCatalog> release_catalog;
 
     Impl(LanguageResourceServiceOptions input)
         : options(std::move(input)),
@@ -503,6 +548,9 @@ struct LanguageResourceService::Impl {
         request_stop();
         if (discovery_worker.joinable()) {
             discovery_worker.join();
+        }
+        if (download_worker.joinable()) {
+            download_worker.join();
         }
     }
 
@@ -584,7 +632,7 @@ struct LanguageResourceService::Impl {
                 registered = observer.lock();
             }
             if (registered != nullptr && registered->wake &&
-                !stopped.load(std::memory_order_acquire)) {
+                !is_stopped()) {
                 // observer 锁已释放；局部强引用保证回调存续到本次调用返回。
                 registered->wake();
             }
@@ -603,7 +651,7 @@ struct LanguageResourceService::Impl {
                 std::make_shared<ObserverState>(ObserverState{std::move(wake)});
             {
                 std::lock_guard guard(observer_mutex);
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return {};
                 }
                 observer = state;
@@ -618,7 +666,7 @@ struct LanguageResourceService::Impl {
                 std::lock_guard guard(state_mutex);
                 completed = published.discovery_completed;
             }
-            if (completed && !stopped.load(std::memory_order_acquire)) {
+            if (completed && !is_stopped()) {
                 notify_observer();
             }
             return lease;
@@ -627,9 +675,503 @@ struct LanguageResourceService::Impl {
         }
     }
 
+    struct ReleaseOutcome {
+        bool success = false;
+        std::wstring reason;
+        std::wstring detail;
+    };
+
+    // 发行源：默认官方 v1.4.2；受控源通过服务选项注入同样的四个字段。
+    struct SourceView {
+        std::string index_url;
+        std::string repository;
+        std::string release_tag;
+        std::string bundle_url_prefix;
+    };
+
+    SourceView release_source() const {
+        SourceView source;
+        source.index_url = options.release_source.index_url.empty()
+            ? std::string(kOfficialV142IndexUrl)
+            : options.release_source.index_url;
+        source.repository = options.release_source.repository.empty()
+            ? std::string(kOfficialV142Repository)
+            : options.release_source.repository;
+        source.release_tag = options.release_source.release_tag.empty()
+            ? std::string(kOfficialV142ReleaseTag)
+            : options.release_source.release_tag;
+        source.bundle_url_prefix =
+            options.release_source.bundle_url_prefix.empty()
+                ? std::string(kOfficialV142BundlePrefix)
+                : options.release_source.bundle_url_prefix;
+        return source;
+    }
+
+    std::filesystem::path downloads_directory() const {
+        return companion_directory / L"cache" / L"downloads";
+    }
+
+    // 失败原因使用固定文案，界面按语言翻译；HTTP 状态码、SHA-256 等
+    // 技术细节放在 detail 中，不参与翻译。
+    static std::wstring download_failure_reason(resources::DownloadFailure error) {
+        using resources::DownloadFailure;
+        switch (error) {
+            case DownloadFailure::none: return L"";
+            case DownloadFailure::invalid_input: return L"下载请求无效。";
+            case DownloadFailure::network_failed: return L"网络请求失败。";
+            case DownloadFailure::http_status: return L"发行源返回错误状态。";
+            case DownloadFailure::write_failed: return L"下载文件写入失败。";
+            case DownloadFailure::hash_mismatch: return L"语言包校验失败。";
+            case DownloadFailure::size_mismatch: return L"语言包大小校验失败。";
+            case DownloadFailure::version_mismatch: return L"字幕版本不兼容。";
+            case DownloadFailure::install_failed: return L"语言包安装失败。";
+            case DownloadFailure::cancelled: return L"下载已取消。";
+        }
+        return L"下载失败。";
+    }
+
+    static bool read_whole_file(const std::filesystem::path& path,
+                                std::string& out) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            return false;
+        }
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        out = buffer.str();
+        return !out.empty();
+    }
+
+    void publish_download_progress(settings::ResourceDownloadStage stage,
+                                   std::uint64_t received,
+                                   std::uint64_t expected) {
+        {
+            std::lock_guard guard(state_mutex);
+            published.download.stage = stage;
+            published.download.received_bytes = received;
+            published.download.expected_bytes = expected;
+        }
+        notify_observer();
+    }
+
+    // 来源校验：仓库、发行标签与完整包地址前缀都必须落在配置的来源内。
+    bool catalog_matches_source(const resources::ReleaseCatalog& catalog,
+                                 const SourceView& source,
+                                 std::wstring& detail) const {
+        if (catalog.repository != source.repository) {
+            detail = L"catalog repository " + widen_ascii(catalog.repository);
+            return false;
+        }
+        if (catalog.release_tag != source.release_tag) {
+            detail = L"catalog release tag " + widen_ascii(catalog.release_tag);
+            return false;
+        }
+        for (const resources::ReleasePack& pack : catalog.packs) {
+            if (pack.bundle.url.rfind(source.bundle_url_prefix, 0) != 0) {
+                detail = L"bundle url " + widen_ascii(pack.bundle.url);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 用服务内置的独立身份重建期望集合：远程索引自报的身份只用于比对，
+    // 安装校验一律使用服务选项里的独立身份。
+    bool rebuild_expected_identities(resources::ReleasePack& pack,
+                                     std::wstring& detail) const {
+        std::map<std::string, resources::ExpectedIdentity> trusted;
+        for (const auto& entry : pack.expected_by_resource) {
+            const auto known =
+                options.expected_by_resource.find(entry.first);
+            if (known == options.expected_by_resource.end()) {
+                detail = L"unknown resource " + widen_ascii(entry.first);
+                return false;
+            }
+            if (known->second.audio_revision != entry.second.audio_revision) {
+                detail = L"identity mismatch " + widen_ascii(entry.first);
+                return false;
+            }
+            trusted.emplace(entry.first, known->second);
+        }
+        pack.expected_by_resource = std::move(trusted);
+        return true;
+    }
+
+    // 可下载完整包列表：同一 locale 聚合成一项，身份不符的 locale 不列出。
+    std::vector<settings::ResourceReleasePackSnapshot> release_pack_snapshots(
+        const resources::ReleaseCatalog& catalog) const {
+        std::vector<std::string> locales;
+        for (const resources::ReleasePack& pack : catalog.packs) {
+            const bool known = std::find(locales.begin(), locales.end(),
+                                         pack.locale) != locales.end();
+            if (!known) {
+                locales.push_back(pack.locale);
+            }
+        }
+        std::vector<settings::ResourceReleasePackSnapshot> result;
+        for (const std::string& locale : locales) {
+            std::optional<resources::ReleasePack> pack =
+                resources::find_release_pack(catalog, locale);
+            if (!pack.has_value()) {
+                continue;
+            }
+            std::wstring detail;
+            if (!rebuild_expected_identities(*pack, detail)) {
+                continue;
+            }
+            settings::ResourceReleasePackSnapshot entry;
+            entry.locale = locale;
+            entry.subtitle_revision = pack->subtitle_revision;
+            entry.bundle_bytes =
+                static_cast<std::uint64_t>(pack->bundle.bytes);
+            result.push_back(std::move(entry));
+        }
+        return result;
+    }
+
+    // 取发行索引：真实网络请求 → 解析 → 来源与独立身份校验。
+    bool fetch_release_catalog(std::wstring& reason, std::wstring& detail) {
+        const SourceView source = release_source();
+        const std::filesystem::path directory = downloads_directory();
+        std::error_code error;
+        std::filesystem::create_directories(
+            resources::extended_path(directory), error);
+        if (error) {
+            reason = L"下载缓存目录不可用。";
+            detail = widen_path(directory);
+            return false;
+        }
+        const std::filesystem::path index_path =
+            directory / L"release-index.json";
+        resources::DownloadCancellation cancellation{&download_cancelled};
+        ULONGLONG last_publish = 0;
+        const auto on_progress =
+            [&](const resources::DownloadProgress& progress) {
+                const ULONGLONG now = GetTickCount64();
+                const bool complete =
+                    progress.expected_bytes != 0 &&
+                    progress.received_bytes >= progress.expected_bytes;
+                if (!complete &&
+                    (now - last_publish) < kDownloadProgressIntervalMs) {
+                    return;
+                }
+                last_publish = now;
+                publish_download_progress(
+                    settings::ResourceDownloadStage::fetching_index,
+                    static_cast<std::uint64_t>(progress.received_bytes),
+                    static_cast<std::uint64_t>(progress.expected_bytes));
+            };
+        const resources::DownloadResult result =
+            resources::download_release_catalog(
+                source.index_url, index_path, cancellation, on_progress);
+        if (result.error != resources::DownloadFailure::none) {
+            reason = download_failure_reason(result.error);
+            detail = widen_ascii(result.detail);
+            return false;
+        }
+        std::string text;
+        if (!read_whole_file(index_path, text)) {
+            reason = L"发行索引读取失败。";
+            detail = widen_path(index_path);
+            return false;
+        }
+        resources::ReleaseCatalog catalog;
+        if (resources::parse_release_catalog(text, catalog) !=
+            resources::ReleaseCatalogError::none) {
+            reason = L"发行索引解析失败。";
+            detail = L"";
+            return false;
+        }
+        std::wstring source_detail;
+        if (!catalog_matches_source(catalog, source, source_detail)) {
+            reason = L"发行源身份校验失败。";
+            detail = source_detail;
+            return false;
+        }
+        const std::vector<settings::ResourceReleasePackSnapshot> packs =
+            release_pack_snapshots(catalog);
+        {
+            std::lock_guard guard(state_mutex);
+            release_catalog = std::move(catalog);
+            published.release_packs = packs;
+        }
+        return true;
+    }
+
+    // 下载完整包：取已核验的目录项 → 下载 → 校验 → 原子安装 → 关联并启用。
+    bool download_release_pack(const std::string& locale,
+                               std::wstring& reason,
+                               std::wstring& detail) {
+        resources::ReleaseCatalog catalog;
+        {
+            std::lock_guard guard(state_mutex);
+            if (!release_catalog.has_value()) {
+                reason = L"发行索引尚未获取。";
+                return false;
+            }
+            catalog = *release_catalog;
+        }
+        std::optional<resources::ReleasePack> pack =
+            resources::find_release_pack(catalog, locale);
+        if (!pack.has_value()) {
+            reason = L"发行源未提供该语言包。";
+            detail = widen_ascii(locale);
+            return false;
+        }
+        std::wstring identity_detail;
+        if (!rebuild_expected_identities(*pack, identity_detail)) {
+            reason = L"发行包身份校验失败。";
+            detail = identity_detail;
+            return false;
+        }
+        const std::filesystem::path directory = downloads_directory();
+        const std::wstring locale_wide(locale.begin(), locale.end());
+        const std::filesystem::path bundle_path =
+            directory / (L"pack." + locale_wide + L".zip");
+        std::error_code directory_error;
+        std::filesystem::create_directories(
+            resources::extended_path(directory), directory_error);
+        if (directory_error) {
+            reason = L"下载缓存目录不可用。";
+            detail = widen_path(directory);
+            return false;
+        }
+        // 受管理资源根必须先存在，导入才会把快照装进去。
+        std::error_code root_error;
+        std::filesystem::create_directories(
+            resources::extended_path(managed_resources_root), root_error);
+        if (root_error) {
+            reason = L"语言包安装失败。";
+            detail = widen_path(managed_resources_root);
+            return false;
+        }
+        resources::DownloadCancellation cancellation{&download_cancelled};
+        ULONGLONG last_publish = 0;
+        const auto on_progress =
+            [&](const resources::DownloadProgress& progress) {
+                const std::uint64_t received =
+                    static_cast<std::uint64_t>(progress.received_bytes);
+                const std::uint64_t expected =
+                    progress.expected_bytes != 0
+                        ? static_cast<std::uint64_t>(progress.expected_bytes)
+                        : static_cast<std::uint64_t>(pack->bundle.bytes);
+                const bool transfer_complete =
+                    received >= static_cast<std::uint64_t>(pack->bundle.bytes);
+                const ULONGLONG now = GetTickCount64();
+                if (!transfer_complete &&
+                    (now - last_publish) < kDownloadProgressIntervalMs) {
+                    return;
+                }
+                last_publish = now;
+                publish_download_progress(
+                    transfer_complete
+                        ? settings::ResourceDownloadStage::installing
+                        : settings::ResourceDownloadStage::downloading_pack,
+                    received,
+                    expected);
+            };
+        const resources::DownloadResult result =
+            resources::download_and_install_pack(
+                *pack, bundle_path, managed_resources_root, cancellation,
+                on_progress);
+        if (result.error != resources::DownloadFailure::none) {
+            reason = download_failure_reason(result.error);
+            detail = widen_ascii(result.detail);
+            return false;
+        }
+        ServiceLifecycle lifecycle_expected = ServiceLifecycle::active;
+        if (!lifecycle.compare_exchange_strong(
+                lifecycle_expected, ServiceLifecycle::committing,
+                std::memory_order_acq_rel)) {
+            reason = L"下载已取消。";
+            detail.clear();
+            return false;
+        }
+        // 安装成功后关联并启用；两步都成功才改变当前选择。
+        {
+            std::lock_guard operation_guard(operation_mutex);
+            const resources::ManagerError associated =
+                manager->associate_directory(result.installed.snapshot_path);
+            if (associated != resources::ManagerError::none) {
+                reason = L"语言包安装失败。";
+                detail = manager_error_detail(associated);
+                return false;
+            }
+            const resources::ManagerError selected =
+                manager->select_pack(result.installed.snapshot_path);
+            if (selected != resources::ManagerError::none) {
+                reason = L"语言包启用失败。";
+                detail = manager_error_detail(selected);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void run_release_job(bool fetch_only, const std::string& locale) {
+        ReleaseOutcome outcome{true, L"", L""};
+        try {
+            if (fetch_only) {
+                if (!fetch_release_catalog(outcome.reason, outcome.detail)) {
+                    outcome.success = false;
+                }
+            } else {
+                bool cached = false;
+                {
+                    std::lock_guard guard(state_mutex);
+                    cached = release_catalog.has_value();
+                }
+                if (!cached &&
+                    !fetch_release_catalog(outcome.reason, outcome.detail)) {
+                    outcome.success = false;
+                } else if (!download_release_pack(
+                               locale, outcome.reason, outcome.detail)) {
+                    outcome.success = false;
+                }
+            }
+        } catch (...) {
+            outcome = {false, L"下载过程中发生未预期异常。", L""};
+        }
+        finish_release_job(outcome);
+    }
+
+    // 结束在线流程：只更新下载状态与包列表，不动既有计数口径
+    // （运行/完成/失败计数由设置侧统一维护）。
+    void finish_release_job(const ReleaseOutcome& outcome) {
+        settings::ResourceSnapshot next;
+        if (outcome.success) {
+            next = build_snapshot(L"已下载并启用语言包");
+        }
+        {
+            std::lock_guard guard(state_mutex);
+            if (outcome.success) {
+                published.availability = next.availability;
+                published.packs = std::move(next.packs);
+                published.selected_locale = std::move(next.selected_locale);
+                published.status_message = next.status_message;
+            } else {
+                published.status_message = outcome.reason;
+            }
+            // 终态与包列表在同一次加锁里发布：消费方不会看到
+            // “下载已结束”却还拿着安装前的旧包列表。
+            published.download.running = false;
+            published.download.stage = outcome.success
+                ? settings::ResourceDownloadStage::succeeded
+                : settings::ResourceDownloadStage::failed;
+            published.download.failure_reason =
+                outcome.success ? L"" : outcome.reason;
+            published.download.failure_detail = outcome.detail;
+            published.download.retry_available = !outcome.success;
+            published.task.running = false;
+            if (outcome.success) {
+                published.task.last_error.clear();
+            } else {
+                published.task.last_error = outcome.reason;
+            }
+        }
+        ServiceLifecycle lifecycle_expected =
+            lifecycle.load(std::memory_order_acquire);
+        if (lifecycle_expected == ServiceLifecycle::active ||
+            lifecycle_expected == ServiceLifecycle::committing) {
+            lifecycle.compare_exchange_strong(
+                lifecycle_expected, ServiceLifecycle::open,
+                std::memory_order_acq_rel);
+        }
+        download_active.store(false, std::memory_order_release);
+        notify_observer();
+    }
+
+    void record_release_failure(const std::wstring& reason,
+                                const std::wstring& detail) {
+        {
+            std::lock_guard guard(state_mutex);
+            published.download.running = false;
+            published.download.stage = settings::ResourceDownloadStage::failed;
+            published.download.failure_reason = reason;
+            published.download.failure_detail = detail;
+            published.download.retry_available = true;
+            published.task.running = false;
+            published.task.last_error = reason;
+            published.status_message = reason;
+        }
+        notify_observer();
+    }
+
+    // 接受在线请求：立即返回，在线流程在服务自己的后台线程执行；
+    // 进度与失败原因通过观察者唤醒回到设置侧，不依赖轮询。
+    bool start_release_job(const settings::ResourceRequest& request) {
+        const bool fetch_only =
+            request.kind == settings::ResourceRequestKind::fetch_release_catalog;
+        if (!configuration_error.empty() || !identity_available ||
+            !manager.has_value()) {
+            record_release_failure(L"资源服务管理器不可用，已保留当前选择。", L"");
+            return false;
+        }
+        std::string locale = request.locale;
+        if (!fetch_only && locale.empty()) {
+            locale = options.preferred_locale;
+        }
+        if (!fetch_only && locale.empty()) {
+            record_release_failure(L"未确定首选语言，无法选择下载包。", L"");
+            return false;
+        }
+        bool expected = false;
+        if (!download_active.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            std::lock_guard guard(state_mutex);
+            published.task.duplicate_rejected_count += 1;
+            published.task.last_error = L"已有下载任务进行中。";
+            published.status_message = published.task.last_error;
+            return false;
+        }
+        if (download_worker.joinable()) {
+            download_worker.join();
+        }
+        ServiceLifecycle lifecycle_expected = ServiceLifecycle::open;
+        if (!lifecycle.compare_exchange_strong(
+                lifecycle_expected, ServiceLifecycle::active,
+                std::memory_order_acq_rel)) {
+            download_active.store(false, std::memory_order_release);
+            record_release_failure(
+                lifecycle_expected == ServiceLifecycle::stopped
+                    ? L"下载已取消。"
+                    : L"下载任务状态不可用。",
+                L"");
+            return false;
+        }
+        {
+            std::lock_guard guard(state_mutex);
+            published.download.stage =
+                settings::ResourceDownloadStage::fetching_index;
+            published.download.running = true;
+            published.download.locale = locale;
+            published.download.received_bytes = 0;
+            published.download.expected_bytes = 0;
+            published.download.failure_reason.clear();
+            published.download.failure_detail.clear();
+            published.download.retry_available = false;
+        }
+        notify_observer();
+        try {
+            download_worker = std::thread([this, fetch_only, locale]() {
+                run_release_job(fetch_only, locale);
+            });
+        } catch (...) {
+            ServiceLifecycle lifecycle_failed = ServiceLifecycle::active;
+            lifecycle.compare_exchange_strong(
+                lifecycle_failed, ServiceLifecycle::open,
+                std::memory_order_acq_rel);
+            download_active.store(false, std::memory_order_release);
+            record_release_failure(L"下载任务创建失败。", L"");
+            return false;
+        }
+        return true;
+    }
+
+
     void run_discovery() noexcept {
         try {
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             settings::ResourceDiscoverySnapshot discovery;
@@ -637,12 +1179,13 @@ struct LanguageResourceService::Impl {
             std::size_t discovery_visits = 0;
             std::vector<std::filesystem::path> candidates =
                 bounded_discovery_candidates(
-                    companion_directory, discovery, discovery_visits, stopped);
-            if (stopped.load(std::memory_order_acquire)) {
+                    companion_directory, discovery, discovery_visits,
+                    lifecycle);
+            if (is_stopped()) {
                 return;
             }
             std::unique_lock operation_guard(operation_mutex);
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             bool preserve_current_selection = false;
@@ -696,7 +1239,7 @@ struct LanguageResourceService::Impl {
                         break;
                     }
                     discovery.candidates_visited += 1;
-                    if (stopped.load(std::memory_order_acquire)) {
+                    if (is_stopped()) {
                         return;
                     }
                     if (!readable_manifest(candidate)) {
@@ -710,7 +1253,7 @@ struct LanguageResourceService::Impl {
                     }
                 }
                 for (const auto& associated_path : associated) {
-                    if (stopped.load(std::memory_order_acquire)) {
+                    if (is_stopped()) {
                         return;
                     }
                     if (associated_path.empty() ||
@@ -739,14 +1282,14 @@ struct LanguageResourceService::Impl {
                     }
                 }
             }
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             {
                 std::lock_guard state_guard(state_mutex);
                 published.discovery = discovery;
             }
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 return;
             }
             const resources::ManagerSnapshot view = manager->snapshot();
@@ -867,6 +1410,7 @@ struct LanguageResourceService::Impl {
                 configuration_error.empty()
                 ? L"独立 ExpectedIdentity 缺失，无法验证已安装语言包；请提供独立身份来源。"
                 : configuration_error;
+            result.preferred_locale = options.preferred_locale;
             return result;
         }
         const resources::ManagerSnapshot view = manager->snapshot();
@@ -877,6 +1421,9 @@ struct LanguageResourceService::Impl {
         result.status_message = identity_available
             ? status
             : L"独立 ExpectedIdentity 缺失，无法验证已安装语言包；请提供独立身份来源。";
+        result.preferred_locale = options.preferred_locale;
+        // 服务始终持有受控发行源配置，资源页据此提供获取索引与整包下载。
+        result.online_release_available = true;
         for (const auto& pack : view.packs) {
             settings::ResourcePackSnapshot entry;
             entry.locale = pack.locale;
@@ -953,14 +1500,34 @@ struct LanguageResourceService::Impl {
     void submit(const settings::ResourceRequest& request) noexcept {
         bool accepted = false;
         try {
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 reject_stopped(request);
                 return;
             }
+            if (request.kind ==
+                    settings::ResourceRequestKind::fetch_release_catalog ||
+                request.kind == settings::ResourceRequestKind::download_release) {
+                // 在线流程在服务自己的后台线程执行，不占用串行操作锁，
+                // 也不让长时间的传输阻塞设置侧的其它请求。
+                accept_request(request);
+                accepted = true;
+                start_release_job(request);
+                return;
+            }
             std::lock_guard operation_guard(operation_mutex);
-            if (stopped.load(std::memory_order_acquire)) {
+            if (is_stopped()) {
                 reject_stopped(request);
                 return;
+            }
+            if (download_active.load(std::memory_order_acquire)) {
+                // 下载进行中不并发改动资源状态；刷新仍然允许。
+                if (request.kind != settings::ResourceRequestKind::refresh) {
+                    std::lock_guard guard(state_mutex);
+                    published.task.duplicate_rejected_count += 1;
+                    published.task.last_error = L"已有下载任务进行中。";
+                    published.status_message = published.task.last_error;
+                    return;
+                }
             }
             accept_request(request);
             accepted = true;
@@ -1002,14 +1569,14 @@ struct LanguageResourceService::Impl {
         if (!manager.has_value()) {
             return {false, {}, L"资源服务管理器不可用，已保留当前选择。"};
         }
-        if (stopped.load(std::memory_order_acquire)) {
+        if (is_stopped()) {
             return stopped_during_operation();
         }
 
         using leonidaradio::settings::ResourceRequestKind;
         switch (request.kind) {
             case ResourceRequestKind::refresh: {
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 return {true, L"已刷新语言包列表", {}};
@@ -1023,7 +1590,7 @@ struct LanguageResourceService::Impl {
                 if (requested.empty()) {
                     return invalid_request_path(L"目录路径");
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 const resources::ManagerError error =
@@ -1047,7 +1614,7 @@ struct LanguageResourceService::Impl {
                 if (archive.empty()) {
                     return invalid_request_path(L"ZIP 路径");
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 std::error_code error;
@@ -1069,7 +1636,7 @@ struct LanguageResourceService::Impl {
                     return {false, {},
                             import_error_detail(result.error, result.detail)};
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     // ZIP 校验与暂存已经完成，但停止后不改变持久化的关联/选择。
                     return stopped_during_operation();
                 }
@@ -1107,7 +1674,7 @@ struct LanguageResourceService::Impl {
                     return {false, {},
                             L"语言包不完整或存在被拒绝资源，不能选择。"};
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 const resources::ManagerError result =
@@ -1136,7 +1703,7 @@ struct LanguageResourceService::Impl {
                     return {false, {},
                             L"该包位于伴随目录内，仅支持解除外部目录关联。"};
                 }
-                if (stopped.load(std::memory_order_acquire)) {
+                if (is_stopped()) {
                     return stopped_during_operation();
                 }
                 const resources::ManagerError result =
@@ -1146,6 +1713,10 @@ struct LanguageResourceService::Impl {
                 }
                 return {true, L"已解除外部目录关联（外部文件保持只读未改）", {}};
             }
+            case ResourceRequestKind::fetch_release_catalog:
+            case ResourceRequestKind::download_release:
+                // 在线请求由 submit 在服务自己的后台线程上启动，不走同步执行路径。
+                return {false, {}, L"在线请求已由后台流程接管。"};
         }
         return {false, {}, L"未知资源请求类型"};
     }
@@ -1156,7 +1727,8 @@ struct LanguageResourceService::Impl {
     }
 
     void request_stop() noexcept {
-        stopped.store(true, std::memory_order_release);
+        lifecycle.store(ServiceLifecycle::stopped, std::memory_order_release);
+        download_cancelled.store(true, std::memory_order_release);
         {
             std::lock_guard guard(observer_mutex);
             observer.reset();
@@ -1164,7 +1736,8 @@ struct LanguageResourceService::Impl {
     }
 
     [[nodiscard]] bool is_stopped() const noexcept {
-        return stopped.load(std::memory_order_acquire);
+        return lifecycle.load(std::memory_order_acquire) ==
+               ServiceLifecycle::stopped;
     }
 };
 

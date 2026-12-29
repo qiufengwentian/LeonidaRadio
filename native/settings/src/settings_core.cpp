@@ -319,6 +319,10 @@ const wchar_t* action_name(ResourceRequestKind kind) noexcept {
             return L"select_pack";
         case ResourceRequestKind::unlink_external:
             return L"unlink_external";
+        case ResourceRequestKind::fetch_release_catalog:
+            return L"fetch_release_catalog";
+        case ResourceRequestKind::download_release:
+            return L"download_release";
     }
     return L"unknown";
 }
@@ -327,6 +331,8 @@ bool valid_request(const ResourceRequest& request) noexcept {
     switch (request.kind) {
         case ResourceRequestKind::refresh:
         case ResourceRequestKind::unlink_external:
+        case ResourceRequestKind::fetch_release_catalog:
+        case ResourceRequestKind::download_release:
             return true;
         case ResourceRequestKind::select_directory:
         case ResourceRequestKind::import_archive:
@@ -374,11 +380,32 @@ bool same_resource_payload(
         left.guidance.allow_offline_import !=
             right.guidance.allow_offline_import ||
         left.guidance.allow_later != right.guidance.allow_later ||
-        left.packs.size() != right.packs.size()) {
+        left.preferred_locale != right.preferred_locale ||
+        left.download.stage != right.download.stage ||
+        left.download.running != right.download.running ||
+        left.download.locale != right.download.locale ||
+        left.download.received_bytes != right.download.received_bytes ||
+        left.download.expected_bytes != right.download.expected_bytes ||
+        left.download.failure_reason != right.download.failure_reason ||
+        left.download.failure_detail != right.download.failure_detail ||
+        left.download.retry_available != right.download.retry_available ||
+        left.online_release_available != right.online_release_available ||
+        left.packs.size() != right.packs.size() ||
+        left.release_packs.size() != right.release_packs.size()) {
         return false;
     }
     for (std::size_t index = 0; index < left.packs.size(); ++index) {
         if (!same_resource_pack(left.packs[index], right.packs[index])) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < left.release_packs.size(); ++index) {
+        const ResourceReleasePackSnapshot& mine = left.release_packs[index];
+        const ResourceReleasePackSnapshot& theirs =
+            right.release_packs[index];
+        if (mine.locale != theirs.locale ||
+            mine.subtitle_revision != theirs.subtitle_revision ||
+            mine.bundle_bytes != theirs.bundle_bytes) {
             return false;
         }
     }
@@ -430,6 +457,15 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
             result = {};
         }
 
+        // 服务侧受理请求时清空 last_error，被立即拒绝时写入失败原因，
+        // 但在线流程被拒不会改 availability。只按 availability 判失败
+        // 会把这种请求记成成功，因此在线请求另外认这条失败原因。
+        const std::wstring service_failure = result.task.last_error;
+        const bool online_request =
+            request.kind == ResourceRequestKind::fetch_release_catalog ||
+            request.kind == ResourceRequestKind::download_release;
+        const bool rejected = online_request && !service_failure.empty();
+
         if (!user_request) {
             bool stopped = false;
             bool changed = false;
@@ -448,7 +484,31 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
                         }
                     }
                     result.task = previous.task;
-                    if (!same_resource_payload(previous, result)) {
+                    // 下载在资源服务的后台线程执行：观察唤醒带来的快照里
+                    // 下载已结束时在这里收尾任务计数，不靠轮询。
+                    bool download_finished = false;
+                    if (control.resource_download_running &&
+                        !result.download.running) {
+                        control.resource_download_running = false;
+                        result.task.running = false;
+                        result.task.completed_count += 1;
+                        if (result.download.stage ==
+                            ResourceDownloadStage::failed) {
+                            result.task.failed_count += 1;
+                            result.task.last_error = result.status_message;
+                            // 失败原因在引导卡片里保持可见，玩家可重试。
+                            control.resource_guidance_status =
+                                result.status_message;
+                            control.resource_guidance_status_error = true;
+                        } else {
+                            result.task.last_error.clear();
+                            control.resource_guidance_status.clear();
+                            control.resource_guidance_status_error = false;
+                        }
+                        download_finished = true;
+                    }
+                    if (!same_resource_payload(previous, result) ||
+                        download_finished) {
                         control.resource_snapshot_value = std::move(result);
                         control.resource_update_pending = true;
                         publish_locked(control);
@@ -466,8 +526,12 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
         } else {
             const bool failed =
                 !snapshot_read ||
-                result.availability != ResourceServiceAvailability::ready;
-            if (failed) {
+                result.availability != ResourceServiceAvailability::ready ||
+                rejected;
+            // availability 描述服务本身是否可用：只有服务不可用或快照读
+            // 失败才降级。被立即拒绝的在线请求里服务仍然健康，不改它。
+            if (!snapshot_read ||
+                result.availability != ResourceServiceAvailability::ready) {
                 result.availability = ResourceServiceAvailability::failed;
                 if (result.status_message.empty()) {
                     result.status_message = resource_failure_message();
@@ -479,20 +543,34 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
                 std::lock_guard lock(control.mutex);
                 stopped = control.resource_stopped;
                 ResourceTaskSnapshot task = control.resource_snapshot_value.task;
-                task.running = false;
-                task.completed_count += 1;
-                if (failed) {
-                    task.failed_count += 1;
+                const bool download_in_flight =
+                    snapshot_read && result.download.running;
+                if (download_in_flight) {
+                    // 下载请求已被资源服务接受并转入后台：任务保持运行中，
+                    // 完成与失败由观察唤醒后的刷新路径收尾。
+                    task.running = true;
+                    control.resource_download_running = true;
+                    control.resource_guidance_status.clear();
+                    control.resource_guidance_status_error = false;
+                } else {
+                    task.running = false;
+                    task.completed_count += 1;
+                    if (failed) {
+                        task.failed_count += 1;
+                    }
                 }
                 task.last_action = action_name(request.kind);
                 if (stopped) {
                     if (failed) {
-                        task.last_error = result.status_message;
+                        task.last_error = service_failure.empty()
+                            ? result.status_message
+                            : service_failure;
                     } else {
                         task.last_error.clear();
                     }
                     control.resource_snapshot_value.task = std::move(task);
                     control.resource_task_running = false;
+                    control.resource_download_running = false;
                     control.resource_update_pending = false;
                     publish_locked(control);
                 } else {
@@ -501,7 +579,17 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
                     if (failed) {
                         result.packs = previous.packs;
                         result.selected_locale = previous.selected_locale;
-                        task.last_error = result.status_message;
+                        // 服务侧给出的失败原因优先：立即被拒的在线请求
+                        // 不改 status_message，只有它能说明真实原因。
+                        task.last_error = service_failure.empty()
+                            ? result.status_message
+                            : service_failure;
+                        if (online_request) {
+                            // 失败原因同时出现在缺库引导里，玩家可以就地
+                            // 重试同一个入口。
+                            control.resource_guidance_status = task.last_error;
+                            control.resource_guidance_status_error = true;
+                        }
                     } else {
                         task.last_error.clear();
                     }
@@ -526,6 +614,7 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
         control.resource_update_pending = false;
         control.resource_refresh_pending = false;
         control.resource_snapshot_value.task.running = false;
+        control.resource_download_running = false;
         if (control.resource_task_running) {
             control.resource_task_running = false;
             control.pending_resource_request = {};
@@ -558,7 +647,8 @@ bool try_request_resource(
             control.resource_update_pending = true;
             publish_locked(control);
             update = true;
-        } else if (control.resource_task_running) {
+        } else if (control.resource_task_running ||
+                   control.resource_download_running) {
             control.resource_snapshot_value.task.duplicate_rejected_count += 1;
             control.resource_update_pending = true;
             publish_locked(control);

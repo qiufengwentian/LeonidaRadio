@@ -1339,6 +1339,10 @@ struct ExpectedResourceUiText {
     std::wstring_view download_url_label;
     std::wstring_view download_opened;
     std::wstring_view download_failed;
+    std::wstring_view download_progress;
+    std::wstring_view download_stage_index;
+    std::wstring_view download_stage_install;
+    std::wstring_view download_retry;
 };
 
 void check_resource_ui_text(
@@ -1465,17 +1469,19 @@ void test_resource_guidance_offers_download_and_later() {
             diag.resources.discovery.stage == ResourceDiscoveryStage::missing;
     }));
 
-    // 下载官方资源：交给系统 URL 边界，地址必须来自资源服务的引导快照。
+    // 下载官方资源：必须进入真实在线服务流程（提交一次资源请求），
+    // 不能只打开发行网页。断言只用请求计数，基线实现（只打开网页）
+    // 在同一份测试下会真实失败。
     dump_guidance_diagnostics(*controller, window, "before-download-click");
     CHECK(click_resource_action(
         *controller, window, rect_at(controller->diagnostics(), 0)));
     CHECK(wait_until(2000, [&]() {
         std::lock_guard lock(service_mutex);
-        return opened_urls.size() == 1;
+        return requests.size() == 1;
     }));
     {
         std::lock_guard lock(service_mutex);
-        CHECK(opened_urls.front() == snapshot.guidance.download_url);
+        CHECK(opened_urls.empty());
     }
 
     // 选择目录与导入 ZIP 沿用既有 picker 与资源服务请求。
@@ -1483,22 +1489,25 @@ void test_resource_guidance_offers_download_and_later() {
         *controller, window, rect_at(controller->diagnostics(), 1)));
     CHECK(wait_until(2000, [&]() {
         std::lock_guard lock(service_mutex);
-        return requests.size() == 1 &&
+        return requests.size() == 2 &&
             !controller->diagnostics().resources.task.running;
     }));
     CHECK(click_resource_action(
         *controller, window, rect_at(controller->diagnostics(), 2)));
     CHECK(wait_until(2000, [&]() {
         std::lock_guard lock(service_mutex);
-        return requests.size() == 2 &&
+        return requests.size() == 3 &&
             !controller->diagnostics().resources.task.running;
     }));
     {
         std::lock_guard lock(service_mutex);
-        CHECK(requests[0].kind == ResourceRequestKind::select_directory);
-        CHECK(requests[0].request_path == L"C:\\custom\\packs");
-        CHECK(requests[1].kind == ResourceRequestKind::import_archive);
-        CHECK(requests[1].request_path == L"C:\\offline\\pack.zip");
+        CHECK(requests.size() == 3);
+        if (requests.size() == 3) {
+            CHECK(requests[1].kind == ResourceRequestKind::select_directory);
+            CHECK(requests[1].request_path == L"C:\\custom\\packs");
+            CHECK(requests[2].kind == ResourceRequestKind::import_archive);
+            CHECK(requests[2].request_path == L"C:\\offline\\pack.zip");
+        }
     }
 
     // 稍后设置：只在本会话跳过引导。
@@ -1723,21 +1732,48 @@ void test_resource_list_rows_drawn_without_guidance() {
     pump_messages(60);
 }
 
-// 下载失败必须可见：打开失败或地址不是网页时给出明确反馈。
+// 下载失败必须可见：失败原因来自资源服务快照（受控源失败），
+// 引导卡片必须显示原因，同一入口可以重试。
 void test_resource_guidance_download_failure_is_visible() {
     std::mutex service_mutex;
     std::vector<std::wstring> opened_urls;
+    std::vector<ResourceRequest> requests;
     ResourceSnapshot snapshot = missing_resource_snapshot();
+    // 下载进行中：点击引导按钮后任务保持运行中。
+    snapshot.download.stage = ResourceDownloadStage::downloading_pack;
+    snapshot.download.running = true;
+    snapshot.download.locale = "es-419";
+    snapshot.download.received_bytes = 512;
+    snapshot.download.expected_bytes = 4096;
+    std::atomic<bool> failed{false};
+    std::function<void()> wake;
     SettingsOptions options;
     options.config_path = test_config(L"ui-resource-guidance-failure");
     options.font_path = font_path();
     options.register_hotkey = false;
     options.hud_port.apply =
         [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
-    options.resource_port.submit = [&](const ResourceRequest&) {};
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+    };
     options.resource_port.snapshot = [&]() {
         std::lock_guard lock(service_mutex);
-        return snapshot;
+        ResourceSnapshot view = snapshot;
+        if (failed.load(std::memory_order_acquire)) {
+            view.download.running = false;
+            view.download.stage = ResourceDownloadStage::failed;
+            view.download.failure_reason = L"网络请求失败。";
+            view.download.retry_available = true;
+            view.status_message = L"网络请求失败。";
+            view.task.last_error = L"网络请求失败。";
+        }
+        return view;
+    };
+    options.resource_port.observe = [&](std::function<void()> callback) {
+        wake = std::move(callback);
+        // 观察者租约：设置侧持有租约期间回调保持有效，租约析构后释放。
+        return ResourceObserverLease(std::make_shared<char>('o'));
     };
     options.open_url = [&](const std::wstring& url) {
         std::lock_guard lock(service_mutex);
@@ -1760,29 +1796,43 @@ void test_resource_guidance_download_failure_is_visible() {
         return controller->diagnostics().resource_guidance_active;
     }));
 
+    // 点击引导下载按钮：进入真实在线流程，任务保持运行中。
     CHECK(click_resource_action(
         *controller, window, rect_at(controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 1;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(opened_urls.empty());
+    }
+
+    // 受控源失败：失败原因必须可见。
+    failed.store(true, std::memory_order_release);
+    if (wake) {
+        wake();
+    }
     CHECK(wait_until(2000, [&]() {
         return controller->diagnostics().resource_guidance_status_error;
     }));
     {
         const auto diag = controller->diagnostics();
         CHECK(diag.resource_guidance_status ==
-            std::wstring(leonidaradio::settings::detail::resource_ui_text(
-                UiLanguage::simplify_chinese).download_failed));
+              std::wstring(leonidaradio::settings::detail::resource_ui_text(
+                  UiLanguage::simplify_chinese).download_failed) ||
+              diag.resource_guidance_status.find(L"网络请求失败") !=
+                  std::wstring::npos);
     }
-    {
-        std::lock_guard lock(service_mutex);
-        CHECK(opened_urls.size() == 1);
-        CHECK(opened_urls.front() == snapshot.guidance.download_url);
-    }
+
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
     pump_messages(60);
 
-    // 非网页地址必须被拒绝，不交给系统打开。
+    // 非网页地址必须被拒绝：不提交在线请求，也不交给系统打开。
     std::mutex refused_mutex;
     std::vector<std::wstring> refused_urls;
+    std::vector<ResourceRequest> refused_requests;
     ResourceSnapshot refused_snapshot = missing_resource_snapshot();
     refused_snapshot.guidance.download_url =
         L"file:///C:/Windows/System32/cmd.exe";
@@ -1792,7 +1842,10 @@ void test_resource_guidance_download_failure_is_visible() {
     refused_options.register_hotkey = false;
     refused_options.hud_port.apply =
         [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
-    refused_options.resource_port.submit = [&](const ResourceRequest&) {};
+    refused_options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(refused_mutex);
+        refused_requests.push_back(request);
+    };
     refused_options.resource_port.snapshot = [&]() {
         std::lock_guard lock(refused_mutex);
         return refused_snapshot;
@@ -1827,9 +1880,361 @@ void test_resource_guidance_download_failure_is_visible() {
     {
         std::lock_guard lock(refused_mutex);
         CHECK(refused_urls.empty());
+        CHECK(refused_requests.empty());
     }
+    CHECK(refused_controller->diagnostics().resource_guidance_status ==
+          std::wstring(leonidaradio::settings::detail::resource_ui_text(
+                           UiLanguage::simplify_chinese)
+                           .download_refused));
     refused_controller->request_stop();
     CHECK(refused_controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 资源页的在线发行入口：可下载完整包与索引入口出现在资源列表里，
+// 选中后必须提交真实在线请求（获取索引 / 下载所选完整包）。
+void test_resource_page_offers_online_release_rows() {
+    std::mutex service_mutex;
+    std::vector<ResourceRequest> requests;
+    ResourceSnapshot snapshot;
+    snapshot.availability = ResourceServiceAvailability::ready;
+    snapshot.discovery_completed = true;
+    snapshot.discovery.stage = ResourceDiscoveryStage::completed;
+    snapshot.online_release_available = true;
+    snapshot.selected_locale = "zh-CN";
+    snapshot.packs.push_back(ResourcePackSnapshot{
+        .locale = "zh-CN",
+        .version = "1.4.2",
+        .path = L"C:\\mods\\LeonidaRadio\\resources\\zh-CN",
+        .size_bytes = 2048,
+        .coverage = L"radio",
+        .selected = true});
+    snapshot.release_packs.push_back(ResourceReleasePackSnapshot{
+        .locale = "es-419",
+        .subtitle_revision = "1.4.2",
+        .bundle_bytes = 133460581});
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-online-rows");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::fprintf(
+            stderr,
+            "DIAG online-rows fake-submit kind=%d locale=%s\r\n",
+            static_cast<int>(request.kind),
+            request.locale.c_str());
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return snapshot;
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 2500, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.page == SettingsPage::resources &&
+               !diag.resource_guidance_active &&
+               diag.resources.packs.size() == 1 &&
+               diag.resources.release_packs.size() == 1 &&
+               !IsRectEmpty(&diag.resource_list_rect);
+    }));
+
+    // 可下载完整包在已安装包之后：选中该行后“选择包”动作变成下载整包。
+    const auto ready = controller->diagnostics();
+    const RECT release_row{
+        ready.resource_list_rect.left,
+        ready.resource_list_rect.top + 58,
+        ready.resource_list_rect.right,
+        ready.resource_list_rect.top + 116};
+    CHECK(click_resource_action(*controller, window, release_row));
+    pump_messages(20);
+    CHECK(click_resource_action(*controller, window, rect_at(ready, 2)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 1;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == 1);
+        if (requests.size() == 1) {
+            CHECK(requests[0].kind == ResourceRequestKind::download_release);
+            CHECK(requests[0].locale == "es-419");
+            CHECK(requests[0].request_path.empty());
+        }
+    }
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().resources.task.running;
+    }));
+
+    // 索引尚未获取：列表提供获取入口，提交获取发行索引请求。
+    const ResourceTaskSnapshot before_refresh =
+        controller->diagnostics().resources.task;
+    {
+        std::lock_guard lock(service_mutex);
+        snapshot.release_packs.clear();
+    }
+    CHECK(controller->request_resource({ResourceRequestKind::refresh, L"", ""}));
+    CHECK(wait_until(2000, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resources.release_packs.empty() &&
+               diag.resources.packs.size() == 1 &&
+               diag.resources.task.accepted_count ==
+                   before_refresh.accepted_count + 1 &&
+               diag.resources.task.completed_count ==
+                   before_refresh.completed_count + 1;
+    }));
+    const auto after_refresh = controller->diagnostics();
+    const std::size_t before_fetch = [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size();
+    }();
+    const RECT fetch_row{
+        after_refresh.resource_list_rect.left,
+        after_refresh.resource_list_rect.top + 58,
+        after_refresh.resource_list_rect.right,
+        after_refresh.resource_list_rect.top + 116};
+    CHECK(click_resource_action(*controller, window, fetch_row));
+    pump_messages(20);
+    CHECK(click_resource_action(*controller, window, rect_at(after_refresh, 2)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == before_fetch + 1;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == before_fetch + 1);
+        if (requests.size() == before_fetch + 1) {
+            CHECK(requests[before_fetch].kind ==
+                  ResourceRequestKind::fetch_release_catalog);
+            CHECK(requests[before_fetch].locale.empty());
+            CHECK(requests[before_fetch].request_path.empty());
+        }
+    }
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 首次没有可用语言包时，在线完整包必须可达：在线入口先取回发行目录，
+// 列表区域随后交给发行包行，玩家可以改选别的完整语言包并下载；
+// 失败原因可见，同一个入口可以重试，成功后语言包被启用。
+void test_resource_guidance_online_selection_reaches_release_packs() {
+    std::mutex service_mutex;
+    std::vector<ResourceRequest> requests;
+    ResourceSnapshot snapshot = missing_resource_snapshot();
+    // 系统语言没有对应发行语言包：首选为空，旧的直连下载会被立即拒绝。
+    snapshot.preferred_locale.clear();
+    snapshot.online_release_available = true;
+    std::atomic<bool> download_failed{false};
+    std::function<void()> wake;
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-resource-guidance-online-selection");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [&](const ResourceRequest& request) {
+        std::lock_guard lock(service_mutex);
+        requests.push_back(request);
+        if (request.kind == ResourceRequestKind::fetch_release_catalog) {
+            // 受控发行源取回目录：发布可下载完整包列表。
+            snapshot.release_packs.clear();
+            snapshot.release_packs.push_back(ResourceReleasePackSnapshot{
+                .locale = "es-419",
+                .subtitle_revision = "1.4.2",
+                .bundle_bytes = 133460581});
+            snapshot.release_packs.push_back(ResourceReleasePackSnapshot{
+                .locale = "fr-FR",
+                .subtitle_revision = "1.4.2",
+                .bundle_bytes = 120000000});
+            snapshot.download.stage = ResourceDownloadStage::succeeded;
+            snapshot.download.running = false;
+        } else if (request.kind == ResourceRequestKind::download_release) {
+            snapshot.download.stage = ResourceDownloadStage::downloading_pack;
+            snapshot.download.running = true;
+            snapshot.download.locale = request.locale;
+            snapshot.download.received_bytes = 16;
+            snapshot.download.expected_bytes = 1024;
+        }
+    };
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        ResourceSnapshot view = snapshot;
+        if (download_failed.load(std::memory_order_acquire)) {
+            view.download.running = false;
+            view.download.stage = ResourceDownloadStage::failed;
+            view.download.failure_reason = L"网络请求失败。";
+            view.download.retry_available = true;
+            view.status_message = L"网络请求失败。";
+            view.task.last_error = L"网络请求失败。";
+        }
+        return view;
+    };
+    options.resource_port.observe = [&](std::function<void()> callback) {
+        wake = std::move(callback);
+        return ResourceObserverLease(std::make_shared<char>('o'));
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 2500, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resource_guidance_visible && diag.resource_guidance_active &&
+            diag.resource_list_guidance_paint_count >= 1;
+    }));
+    // 发行目录尚未取回：列表区域仍由引导卡片独占。
+    CHECK(controller->diagnostics().resource_list_rows_drawn == 0);
+
+    // 在线入口先取回发行目录，让玩家能看见并改选完整语言包。
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 1;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == 1);
+        if (requests.size() == 1) {
+            CHECK(requests[0].kind == ResourceRequestKind::fetch_release_catalog);
+            CHECK(requests[0].locale.empty());
+            CHECK(requests[0].request_path.empty());
+        }
+    }
+
+    // 发行目录已取回：列表区域交给发行包行，引导卡片不再与列表叠绘。
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 2500, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resources.release_packs.size() == 2 &&
+            diag.resource_list_rows_drawn == 2;
+    }));
+    {
+        const auto diag = controller->diagnostics();
+        CHECK(diag.resource_guidance_visible);
+        CHECK(diag.resource_list_rows_drawn == 2);
+    }
+
+    // 选中第二个完整语言包：列表点击必须真的改写选择。
+    const auto chooser = controller->diagnostics();
+    const RECT second_pack{
+        chooser.resource_list_rect.left,
+        chooser.resource_list_rect.top + 58,
+        chooser.resource_list_rect.right,
+        chooser.resource_list_rect.top + 116};
+    CHECK(click_resource_point(
+        *controller,
+        window,
+        (second_pack.left + second_pack.right) / 2,
+        (second_pack.top + second_pack.bottom) / 2));
+    pump_messages(20);
+
+    // 下载所选完整包：目标必须是玩家选中的语言包，不是首选、也不是空。
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 2;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == 2);
+        if (requests.size() == 2) {
+            CHECK(requests[1].kind == ResourceRequestKind::download_release);
+            CHECK(requests[1].locale == "fr-FR");
+            CHECK(requests[1].request_path.empty());
+        }
+    }
+
+    // 失败原因可见，同一个入口可以重试同一个完整语言包。
+    download_failed.store(true, std::memory_order_release);
+    if (wake) {
+        wake();
+    }
+    CHECK(wait_until(2000, [&]() {
+        const auto diag = controller->diagnostics();
+        return diag.resource_guidance_status_error &&
+            diag.resources.task.failed_count >= 1;
+    }));
+    {
+        const auto diag = controller->diagnostics();
+        CHECK(diag.resource_guidance_status.find(L"网络请求失败") !=
+              std::wstring::npos);
+        CHECK(!diag.resources.task.last_error.empty());
+        CHECK(diag.resources.download.retry_available);
+    }
+    CHECK(click_resource_action(
+        *controller, window, rect_at(controller->diagnostics(), 0)));
+    CHECK(wait_until(2000, [&]() {
+        std::lock_guard lock(service_mutex);
+        return requests.size() == 3;
+    }));
+    {
+        std::lock_guard lock(service_mutex);
+        CHECK(requests.size() == 3);
+        if (requests.size() == 3) {
+            CHECK(requests[2].kind == ResourceRequestKind::download_release);
+            CHECK(requests[2].locale == "fr-FR");
+        }
+    }
+
+    // 下载并启用之后：引导卡片退场，语言包成为当前选择。
+    {
+        std::lock_guard lock(service_mutex);
+        download_failed.store(false, std::memory_order_release);
+        snapshot.packs.clear();
+        snapshot.packs.push_back(ResourcePackSnapshot{
+            .locale = "fr-FR",
+            .version = "1.4.2",
+            .path = L"C:\\mods\\LeonidaRadio\\resources\\fr-FR",
+            .size_bytes = 120000000,
+            .updated_at = L"2026-12-29 00:00",
+            .coverage = L"radio",
+            .external_readonly = false,
+            .selected = true});
+        snapshot.selected_locale = "fr-FR";
+        snapshot.discovery.stage = ResourceDiscoveryStage::completed;
+        snapshot.status_message = L"已下载并启用语言包";
+        snapshot.download.stage = ResourceDownloadStage::succeeded;
+        snapshot.download.running = false;
+        snapshot.download.retry_available = false;
+        snapshot.download.failure_reason.clear();
+    }
+    if (wake) {
+        wake();
+    }
+    CHECK(wait_until(2000, [&]() {
+        const auto diag = controller->diagnostics();
+        return !diag.resource_guidance_visible &&
+            diag.resources.selected_locale.has_value() &&
+            *diag.resources.selected_locale == "fr-FR";
+    }));
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
     pump_messages(60);
 }
 
@@ -2486,6 +2891,8 @@ int main() {
         {"resource_page_unavailable_actions", test_resource_page_keeps_unavailable_actions_closed},
         {"resource_guidance_download_and_later", test_resource_guidance_offers_download_and_later},
         {"resource_guidance_download_failure", test_resource_guidance_download_failure_is_visible},
+        {"resource_page_online_release_rows", test_resource_page_offers_online_release_rows},
+        {"resource_guidance_online_selection", test_resource_guidance_online_selection_reaches_release_packs},
         {"resource_guidance_card_replaces_list", test_resource_guidance_card_replaces_resource_list},
         {"resource_rows_drawn_without_guidance", test_resource_list_rows_drawn_without_guidance},
         {"resource_page_ui_language", test_resource_page_ui_language_texts},

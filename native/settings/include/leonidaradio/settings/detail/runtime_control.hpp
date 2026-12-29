@@ -43,6 +43,9 @@ struct SettingsControl {
     bool resource_task_running = false;
     bool resource_update_pending = false;
     bool resource_refresh_pending = false;
+    // 在线下载在资源服务的后台线程执行；设置侧只跟踪任务是否仍在运行，
+    // 用来拒绝并发请求，并在下载结束时收尾任务计数。
+    bool resource_download_running = false;
     std::uint64_t resource_wake_generation = 0;
     ResourceRequest pending_resource_request;
     ResourceSnapshot resource_snapshot_value;

@@ -79,6 +79,8 @@ set_target_properties(leonidaradio_language_resource_service_tests PROPERTIES
 target_link_libraries(leonidaradio_language_resource_service_tests PRIVATE
     leonidaradio_language_resource_service
     leonidaradio_settings
+    # 受控发行源测试在本机起 loopback HTTP 服务，需要 winsock 导入库。
+    ws2_32
 )
 target_compile_definitions(leonidaradio_language_resource_service_tests PRIVATE
     LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR="${SERVICE_WORKTREE_ROOT}"
