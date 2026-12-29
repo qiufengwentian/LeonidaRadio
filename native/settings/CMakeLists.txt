@@ -5,6 +5,7 @@ project(leonidaradio_settings LANGUAGES CXX)
 add_library(leonidaradio_settings STATIC
     src/settings_core.cpp
     src/settings_store.cpp
+    src/ui_language.cpp
     src/settings_ui.cpp)
 target_include_directories(leonidaradio_settings PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -38,6 +39,18 @@ if(BUILD_TESTING)
         COMMAND leonidaradio_settings_ui_tests)
     set_tests_properties("LeonidaRadio.Settings.UiFeedbackAndPreview" PROPERTIES
         ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../..;LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/settings-ui-output"
+        TIMEOUT 120)
+    add_executable(leonidaradio_settings_i18n_tests
+        tests/settings_i18n_tests.cpp)
+    target_link_libraries(leonidaradio_settings_i18n_tests PRIVATE
+        leonidaradio_settings leonidaradio_hud)
+    target_compile_definitions(leonidaradio_settings_i18n_tests PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(leonidaradio_settings_i18n_tests PRIVATE /W4 /WX /utf-8)
+    add_test(NAME "LeonidaRadio.Settings.UiLanguageDetection"
+        COMMAND leonidaradio_settings_i18n_tests)
+    set_tests_properties("LeonidaRadio.Settings.UiLanguageDetection" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../..;LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/settings-i18n-output"
         TIMEOUT 120)
     add_executable(leonidaradio_settings_resource_tests
         tests/settings_resource_tests.cpp)

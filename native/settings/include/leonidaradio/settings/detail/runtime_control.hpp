@@ -62,6 +62,8 @@ struct SettingsControl {
     SettingsState state_snapshot;
     SettingsState applied_state;
     bool has_applied_state = false;
+    UiLanguage detected_ui_language = UiLanguage::english;
+    std::wstring visible_ui_text;
     SettingsDiagnostics diagnostics;
     std::shared_ptr<const leonidaradio::hud::LineLayout> preview_chinese;
     std::shared_ptr<const leonidaradio::hud::LineLayout> preview_english;

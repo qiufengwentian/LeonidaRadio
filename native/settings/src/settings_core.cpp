@@ -17,12 +17,27 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <vector>
 #include <utility>
 #include <vector>
 
 namespace leonidaradio::settings {
 
 namespace detail {
+
+UiLanguage ui_language_from_preference(
+    const std::vector<std::wstring>& preferred_names) noexcept;
+UiLanguage detect_ui_language(
+    const std::vector<std::wstring>& preferred) noexcept;
+UiLanguage detect_system_ui_language();
+
+UiLanguage redetect_ui_language(SettingsControl& control) noexcept {
+    UiLanguage detected = control.options.preferred_ui_languages
+        ? detail::detect_ui_language(control.options.preferred_ui_languages())
+        : detail::detect_system_ui_language();
+    control.detected_ui_language = detected;
+    return detected;
+}
 
 using namespace leonidaradio::hud;
 
@@ -96,7 +111,12 @@ void apply_state_locked(
     const SettingsState state = sanitize(requested);
     const bool snapshot_changed = !same_state(state, control.state_snapshot);
     const bool changed =
-        !control.has_applied_state || !same_state(state, control.applied_state);
+        !control.has_applied_state ||
+        state.ui_language != control.applied_state.ui_language ||
+        state.han_spacing_percent != control.applied_state.han_spacing_percent ||
+        state.lyrics_mode != control.applied_state.lyrics_mode ||
+        state.bottom_caption_mode != control.applied_state.bottom_caption_mode ||
+        state.bilingual_order != control.applied_state.bilingual_order;
     control.state_snapshot = state;
     if (snapshot_changed) {
         control.diagnostics.state_revision += 1;
@@ -824,7 +844,8 @@ bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept 
         const SettingsState defaults = default_settings();
         if (page == SettingsPage::appearance) {
             state.han_spacing_percent = defaults.han_spacing_percent;
-            state.ui_language = defaults.ui_language;
+            state.ui_language = redetect_ui_language(control);
+            state.ui_language_manual = false;
         } else if (page == SettingsPage::captions) {
             state.lyrics_mode = defaults.lyrics_mode;
             state.bottom_caption_mode = defaults.bottom_caption_mode;
@@ -856,7 +877,10 @@ bool try_reset_all_state(SettingsControl& control) noexcept {
         }
         control.preview_channel = PreviewChannel::lyrics;
         control.diagnostics.reset_count += 1;
-        apply_state_locked(control, default_settings(), true);
+        SettingsState defaults = default_settings();
+        defaults.ui_language = redetect_ui_language(control);
+        defaults.ui_language_manual = false;
+        apply_state_locked(control, defaults, true);
         succeeded = true;
     } catch (...) {
         std::lock_guard lock(control.mutex);
@@ -956,9 +980,25 @@ bool SettingsController::start(
         if (!control->options.open_url) {
             control->options.open_url = &detail::open_system_url;
         }
+        control->detected_ui_language = control->options.preferred_ui_languages
+            ? detail::detect_ui_language(control->options.preferred_ui_languages())
+            : detail::detect_system_ui_language();
         control->diagnostics.load_status =
             load_settings_file(options.config_path, control->state_snapshot);
         control->state_snapshot = sanitize(control->state_snapshot);
+        if (control->diagnostics.load_status != LoadStatus::loaded) {
+            control->state_snapshot.ui_language = control->detected_ui_language;
+            control->state_snapshot.ui_language_manual = false;
+        } else if (!control->state_snapshot.ui_language_manual) {
+            control->state_snapshot.ui_language = control->detected_ui_language;
+        }
+        if (control->diagnostics.load_status == LoadStatus::defaults &&
+            (control->state_snapshot.ui_language != UiLanguage::simplify_chinese ||
+             control->state_snapshot.ui_language_manual)) {
+            SettingsState persisted = control->state_snapshot;
+            persisted.ui_language_manual = true;
+            (void)save_settings_file(options.config_path, persisted);
+        }
 
         std::unique_ptr<MapleFont> font;
         const auto font_result = MapleFont::open(
@@ -1084,6 +1124,17 @@ bool SettingsController::start(
             detail::refresh_preview(*control);
             detail::publish_locked(*control);
         }
+        if (control->diagnostics.load_status != LoadStatus::loaded) {
+            {
+                std::lock_guard lock(control->mutex);
+                detail::refresh_preview(*control);
+                control->diagnostics.status_text =
+                    control->state_snapshot.ui_language == UiLanguage::english
+                        ? L"Changes applied live"
+                        : L"更改已实时生效";
+                detail::publish_locked(*control);
+            }
+        }
 
         control->ready_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (control->ready_event == nullptr) {
@@ -1178,6 +1229,11 @@ SettingsState SettingsController::state() const noexcept {
     }
     std::lock_guard lock(control_->mutex);
     return control_->state_snapshot;
+}
+
+UiLanguage SettingsController::detected_ui_language() const noexcept {
+    return control_ == nullptr ? UiLanguage::simplify_chinese
+                               : control_->detected_ui_language;
 }
 
 bool SettingsController::request_resource(
@@ -1280,7 +1336,10 @@ bool SettingsController::set_ui_language(UiLanguage language) noexcept {
     }
     return detail::try_apply_mutation(
         *control_,
-        [language](SettingsState& state) { state.ui_language = language; },
+        [language](SettingsState& state) {
+            state.ui_language = language;
+            state.ui_language_manual = true;
+        },
         SettingsPage::appearance,
         std::nullopt,
         true);
