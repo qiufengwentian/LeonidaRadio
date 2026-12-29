@@ -1387,10 +1387,6 @@ public:
 
     ~LocalReleaseServer() {
         stop_.store(true, std::memory_order_release);
-        if (listener_ != INVALID_SOCKET) {
-            closesocket(listener_);
-            listener_ = INVALID_SOCKET;
-        }
         // 客户端被取消后可能留下一个不再发送数据的连接：析构时只做
         // shutdown 唤醒阻塞调用，SOCKET 句柄始终由工作线程唯一关闭。
         // 析构线程若同时 closesocket，会与工作线程并发关闭同一句柄并
@@ -1403,6 +1399,11 @@ public:
         }
         if (worker_.joinable()) {
             worker_.join();
+        }
+        // listener 同样等工作线程停止使用后再关闭，避免与 accept/select 并发。
+        if (listener_ != INVALID_SOCKET) {
+            closesocket(listener_);
+            listener_ = INVALID_SOCKET;
         }
         if (winsock_ready_) {
             WSACleanup();
@@ -1438,6 +1439,19 @@ public:
 private:
     void serve_loop(SOCKET listener) {
         while (!stop_.load(std::memory_order_acquire)) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(listener, &readable);
+            timeval timeout = {};
+            timeout.tv_usec = 50 * 1000;
+            const int ready =
+                select(0, &readable, nullptr, nullptr, &timeout);
+            if (ready == SOCKET_ERROR) {
+                return;
+            }
+            if (ready == 0) {
+                continue;
+            }
             SOCKET client = accept(listener, nullptr, nullptr);
             if (client == INVALID_SOCKET) {
                 return;
