@@ -119,6 +119,7 @@ void apply_state_locked(
         state.ui_language != control.applied_state.ui_language ||
         state.han_spacing_percent != control.applied_state.han_spacing_percent ||
         state.lyrics_mode != control.applied_state.lyrics_mode ||
+        state.lyrics_mode_explicit != control.applied_state.lyrics_mode_explicit ||
         state.bottom_caption_mode != control.applied_state.bottom_caption_mode ||
         state.bilingual_order != control.applied_state.bilingual_order ||
         state.missing_translation_policy !=
@@ -249,6 +250,7 @@ bool same_state(
         left.ui_language == right.ui_language &&
         left.han_spacing_percent == right.han_spacing_percent &&
         left.lyrics_mode == right.lyrics_mode &&
+        left.lyrics_mode_explicit == right.lyrics_mode_explicit &&
         left.bottom_caption_mode == right.bottom_caption_mode &&
         left.bilingual_order == right.bilingual_order &&
         left.missing_translation_policy == right.missing_translation_policy &&

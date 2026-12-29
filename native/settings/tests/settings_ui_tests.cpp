@@ -43,7 +43,7 @@ constexpr double kEnglishPreviewLineHeight = 1.7;
 constexpr double kPreviewLineGap = 4.0;
 constexpr double kPreviewMetaBaselineOffset = 16.0 + 13.95 + 10.0;
 constexpr double kAppearancePreviewTop = 43.0 + 325.0;
-constexpr double kCaptionsPreviewTop = 43.0 + 426.0;
+constexpr double kCaptionsPreviewTop = 43.0 + 486.0;
 
 double expected_first_baseline(double preview_top, double font_size) {
     return preview_top + kPreviewMetaBaselineOffset + font_size * kFontAscent;

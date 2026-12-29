@@ -200,6 +200,11 @@ constexpr double kContentX = kPanelX + 176.0;
 constexpr double kContentWidth = kPanelX + kPanelWidth - 24.0 - kContentX;
 constexpr double kResourceRowHeight = 58.0;
 constexpr std::size_t kResourceVisibleRows = 5;
+// 字幕页几何：五行选项卡所在卡片，以及卡片下方的实时预览块。
+constexpr double kCaptionsCardTop = 168.0;
+constexpr double kCaptionsCardBottom = 476.0;
+constexpr double kCaptionsPreviewTop = 486.0;
+constexpr double kCaptionsPreviewHeight = 112.0;
 
 struct ResourceListWindow {
     std::size_t first_row = 0;
@@ -1128,7 +1133,7 @@ void paint_window(HWND window) noexcept {
                     arrow_rx + 4 - step, arrow_ry + 1 + step}, 0xFFB5C3CBu, 1.0, 0.5f);
             }
         } else if (active_page == SettingsPage::captions) {
-            card(kPanelY + 168.0, 248.0);
+            card(kPanelY + kCaptionsCardTop, kCaptionsCardBottom - kCaptionsCardTop);
             const wchar_t* labels[5] = {};
             if (language == UiLanguage::english) {
                 labels[0] = L"Right-side lyrics";
@@ -1170,9 +1175,7 @@ void paint_window(HWND window) noexcept {
                     row_top + 23.0, 0xFFD9E5EBu);
             }
             // 字幕页同样使用旧预览块样式，置于选项卡下方 10px。
-            RECT preview = d.preview_rect;
-            preview.top = static_cast<LONG>(kPanelY + 426.0);
-            preview.bottom = preview.top + 112;
+            RECT preview = d.captions_preview_rect;
             fill_round(target, brush, preview, 0x2A0C141Bu, 1.0, 9.0f);
             fill_round(target, brush, preview, 0x2018252Cu, 1.0, 9.0f);
             stroke_round(target, brush, preview, 0x268CE5E8u, 9.0f);
@@ -1669,10 +1672,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         if (hit(d.police_selector_rect, x, y)) {
             apply_mutation(control,
                 [](SettingsState& state) {
-                    state.police_caption_mode =
-                        state.police_caption_mode == CaptionMode::translation
-                            ? CaptionMode::original
-                            : CaptionMode::translation;
+                    state.police_caption_mode = next_caption(state.police_caption_mode);
                 },
                 SettingsPage::captions, std::nullopt, true);
             return;
@@ -2204,6 +2204,14 @@ void layout_rects(SettingsControl& control) noexcept {
     d.language_card_rect = RECT{
         static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 437.0),
         static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 560.0)};
+    d.captions_card_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + kCaptionsCardTop),
+        static_cast<LONG>(kContentX + kContentWidth),
+        static_cast<LONG>(kPanelY + kCaptionsCardBottom)};
+    d.captions_preview_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + kCaptionsPreviewTop),
+        static_cast<LONG>(kContentX + kContentWidth),
+        static_cast<LONG>(kPanelY + kCaptionsPreviewTop + kCaptionsPreviewHeight)};
     d.ui_selector_rect = RECT{
         static_cast<LONG>(kContentX + kContentWidth - 150.0), static_cast<LONG>(kPanelY + 451.0),
         static_cast<LONG>(kContentX + kContentWidth - 18.0), static_cast<LONG>(kPanelY + 485.0)};

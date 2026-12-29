@@ -167,6 +167,10 @@ struct SettingsDiagnostics {
     RECT preview_meta_rect{};
     RECT preview_dot_rect{};
     RECT language_card_rect{};
+    // 字幕页选项卡片的真实绘制矩形，用于核对各行是否仍在卡片内。
+    RECT captions_card_rect{};
+    // 字幕页实时预览块的布局矩形，与卡片分开，便于核对遮挡关系。
+    RECT captions_preview_rect{};
     RECT resource_list_rect{};
     std::array<RECT, 4> resource_action_rects{};
     RECT startup_update_check_rect{};

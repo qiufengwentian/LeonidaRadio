@@ -2019,6 +2019,81 @@ void test_caption_policy_defaults_persistence_and_runtime_updates() {
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
     pump_messages(60);
+
+    // 旧配置的显式语义与键序无关：显式标志在场时以标志为准。
+    const std::filesystem::path order_path = test_config(L"caption-policy-key-order");
+    const std::string explicit_false_first =
+        "{\"schema_version\":1,\"lyrics_mode_explicit\":false,\"lyrics_mode\":\"bilingual\"}\n";
+    write_utf8(order_path, explicit_false_first);
+    SettingsState explicit_false_first_state;
+    CHECK(load_settings_file(order_path, explicit_false_first_state) == LoadStatus::loaded);
+    CHECK(explicit_false_first_state.lyrics_mode == CaptionMode::bilingual);
+    CHECK(!explicit_false_first_state.lyrics_mode_explicit);
+
+    const std::string explicit_false_last =
+        "{\"schema_version\":1,\"lyrics_mode\":\"bilingual\",\"lyrics_mode_explicit\":false}\n";
+    write_utf8(order_path, explicit_false_last);
+    SettingsState explicit_false_last_state;
+    CHECK(load_settings_file(order_path, explicit_false_last_state) == LoadStatus::loaded);
+    CHECK(explicit_false_last_state.lyrics_mode == CaptionMode::bilingual);
+    CHECK(!explicit_false_last_state.lyrics_mode_explicit);
+
+    const std::string explicit_true_first =
+        "{\"schema_version\":1,\"lyrics_mode_explicit\":true,\"lyrics_mode\":\"original\"}\n";
+    write_utf8(order_path, explicit_true_first);
+    SettingsState explicit_true_first_state;
+    CHECK(load_settings_file(order_path, explicit_true_first_state) == LoadStatus::loaded);
+    CHECK(explicit_true_first_state.lyrics_mode == CaptionMode::original);
+    CHECK(explicit_true_first_state.lyrics_mode_explicit);
+
+    // 旧配置只有歌词模式时沿用既有显式兼容。
+    const std::string legacy_mode_only =
+        "{\"schema_version\":1,\"lyrics_mode\":\"bilingual\"}\n";
+    write_utf8(order_path, legacy_mode_only);
+    SettingsState legacy_mode_only_state;
+    CHECK(load_settings_file(order_path, legacy_mode_only_state) == LoadStatus::loaded);
+    CHECK(legacy_mode_only_state.lyrics_mode == CaptionMode::bilingual);
+    CHECK(legacy_mode_only_state.lyrics_mode_explicit);
+
+    // 仅改变显式歌词标志也必须通知 HUD：默认双语未显式时显式选择同一模式。
+    const std::filesystem::path explicit_path = test_config(L"caption-policy-explicit");
+    std::uint64_t apply_calls = 0;
+    SettingsOptions explicit_options;
+    explicit_options.config_path = explicit_path;
+    explicit_options.font_path = font_path();
+    explicit_options.register_hotkey = false;
+    explicit_options.hud_port.apply =
+        [&apply_calls](const SettingsState&, leonidaradio::hud::HudScene&) {
+            ++apply_calls;
+            return true;
+        };
+    std::unique_ptr<SettingsController> explicit_controller;
+    CHECK(SettingsController::start(explicit_options, explicit_controller));
+    if (explicit_controller) {
+        // 先用一次与歌词无关的改动建立已应用状态，显式标志才是唯一变量。
+        CHECK(explicit_controller->set_han_spacing(-35));
+        CHECK(wait_until(1200, [&]() {
+            return explicit_controller->diagnostics().hud_update_count == 1;
+        }));
+        const auto before = explicit_controller->diagnostics();
+        CHECK(before.state.lyrics_mode == CaptionMode::bilingual);
+        CHECK(!before.state.lyrics_mode_explicit);
+        const std::uint64_t updates_before = before.hud_update_count;
+        const std::uint64_t revision_before = before.state_revision;
+        CHECK(explicit_controller->set_lyrics_mode(CaptionMode::bilingual));
+        CHECK(wait_until(1200, [&]() {
+            return explicit_controller->diagnostics().hud_update_count > updates_before;
+        }));
+        const auto after = explicit_controller->diagnostics();
+        CHECK(after.state.lyrics_mode_explicit);
+        CHECK(after.hud_update_count == updates_before + 1);
+        CHECK(after.state_revision > revision_before);
+        CHECK(apply_calls == 2);
+        CHECK(after.state.han_spacing_percent == -35);
+        explicit_controller->request_stop();
+        CHECK(explicit_controller->wait_until_exited(3000));
+        pump_messages(60);
+    }
 }
 
 template <typename Predicate>
@@ -2085,6 +2160,10 @@ void test_caption_policy_ui_controls_and_preview() {
 
     CHECK(initial.missing_selector_rect.right > initial.missing_selector_rect.left);
     CHECK(initial.police_selector_rect.right > initial.police_selector_rect.left);
+    // 字幕页警频行必须留在选项卡内，且不被下方预览块覆盖。
+    CHECK(initial.captions_card_rect.top <= initial.police_selector_rect.top);
+    CHECK(initial.captions_card_rect.bottom >= initial.police_selector_rect.bottom);
+    CHECK(initial.captions_preview_rect.top >= initial.police_selector_rect.bottom);
     const HWND window = own_settings_window();
     const DWORD foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
     const DWORD own_thread = GetWindowThreadProcessId(window, nullptr);
@@ -2114,7 +2193,17 @@ void test_caption_policy_ui_controls_and_preview() {
     click_rect(initial.police_selector_rect);
     CHECK(wait_until(1200, [&]() {
         return controller->diagnostics().state.police_caption_mode ==
+               CaptionMode::bilingual;
+    }));
+    click_rect(controller->diagnostics().police_selector_rect);
+    CHECK(wait_until(1200, [&]() {
+        return controller->diagnostics().state.police_caption_mode ==
                CaptionMode::original;
+    }));
+    click_rect(controller->diagnostics().police_selector_rect);
+    CHECK(wait_until(1200, [&]() {
+        return controller->diagnostics().state.police_caption_mode ==
+               CaptionMode::translation;
     }));
     CHECK(controller->set_ui_language(UiLanguage::traditional_chinese));
     CHECK(wait_for_caption_ui(
