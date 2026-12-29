@@ -8,6 +8,7 @@
 #include "runtime/language_resource_service.hpp"
 
 #include "leonidaradio/resources/language_pack_manager.hpp"
+#include "leonidaradio/resources/windows_path.hpp"
 #include "leonidaradio/settings/detail/runtime_control.hpp"
 #include "leonidaradio/settings/resource_service_port.hpp"
 #include "leonidaradio/settings/settings.hpp"
@@ -82,6 +83,45 @@ fs::path output_root() {
 
 fs::path font_path() {
     return source_root() / "demos" / "hud" / "Maple.ttf";
+}
+
+// 夹具清理一律走扩展长度路径。资源服务安装后会在伴随目录下留下
+// resources/languages/snapshots/<sha256>/es-419/*.sqlite 这样的深层路径，
+// 长度轻易超过 MAX_PATH；普通路径的 fs::remove_all 会在深目录上报
+// "directory not empty" 并把整棵残留留在产物根里，下一轮夹具因此读到
+// 上一轮已安装的语言包。清理失败必须当成夹具失败暴露出来，不能忽略。
+void remove_fixture_tree(const fs::path& path) {
+    const fs::path target = leonidaradio::resources::extended_path(path);
+    std::error_code error;
+    fs::remove_all(target, error);
+    CHECK(!error);
+    if (error) {
+        std::fprintf(
+            stderr,
+            "fixture cleanup failed: %s (%d) at %ls\n",
+            error.message().c_str(),
+            error.value(),
+            path.wstring().c_str());
+    }
+    std::error_code exists_error;
+    const bool still_there = fs::exists(target, exists_error);
+    CHECK(!exists_error);
+    CHECK(!still_there);
+}
+
+void remove_fixture_file(const fs::path& path) {
+    const fs::path target = leonidaradio::resources::extended_path(path);
+    std::error_code error;
+    fs::remove(target, error);
+    CHECK(!error);
+    if (error) {
+        std::fprintf(
+            stderr,
+            "fixture file cleanup failed: %s (%d) at %ls\n",
+            error.message().c_str(),
+            error.value(),
+            path.wstring().c_str());
+    }
 }
 
 void pump_messages(std::uint32_t milliseconds = 0) {
@@ -440,8 +480,7 @@ fs::path make_zip_from_directory(
     const std::string& locale,
     const fs::path& zip_path) {
     fs::create_directories(zip_path.parent_path());
-    std::error_code ignored;
-    fs::remove(zip_path, ignored);
+    remove_fixture_file(zip_path);
     HANDLE file = CreateFileW(
         zip_path.wstring().c_str(),
         GENERIC_WRITE | GENERIC_READ,
@@ -503,8 +542,7 @@ fs::path make_zip_from_directory(
 // 受控语言包夹具：复用仓库内的官方演示身份库与 pack.json 形状。
 fs::path fixture_directory(const std::string& name) {
     const fs::path directory = output_root() / name;
-    std::error_code ignored;
-    fs::remove_all(directory, ignored);
+    remove_fixture_tree(directory);
     const fs::path fixtures =
         source_root() / "native" / "resources" / "tests" / "fixtures";
     fs::create_directories(directory);
@@ -555,8 +593,7 @@ ControlledRelease make_controlled_release(
     const std::string& base) {
     ControlledRelease release;
     release.companion = output_root() / name / "LeonidaRadio";
-    std::error_code ignored;
-    fs::remove_all(output_root() / name, ignored);
+    remove_fixture_tree(output_root() / name);
     const fs::path external = fixture_directory(name + "-external");
     release.zip_path = make_zip_from_directory(
         external, "es-419", output_root() / name / "pack.es-419.zip");
