@@ -390,7 +390,11 @@ if(BUILD_TESTING)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
   target_include_directories(leonidaradio_online_selection_wiring_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  # 组合测试的产物根编译期绑定在本构建目录内，随构建隔离，不再指向固定系统根。
+  string(REPLACE "\\" "/" online_selection_output_root
+    "${CMAKE_BINARY_DIR}/.tmp/online-selection-output")
   target_compile_definitions(leonidaradio_online_selection_wiring_tests PRIVATE
+    LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR="${online_selection_output_root}"
     NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
   target_compile_options(leonidaradio_online_selection_wiring_tests PRIVATE /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_online_selection_wiring_tests PRIVATE
@@ -402,12 +406,13 @@ if(BUILD_TESTING)
       NAME "LeonidaRadio.OnlineSelectionWiring.${online_selection_scenario}"
       COMMAND "$<TARGET_FILE:leonidaradio_online_selection_wiring_tests>"
         "${online_selection_scenario}")
+    # 产物根随构建隔离，两个场景只清理各自的子目录；同名资源锁继续串行化。
     set_tests_properties("LeonidaRadio.OnlineSelectionWiring.${online_selection_scenario}" PROPERTIES
       TIMEOUT 300
       SKIP_RETURN_CODE 77
       RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
       ENVIRONMENT
-        "LEONIDARADIO_ONLINE_SELECTION_SOURCE_DIR=${online_selection_source_root};LEONIDARADIO_ONLINE_SELECTION_OUTPUT_DIR=C:/i15fix-online-out")
+        "LEONIDARADIO_ONLINE_SELECTION_SOURCE_DIR=${online_selection_source_root}")
   endforeach()
 
   add_test(NAME LeonidaRadio.Lifecycle.missing-host
