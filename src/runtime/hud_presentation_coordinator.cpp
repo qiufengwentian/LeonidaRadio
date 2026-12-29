@@ -18,9 +18,12 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <array>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -46,74 +49,29 @@ std::string effective_subtitle_locale(
     return system_preferred;
 }
 
-struct FormattedCue {
-    bool visible = false;
-    std::wstring first_text;
-    std::wstring second_text;
-};
-
-std::wstring utf16_from_utf8(std::string_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int length = MultiByteToWideChar(
-        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-        static_cast<int>(text.size()), nullptr, 0);
-    if (length <= 0) {
-        return {};
-    }
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    if (MultiByteToWideChar(
-            CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-            static_cast<int>(text.size()), result.data(), length) != length) {
-        return {};
-    }
-    return result;
-}
-
-FormattedCue format_cached_cue(
-    const resources::SubtitleCue& cue,
+timeline::TimelineDisplayPolicy display_policy_for(
     const settings::SettingsState& state,
-    std::string_view subtitle_locale) {
-    FormattedCue result;
+    std::string_view subtitle_locale,
+    bool police) {
     const bool english_default_original =
         is_english_subtitle_locale(subtitle_locale) &&
         !state.lyrics_mode_explicit;
-    const settings::CaptionMode lyrics_mode = english_default_original
-        ? settings::CaptionMode::original
-        : state.lyrics_mode;
-    const settings::CaptionMode mode =
-        state.bottom_caption_mode == settings::CaptionMode::bilingual
-            ? lyrics_mode
-            : state.bottom_caption_mode;
-    const std::wstring source = utf16_from_utf8(cue.source_text);
-    const std::wstring translation = utf16_from_utf8(cue.translated_text);
-    const bool has_source = !source.empty();
-    const bool has_translation = !translation.empty();
-    if (!has_source && !has_translation) {
-        return result;
+    settings::CaptionMode mode = police
+        ? state.police_caption_mode
+        : (state.bottom_caption_mode == settings::CaptionMode::bilingual
+               ? (english_default_original
+                      ? settings::CaptionMode::original
+                      : state.lyrics_mode)
+               : state.bottom_caption_mode);
+    if (police && english_default_original &&
+        !state.lyrics_mode_explicit) {
+        mode = settings::CaptionMode::translation;
     }
-    if (mode == settings::CaptionMode::original ||
-        (mode == settings::CaptionMode::translation &&
-         !has_translation &&
-         state.missing_translation_policy ==
-             settings::MissingTranslationPolicy::hide)) {
-        if (!has_source) {
-            return result;
-        }
-        result.first_text = source;
-    } else if (mode == settings::CaptionMode::translation ||
-               !has_translation || !has_source || source == translation) {
-        result.first_text = has_translation ? translation : source;
-    } else {
-        const bool translation_first =
-            state.bilingual_order ==
-            settings::BilingualOrder::translation_first;
-        result.first_text = translation_first ? translation : source;
-        result.second_text = translation_first ? source : translation;
-    }
-    result.visible = true;
-    return result;
+    return timeline::TimelineDisplayPolicy{
+        .mode = mode,
+        .order = state.bilingual_order,
+        .missing = state.missing_translation_policy,
+    };
 }
 
 hud::HudScene hidden_scene(const hud::HudScene& base) {
@@ -517,6 +475,8 @@ struct HudPresentationCoordinator::Impl {
     hud::HudSceneCommitToken cached_commit;
     bool has_cached_cue_commit = false;
     bool last_cue_visible = false;
+    bool cached_cue_police = false;
+    std::array<timeline::TimelineDisplayPolicy, 2> active_policies{};
     std::atomic<HANDLE> stop_event{nullptr};
     HMODULE worker_module = nullptr;
     std::atomic<HANDLE> worker_thread{nullptr};
@@ -705,18 +665,23 @@ struct HudPresentationCoordinator::Impl {
                 cached_commit.current() && cached_cue.has_value()) {
                 const hud::HudScene previous_timeline_scene = timeline_scene;
                 const bool previous_visible = last_cue_visible;
-                const auto formatted = format_cached_cue(
-                    *cached_cue, state, effective_subtitle_locale);
+                const auto policy = display_policy_for(
+                    state, effective_subtitle_locale, cached_cue_police);
+                const auto formatted =
+                    timeline::format_caption(*cached_cue, policy);
+                const auto previous_policy =
+                    active_policies[cached_cue_police ? 1 : 0];
+                active_policies[cached_cue_police ? 1 : 0] = policy;
                 timeline_scene = formatted.visible
                     ? visible_scene(
-                          template_scene, formatted.first_text,
-                          formatted.second_text.empty()
-                              ? nullptr : &formatted.second_text)
+                          template_scene, formatted.first_line,
+                          formatted.bilingual ? &formatted.second_line : nullptr)
                     : hidden_scene(template_scene);
                 last_cue_visible = formatted.visible;
                 if (!publish_locked(false, state, cached_commit)) {
                     timeline_scene = previous_timeline_scene;
                     last_cue_visible = previous_visible;
+                    active_policies[cached_cue_police ? 1 : 0] = previous_policy;
                     diagnostics.last_error = "HUD settings port rejected state";
                     return false;
                 }
@@ -762,11 +727,14 @@ struct HudPresentationCoordinator::Impl {
             const hud::HudSceneCommitToken previous_commit = cached_commit;
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
+            const bool previous_police = cached_cue_police;
+            const auto previous_policies = active_policies;
             timeline_scene = scene;
             has_timeline_scene = true;
             cached_cue.reset();
             cached_commit = {};
             has_cached_cue_commit = false;
+            cached_cue_police = false;
             last_cue_visible = scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
@@ -775,6 +743,8 @@ struct HudPresentationCoordinator::Impl {
                 cached_commit = previous_commit;
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
+                cached_cue_police = previous_police;
+                active_policies = previous_policies;
                 return false;
             }
             return true;
@@ -790,6 +760,7 @@ struct HudPresentationCoordinator::Impl {
 
     bool publish_cue(
         const resources::SubtitleCue& cue,
+        timeline::TimelineDisplayPolicy policy,
         const hud::HudScene& scene,
         hud::HudSceneCommitToken commit) noexcept {
         try {
@@ -805,25 +776,31 @@ struct HudPresentationCoordinator::Impl {
             template_scene.lines.clear();
             template_scene.font_path = font_path;
             template_scene.spacing_percent = settings_state.han_spacing_percent;
+            const bool police = policy == display_policy_for(
+                settings_state, effective_subtitle_locale, true) &&
+                !(policy == display_policy_for(
+                    settings_state, effective_subtitle_locale, false));
+            const auto formatted = timeline::format_caption(cue, policy);
             const hud::HudScene previous_scene = timeline_scene;
             const bool had_timeline_scene = has_timeline_scene;
             const std::optional<resources::SubtitleCue> previous_cue = cached_cue;
             const hud::HudSceneCommitToken previous_commit = cached_commit;
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
-            const auto formatted = format_cached_cue(
-                cue, settings_state, effective_subtitle_locale);
-            timeline_scene = formatted.visible
+            const bool previous_police = cached_cue_police;
+            const auto previous_policies = active_policies;
+            timeline_scene = scene.visible && formatted.visible
                 ? visible_scene(
-                      template_scene, formatted.first_text,
-                      formatted.second_text.empty()
-                          ? nullptr : &formatted.second_text)
+                      template_scene, formatted.first_line,
+                      formatted.bilingual ? &formatted.second_line : nullptr)
                 : hidden_scene(template_scene);
             has_timeline_scene = true;
             cached_cue = cue;
             cached_commit = commit;
             has_cached_cue_commit = true;
-            last_cue_visible = formatted.visible;
+            cached_cue_police = police;
+            active_policies[police ? 1 : 0] = policy;
+            last_cue_visible = timeline_scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
                 has_timeline_scene = had_timeline_scene;
@@ -831,6 +808,8 @@ struct HudPresentationCoordinator::Impl {
                 cached_commit = previous_commit;
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
+                cached_cue_police = previous_police;
+                active_policies = previous_policies;
                 return false;
             }
             return true;
@@ -1671,8 +1650,7 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
                                const hud::HudScene& scene,
                                hud::HudSceneCommitToken commit) {
             (void)lease;
-            (void)policy;
-            return impl->publish_cue(cue, scene, commit);
+            return impl->publish_cue(cue, policy, scene, commit);
         };
         port.publish = [lease, impl = impl_](
                            const hud::HudScene& scene,
