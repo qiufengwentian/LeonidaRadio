@@ -1,0 +1,7 @@
+if(NOT DEFINED ENV{TEMP})
+    message(FATAL_ERROR "TEMP is not defined")
+endif()
+if(NOT DEFINED ENV{TMP})
+    message(FATAL_ERROR "TMP is not defined")
+endif()
+file(WRITE "${TEST_DIRECTORY}/temp-env.txt" "TEMP=$ENV{TEMP}\nTMP=$ENV{TMP}\n")

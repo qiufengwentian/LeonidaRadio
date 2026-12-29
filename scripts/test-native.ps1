@@ -68,6 +68,8 @@ function Invoke-Tool {
     if ($env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE) {
         $process.StartInfo.EnvironmentVariables['INCLUDE'] = $env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE
     }
+    $process.StartInfo.EnvironmentVariables['TEMP'] = $projectTempRoot
+    $process.StartInfo.EnvironmentVariables['TMP'] = $projectTempRoot
     if ($NormalizeLib -or ($Arguments.Count -ge 2 -and [string]$Arguments[0] -eq '--build')) {
         $libEntries = @($env:LEONIDARADIO_NATIVE_VALIDATION_LIB -split ';')
         $normalized = @($libEntries | ForEach-Object {
@@ -626,11 +628,64 @@ function Test-SafeOutputPath {
     return $true
 }
 
+function Get-ProjectRoot {
+    param([string]$RepoRoot, [switch]$SourceTree)
+    $candidate = [IO.Path]::GetFullPath($RepoRoot)
+    while (-not [string]::IsNullOrWhiteSpace($candidate)) {
+        $dotGit = Join-Path $candidate '.git'
+        if (Test-Path -LiteralPath $dotGit -PathType Container) {
+            return $candidate
+        }
+        if (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+            # A linked worktree keeps a .git file that points at the main
+            # checkout, so the main checkout stays the single artifact root.
+            if ($SourceTree) { return $candidate }
+            $gitFile = [IO.File]::ReadAllText($dotGit).Trim()
+            if ($gitFile -match '^gitdir:\s*(.+?)[/\\]\.git[/\\]worktrees[/\\]') {
+                return [IO.Path]::GetFullPath($Matches[1])
+            }
+        }
+        $parent = Split-Path -Parent $candidate
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $candidate) { break }
+        $candidate = $parent
+    }
+    return [IO.Path]::GetFullPath($RepoRoot)
+}
+
+function Test-PathUnderRoot {
+    param([string]$Path, [string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    if ([string]::Equals($full, $rootFull, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $full.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+$projectRoot = Get-ProjectRoot -RepoRoot (Split-Path -Parent $PSScriptRoot)
+$projectArtifactRoot = Join-Path $projectRoot '.tmp'
+$projectTempRoot = Join-Path $projectArtifactRoot 'tmp'
+$originalTemp = $env:TEMP
+$originalTmp = $env:TMP
+
+# Build and test artifacts stay inside the project .tmp directory. An explicit
+# path pointing anywhere else is rejected before a directory or probe is
+# created, so nothing is written to C: or to another project location.
+foreach ($explicitPath in @(
+        @{ Name = 'BuildDir'; Value = $BuildDir },
+        @{ Name = 'OutputRoot'; Value = $OutputRoot })) {
+    if ([string]::IsNullOrWhiteSpace($explicitPath.Value)) { continue }
+    $resolvedPath = [IO.Path]::GetFullPath($explicitPath.Value)
+    if (-not (Test-PathUnderRoot -Path $resolvedPath -Root $projectArtifactRoot)) {
+        throw ("{0} must stay under the project artifact root {1} (got {2}). Project build and test artifacts are not written outside the project .tmp directory; use a short path such as {1}\native-validation\build-d." -f $explicitPath.Name, $projectArtifactRoot, $resolvedPath)
+    }
+}
+
 $sourceRoot = if ($SourceDir -eq '') { Split-Path -Parent $PSScriptRoot } else { $SourceDir }
 $sourceFull = [IO.Path]::GetFullPath($sourceRoot)
 if (-not (Test-Path -LiteralPath (Join-Path $sourceFull 'CMakeLists.txt') -PathType Leaf)) {
     throw "SourceDir does not contain CMakeLists.txt: $sourceFull"
 }
+$sourceArtifactRoot = Join-Path (Get-ProjectRoot -RepoRoot $sourceFull -SourceTree) '.tmp'
 
 $vswhere = 'C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
 if ($CMake -eq '') {
@@ -666,7 +721,7 @@ $cmakeVersion = [version]($Matches[1] + '.' + $Matches[2])
 if ($cmakeVersion -lt [version]'3.24') { throw "CMake $cmakeVersion is older than the project minimum 3.24." }
 
 if ($BuildDir -eq '') {
-    if ($OutputRoot -eq '') { $artifactRoot = Join-Path $env:TEMP 'leonidaradio-native-validation' }
+    if ($OutputRoot -eq '') { $artifactRoot = Join-Path $projectArtifactRoot 'native-validation' }
     else { $artifactRoot = Join-Path ([IO.Path]::GetFullPath($OutputRoot)) 'leonidaradio-native-validation' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -703,6 +758,12 @@ $mutex = $null
 $acquired = $false
 $wrapperExit = 1
 try {
+    # Every child process (cmake, ctest, ninja, vcvars) runs with TEMP/TMP
+    # inside the project .tmp so no project artifact lands on C:.
+    $env:TEMP = $projectTempRoot
+    $env:TMP = $projectTempRoot
+    New-Item -ItemType Directory -Force -Path $projectTempRoot | Out-Null
+
     $cachePath = Join-Path $BuildDir 'CMakeCache.txt'
     $needConfigure = -not (Test-Path -LiteralPath $cachePath -PathType Leaf)
     if (-not $needConfigure) {
@@ -862,7 +923,7 @@ try {
         $configureText = [IO.File]::ReadAllText($configureLog, [Text.Encoding]::UTF8)
         if ($configureText -match 'cannot be safely placed under this directory') {
             Write-ResultLine -Path $summaryPath -Value "build_path_budget=FAIL max_object_path=250 log=$configureLog"
-            throw "CMake reported object paths that cannot be safely placed under this build directory (Windows MAX_PATH). Use a short BuildDir such as C:\lrfix-probe\build-d; see $configureLog"
+            throw "CMake reported object paths that cannot be safely placed under this build directory (Windows MAX_PATH). Use a short BuildDir under the project artifact root $projectArtifactRoot (for example $projectArtifactRoot\native-validation\build-d); see $configureLog"
         }
         $rulesPrefixBytes = Get-RulesDepsPrefixBytes -Directory $BuildDir
         if (-not (Test-ByteArrayEqual -Left $rulesPrefixBytes -Right $probePrefix65001)) {
@@ -1240,6 +1301,12 @@ try {
             Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=UNSAFE_TARGET path=$($entry.Path)"
             throw "Output directory target is not a safe directory path: $($entry.Path) (source=$sourceText)"
         }
+        if (-not (Test-PathUnderRoot -Path $entry.Path -Root $projectArtifactRoot) -and
+            -not (Test-PathUnderRoot -Path $entry.Path -Root $sourceArtifactRoot)) {
+            Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=OUTSIDE_PROJECT_ARTIFACT_ROOT"
+            Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=OUTSIDE_PROJECT_ARTIFACT_ROOT path=$($entry.Path)"
+            throw "Output directory is outside the project artifact root: $($entry.Path) (source=$sourceText)"
+        }
         if (Test-Path -LiteralPath $entry.Path -PathType Leaf) {
             Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=NOT_A_DIRECTORY"
             Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=NOT_A_DIRECTORY path=$($entry.Path)"
@@ -1307,5 +1374,7 @@ try {
 } finally {
     if ($acquired -and $null -ne $mutex) { $mutex.ReleaseMutex() }
     if ($null -ne $mutex) { $mutex.Dispose() }
+    $env:TEMP = $originalTemp
+    $env:TMP = $originalTmp
 }
 exit $wrapperExit
