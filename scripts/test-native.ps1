@@ -1187,6 +1187,18 @@ try {
                 }
             }
         }
+        # The lifecycle launcher passes its output directory as a command argument
+        # ("-DTEST_DIRECTORY=<path>"), so it is an output candidate without ENVIRONMENT.
+        foreach ($commandArg in @($test.command | Select-Object -Skip 1)) {
+            $argText = [string]$commandArg
+            if ($argText -match '^-DTEST_DIRECTORY=(.+)$') {
+                $value = $Matches[1].Trim().Trim('"')
+                if (-not [string]::IsNullOrWhiteSpace($value)) {
+                    $resolved = if ([IO.Path]::IsPathRooted($value)) { $value } else { Join-Path $workingDirectory $value }
+                    & $addOutputDirectory $resolved "COMMAND_ARG:$($test.name):TEST_DIRECTORY"
+                }
+            }
+        }
         $hostExes = [Collections.Generic.List[string]]::new()
         $command = @($test.command)
         if ($command.Count -gt 0) {
@@ -1225,15 +1237,18 @@ try {
         Write-ResultLine -Path $summaryPath -Value "output_dir=$($entry.Path) source=$sourceText"
         if (-not (Test-SafeOutputPath -Path $entry.Path)) {
             Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=UNSAFE_TARGET"
+            Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=UNSAFE_TARGET path=$($entry.Path)"
             throw "Output directory target is not a safe directory path: $($entry.Path) (source=$sourceText)"
         }
         if (Test-Path -LiteralPath $entry.Path -PathType Leaf) {
             Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=NOT_A_DIRECTORY"
+            Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=NOT_A_DIRECTORY path=$($entry.Path)"
             throw "Output directory path exists as a file, not a directory: $($entry.Path) (source=$sourceText)"
         }
         New-Item -ItemType Directory -Force -Path $entry.Path | Out-Null
         if (-not (Test-WritableDirectory -Path $entry.Path)) {
             Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=NOT_WRITABLE"
+            Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=NOT_WRITABLE path=$($entry.Path)"
             throw "Output directory is not writable: $($entry.Path) (source=$sourceText)"
         }
         Write-ResultLine -Path $summaryPath -Value "writable_output_dir=OK path=$($entry.Path) source=$sourceText"

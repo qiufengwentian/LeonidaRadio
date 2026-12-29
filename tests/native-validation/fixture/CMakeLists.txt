@@ -38,6 +38,16 @@ target_compile_definitions(compiled_output_test PRIVATE
     "LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/blocked-compiled-output")
 add_test(NAME compiled-output-blocked COMMAND compiled_output_test)
 
+add_test(NAME command-output-blocked COMMAND
+    "${CMAKE_COMMAND}"
+        "-DTEST_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/blocked-command-output"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/command_output.cmake")
+
+add_test(NAME command-output-written COMMAND
+    "${CMAKE_COMMAND}"
+        "-DTEST_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/.tmp/command-output"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/command_output.cmake")
+
 add_library(dynamic_hud SHARED dynamic_dll.cpp)
 set_target_properties(dynamic_hud PROPERTIES
     OUTPUT_NAME "leonidaradio_hud_lifecycle_dll")

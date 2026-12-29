@@ -31,6 +31,7 @@ Copy-Item -LiteralPath $versionDll -Destination (Join-Path $badDir 'ViceHook.dll
 Copy-Item -LiteralPath $versionDll -Destination (Join-Path $pathBadDir 'ViceHook.dll') -Force
 [IO.File]::WriteAllText((Join-Path $sourceDir '.tmp\blocked-output'), 'blocked')
 [IO.File]::WriteAllText((Join-Path $sourceDir '.tmp\blocked-compiled-output'), 'blocked')
+[IO.File]::WriteAllText((Join-Path $sourceDir '.tmp\blocked-command-output'), 'blocked')
 $fixtureSdk = Join-Path $sourceDir '.tmp\vicehook-v0.33.0\SDK'
 New-Item -ItemType Directory -Force -Path (Join-Path $fixtureSdk 'inc'), (Join-Path $fixtureSdk 'lib') | Out-Null
 [IO.File]::WriteAllText((Join-Path $fixtureSdk 'inc\main.h'), '')
@@ -230,7 +231,41 @@ Check-Condition ($compiledOutputResult.ExitCode -eq 1 -and $null -ne $compiledOu
     $compiledOutputSummary.Text -notmatch 'ctest_round=') `
     'compile-definition output override is preflighted'
 
-# 7. Dynamic HUD DLL is discovered from the Ninja graph and ABI-verified.
+# 7. CTest command -DTEST_DIRECTORY output arguments are preflighted and executed.
+$commandBlockedOut = New-OutputRoot 'out-command-blocked'
+$commandBlockedResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $buildDir,
+    '-OutputRoot', $commandBlockedOut,
+    '-CTestRegex', '^command-output-blocked$'
+)
+$commandBlockedSummary = Get-SingleSummary -ArtifactRoot $commandBlockedOut
+Check-Condition ($commandBlockedResult.ExitCode -eq 1 -and $null -ne $commandBlockedSummary -and
+    $commandBlockedSummary.Text -match 'writable_output_dir=FAIL.*blocked-command-output.*reason=NOT_A_DIRECTORY' -and
+    $commandBlockedSummary.Text -match 'ctest_not_run=' -and
+    $commandBlockedSummary.Text -notmatch 'ctest_round=') `
+    'CTest command -DTEST_DIRECTORY output override is preflighted before CTest runs'
+
+$commandWrittenOut = New-OutputRoot 'out-command-written'
+$commandWrittenResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $buildDir,
+    '-OutputRoot', $commandWrittenOut,
+    '-CTestRegex', '^command-output-written$'
+)
+$commandWrittenSummary = Get-SingleSummary -ArtifactRoot $commandWrittenOut
+Check-Condition ($commandWrittenResult.ExitCode -eq 0 -and $null -ne $commandWrittenSummary -and
+    $commandWrittenSummary.Text -match 'output_dir=.+[\\/]command-output source=COMMAND_ARG:command-output-written:TEST_DIRECTORY' -and
+    $commandWrittenSummary.Text -match 'ctest_round=1 status=PASS_WITH_EXACT_COUNTS exit=0 wrapper_exit=0 .*P=1 F=0 S=0 NotRun=0 Timeout=0' -and
+    $commandWrittenSummary.Text -match 'output_residue round=1 path=.+[\\/]command-output added=1 .*after=1') `
+    'CTest command -DTEST_DIRECTORY output directory is written and tracked as residue'
+$commandWrittenLog = Join-Path $sourceDir '.tmp\command-output\rounds.log'
+$commandWrittenCount = if (Test-Path -LiteralPath $commandWrittenLog -PathType Leaf) {
+    @([IO.File]::ReadAllLines($commandWrittenLog)).Count
+} else { 0 }
+Check-Condition ($commandWrittenCount -eq 1) 'command -DTEST_DIRECTORY test actually wrote once'
+
+# 8. Dynamic HUD DLL is discovered from the Ninja graph and ABI-verified.
 $dynamicOut = New-OutputRoot 'out-dynamic'
 $dynamicResult = Invoke-ValidationScript -Arguments @(
     '-SourceDir', $sourceDir,
@@ -263,7 +298,7 @@ if (Test-Path -LiteralPath $dynamicDll -PathType Leaf) {
     Check-Condition $false 'dynamic HUD DLL exists after build'
 }
 
-# 8. Parser/outcome checks using functions extracted directly from the candidate script.
+# 9. Parser/outcome checks using functions extracted directly from the candidate script.
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
