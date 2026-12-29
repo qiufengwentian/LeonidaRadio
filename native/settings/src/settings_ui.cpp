@@ -36,6 +36,7 @@ using Microsoft::WRL::ComPtr;
 using namespace leonidaradio::hud;
 
 struct UiResources {
+    SettingsControl* owner = nullptr;
     std::unique_ptr<TextLayoutCache> ui_layouts;
     ComPtr<ID2D1Factory> factory;
     ComPtr<ID2D1HwndRenderTarget> target;
@@ -240,26 +241,39 @@ const wchar_t* nav_label(UiLanguage language, SettingsPage page) noexcept {
     if (page == SettingsPage::resources) {
         return resource_ui_text(language).resources_nav.data();
     }
-    static constexpr const wchar_t* chinese[6] = {
+    static constexpr const wchar_t* simplified[6] = {
         L"外观与字体", L"字幕与行人", L"歌词设置", L"战术板", L"资源管理", L"运行诊断"};
+    static constexpr const wchar_t* traditional[6] = {
+        L"外觀與字體", L"字幕與行人", L"歌詞設定", L"戰術板", L"資源管理", L"執行診斷"};
     static constexpr const wchar_t* english[6] = {
         L"Appearance", L"Captions & NPCs", L"Lyrics", L"Tactical board", L"Resources", L"Diagnostics"};
-    return language == UiLanguage::english
-        ? english[static_cast<std::size_t>(page)]
-        : chinese[static_cast<std::size_t>(page)];
+    if (language == UiLanguage::english) {
+        return english[static_cast<std::size_t>(page)];
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        return traditional[static_cast<std::size_t>(page)];
+    }
+    return simplified[static_cast<std::size_t>(page)];
 }
 
 const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept {
     if (page == SettingsPage::resources) {
         return resource_ui_text(language).resources_description.data();
     }
-    static constexpr const wchar_t* chinese[6] = {
+    static constexpr const wchar_t* simplified[6] = {
         L"调整界面与文字，效果即时同步至画面。",
         L"分别设置歌词、底部字幕和行人对话的呈现方式。",
         L"调整右侧歌词高亮与进度显示，即时同步至画面。",
         L"调整画面中的警频战术板与材质。",
         L"查看已安装语言包，选择目录或导入离线 ZIP。",
         L"运行诊断由后续设置票接入。"};
+    static constexpr const wchar_t* traditional[6] = {
+        L"調整介面與文字，效果即時同步至畫面。",
+        L"分別設定歌詞、底部字幕和行人對話的呈現方式。",
+        L"調整右側歌詞高亮與進度顯示，即時同步至畫面。",
+        L"調整畫面中的警頻戰術板與材質。",
+        L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
+        L"執行診斷由後續設定票接入。"};
     static constexpr const wchar_t* english[6] = {
         L"Tune the interface and typography. Changes appear live.",
         L"Choose how lyrics and bottom captions appear.",
@@ -267,9 +281,13 @@ const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept
         L"Adjust the police dispatch board and its material.",
         L"Inspect installed language packs, choose a directory, or import an offline ZIP.",
         L"Runtime diagnostics are provided by their own settings ticket."};
-    return language == UiLanguage::english
-        ? english[static_cast<std::size_t>(page)]
-        : chinese[static_cast<std::size_t>(page)];
+    if (language == UiLanguage::english) {
+        return english[static_cast<std::size_t>(page)];
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        return traditional[static_cast<std::size_t>(page)];
+    }
+    return simplified[static_cast<std::size_t>(page)];
 }
 
 const wchar_t* caption_label(UiLanguage language, CaptionMode mode) noexcept {
@@ -277,6 +295,11 @@ const wchar_t* caption_label(UiLanguage language, CaptionMode mode) noexcept {
         if (mode == CaptionMode::bilingual) return L"Bilingual";
         if (mode == CaptionMode::original) return L"Original";
         return L"Translation";
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        if (mode == CaptionMode::bilingual) return L"雙語";
+        if (mode == CaptionMode::original) return L"原文";
+        return L"譯文";
     }
     if (mode == CaptionMode::bilingual) return L"双语";
     if (mode == CaptionMode::original) return L"原文";
@@ -288,6 +311,9 @@ const wchar_t* order_label(UiLanguage language, BilingualOrder order) noexcept {
         return order == BilingualOrder::translation_first
             ? L"Translation on top"
             : L"Original on top";
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        return order == BilingualOrder::translation_first ? L"譯文在上" : L"原文在上";
     }
     return order == BilingualOrder::translation_first ? L"译文在上" : L"原文在上";
 }
@@ -746,6 +772,9 @@ void draw_ui_text(
     double baseline_y,
     std::uint32_t bgra,
     double alpha = 1.0) {
+    if (ui.owner != nullptr) {
+        ui.owner->visible_ui_text.append(text).push_back(L'\n');
+    }
     const auto line = fixed_line(cache, text, size);
     if (line != nullptr) {
         draw_glyph_runs_on_target(ui.target.Get(), *line, x, baseline_y, bgra, alpha, ui.brush.Get());
@@ -760,6 +789,9 @@ void draw_ui_centered(
     double center,
     double baseline_y,
     std::uint32_t bgra) {
+    if (ui.owner != nullptr) {
+        ui.owner->visible_ui_text.append(text).push_back(L'\n');
+    }
     const auto line = fixed_line(cache, text, size);
     if (line != nullptr) {
         draw_glyph_runs_on_target(
@@ -775,6 +807,9 @@ void draw_ui_right(
     double right,
     double baseline_y,
     std::uint32_t bgra) {
+    if (ui.owner != nullptr) {
+        ui.owner->visible_ui_text.append(text).push_back(L'\n');
+    }
     const auto line = fixed_line(cache, text, size);
     if (line != nullptr) {
         draw_glyph_runs_on_target(
@@ -848,6 +883,7 @@ void paint_window(HWND window) noexcept {
             std::lock_guard lock(control->mutex);
             publish_locked(*control);
             snapshot = control->diagnostics;
+            control->visible_ui_text.clear();
             preview_chinese = control->preview_chinese;
             preview_english = control->preview_english;
         }
@@ -876,6 +912,16 @@ void paint_window(HWND window) noexcept {
                             ? L"No HUD is available to apply the changes."
                             : L"Settings saved, but the HUD port rejected the changes.")
                         : L"Changes applied live")
+            : language == UiLanguage::traditional_chinese
+                ? (!saved && !applied
+                    ? L"無法儲存設定，且變更未套用至畫面，請重試。"
+                    : !saved
+                        ? L"無法儲存設定，變更僅在本次執行中生效。"
+                        : !applied
+                            ? (no_hud_target
+                                ? L"無可用的 HUD，變更未套用至畫面。"
+                                : L"設定已儲存，但 HUD 埠拒絕或異常，變更未套用至畫面。")
+                            : L"變更已即時生效")
             : (!saved && !applied
                 ? L"无法保存设置，且更改未应用到画面，请重试。"
                 : !saved
@@ -899,10 +945,18 @@ void paint_window(HWND window) noexcept {
             d.panel_rect.right - 1, d.panel_rect.top + 66};
         fill_round(target, brush, header, 0xFF242B31u, 0.96, 15.0f);
         draw_ui_text(ui, *resources.ui_layouts,
-            language == UiLanguage::english ? L"Overlay settings" : L"叠加层设置",
+            language == UiLanguage::english
+                ? L"Overlay settings"
+                : language == UiLanguage::traditional_chinese
+                    ? L"疊加層設定"
+                    : L"叠加层设置",
             17.0, kPanelX + 78.0, kPanelY + 36.0, 0xFFE8EEF1u);
         draw_ui_text(ui, *resources.ui_layouts,
-            language == UiLanguage::english ? L"LEONIDA RADIO · PLUGIN SETTINGS" : L"LEONIDA RADIO · 插件设置",
+            language == UiLanguage::english
+                ? L"LEONIDA RADIO · PLUGIN SETTINGS"
+                : language == UiLanguage::traditional_chinese
+                    ? L"LEONIDA RADIO · 外掛設定"
+                    : L"LEONIDA RADIO · 插件设置",
             11.0, kPanelX + 78.0, kPanelY + 55.0, 0xFF929FA8u);
         draw_ui_centered(ui, *resources.ui_layouts, L"×", 22.0,
             (d.close_rect.left + d.close_rect.right) / 2.0,
@@ -947,7 +1001,11 @@ void paint_window(HWND window) noexcept {
             fill_round(target, brush, d.spacing_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, d.spacing_card_rect, 0x16FFFFFFu, 10.0f);
             draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Chinese character spacing" : L"中文字符间距",
+                language == UiLanguage::english
+                    ? L"Chinese character spacing"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"中文字元間距"
+                        : L"中文字符间距",
                 15.0, kContentX + 16.0, kPanelY + 201.0, 0xFFE1E8EDu);
             const std::wstring percent = std::to_wstring(state.han_spacing_percent) + L"%";
             const RECT chip{
@@ -973,12 +1031,20 @@ void paint_window(HWND window) noexcept {
             fill_round(target, brush, d.preset_standard_rect, 0x0FFFFFFFu, 0.35, 5.0f);
             stroke_round(target, brush, d.preset_standard_rect, 0x30FFFFFFu, 5.0f);
             draw_ui_centered(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Compact −40%" : L"紧凑 −40%",
+                language == UiLanguage::english
+                    ? L"Compact −40%"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"緊湊 −40%"
+                        : L"紧凑 −40%",
                 11.0, (d.preset_compact_rect.left + d.preset_compact_rect.right) / 2.0,
                 d.preset_compact_rect.top + 19.0,
                 state.han_spacing_percent == -40 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
             draw_ui_centered(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Standard 0%" : L"标准 0%",
+                language == UiLanguage::english
+                    ? L"Standard 0%"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"標準 0%"
+                        : L"标准 0%",
                 11.0, (d.preset_standard_rect.left + d.preset_standard_rect.right) / 2.0,
                 d.preset_standard_rect.top + 19.0,
                 state.han_spacing_percent == 0 ? 0xFF8CE5E8u : 0xFFB5C3CBu);
@@ -989,14 +1055,22 @@ void paint_window(HWND window) noexcept {
             stroke_round(target, brush, d.preview_rect, 0x268CE5E8u, 9.0f);
             fill_round(target, brush, d.preview_dot_rect, 0xFF89E3E6u, 1.0, 2.0f);
             draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
+                language == UiLanguage::english
+                    ? L"LIVE FONT PREVIEW"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"即時字體預覽"
+                        : L"实时字体预览",
                 9.0, d.preview_meta_rect.left + 10.0, d.preview_meta_rect.top + 11.0, 0xFF88B7BDu);
             draw_preview_lines(ui, target, control, d, preview_chinese, preview_english);
 
             fill_round(target, brush, d.language_card_rect, 0x0BFFFFFFu, 0.8, 10.0f);
             stroke_round(target, brush, d.language_card_rect, 0x16FFFFFFu, 10.0f);
             draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Interface language" : L"界面语言",
+                language == UiLanguage::english
+                    ? L"Interface language"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"介面語言"
+                        : L"界面语言",
                 15.0, kContentX + 16.0, d.ui_selector_rect.top + 24.0, 0xFFE1E8EDu);
             fill_round(target, brush, d.ui_selector_rect, 0xFF161E25u, 1.0, 6.0f);
             stroke_round(target, brush, d.ui_selector_rect, 0x28FFFFFFu, 6.0f);
@@ -1019,7 +1093,11 @@ void paint_window(HWND window) noexcept {
                 d.language_card_rect.right - 1, row_divider_y + 1}, 0x14FFFFFFu, 1.0, 0.0f);
             const LONG second_row_top = d.ui_selector_rect.bottom + 27;
             draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"Target resolution" : L"目标分辨率",
+                language == UiLanguage::english
+                    ? L"Target resolution"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"目標解析度"
+                        : L"目标分辨率",
                 15.0, kContentX + 16.0, second_row_top + 24.0, 0xFFE1E8EDu);
             draw_ui_right(ui, *resources.ui_layouts, L"1920 × 1080", 13.0,
                 kContentX + kContentWidth - 34.0, second_row_top + 23.0, 0xFFD9E5EBu);
@@ -1033,10 +1111,20 @@ void paint_window(HWND window) noexcept {
             }
         } else if (active_page == SettingsPage::captions) {
             card(kPanelY + 168.0, 186.0);
-            const wchar_t* labels[3] = {
-                language == UiLanguage::english ? L"Right-side lyrics" : L"右侧歌词",
-                language == UiLanguage::english ? L"Bottom captions" : L"底部字幕",
-                language == UiLanguage::english ? L"Bilingual order" : L"双语显示顺序"};
+            const wchar_t* labels[3] = {};
+            if (language == UiLanguage::english) {
+                labels[0] = L"Right-side lyrics";
+                labels[1] = L"Bottom captions";
+                labels[2] = L"Bilingual order";
+            } else if (language == UiLanguage::traditional_chinese) {
+                labels[0] = L"右側歌詞";
+                labels[1] = L"底部字幕";
+                labels[2] = L"雙語顯示順序";
+            } else {
+                labels[0] = L"右侧歌词";
+                labels[1] = L"底部字幕";
+                labels[2] = L"双语显示顺序";
+            }
             const RECT* selectors[3] = {
                 &d.lyrics_selector_rect, &d.bottom_selector_rect, &d.order_selector_rect};
             const wchar_t* values[3] = {
@@ -1063,7 +1151,11 @@ void paint_window(HWND window) noexcept {
             const RECT dot{preview.left + 17, preview.top + 22, preview.left + 21, preview.top + 26};
             fill_round(target, brush, dot, 0xFF89E3E6u, 1.0, 2.0f);
             draw_ui_text(ui, *resources.ui_layouts,
-                language == UiLanguage::english ? L"LIVE FONT PREVIEW" : L"实时字体预览",
+                language == UiLanguage::english
+                    ? L"LIVE FONT PREVIEW"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"即時字體預覽"
+                        : L"实时字体预览",
                 9.0, dot.right + 6.0, preview.top + 27.0, 0xFF88B7BDu);
             {
                 std::lock_guard lock(control->mutex);
@@ -1334,6 +1426,8 @@ void paint_window(HWND window) noexcept {
             draw_ui_text(ui, *resources.ui_layouts,
                 language == UiLanguage::english
                     ? L"Wired by this page's own settings ticket. No actions are available yet."
+                    : language == UiLanguage::traditional_chinese
+                        ? L"此頁由後續設定票接入，目前沒有可執行動作。"
                     : L"此页由后续设置票接入，当前没有可执行动作。",
                 14.0, kContentX + 16.0, kPanelY + 214.0, 0xFFB5C3CBu);
         }
@@ -1341,13 +1435,21 @@ void paint_window(HWND window) noexcept {
         fill_round(target, brush, d.reset_page_rect, 0x0FFFFFFFu, 0.6, 6.0f);
         stroke_round(target, brush, d.reset_page_rect, 0x30FFFFFFu, 6.0f);
         draw_ui_centered(ui, *resources.ui_layouts,
-            language == UiLanguage::english ? L"Reset page" : L"恢复本页", 13.0,
+            language == UiLanguage::english
+                ? L"Reset page"
+                : language == UiLanguage::traditional_chinese
+                    ? L"恢復本頁"
+                    : L"恢复本页", 13.0,
             (d.reset_page_rect.left + d.reset_page_rect.right) / 2.0,
             d.reset_page_rect.top + 19.0, 0xFFD9E5EBu);
         fill_round(target, brush, d.reset_all_rect, 0x0FFFFFFFu, 0.6, 6.0f);
         stroke_round(target, brush, d.reset_all_rect, 0x30FFFFFFu, 6.0f);
         draw_ui_centered(ui, *resources.ui_layouts,
-            language == UiLanguage::english ? L"Reset all" : L"全部恢复默认", 13.0,
+            language == UiLanguage::english
+                ? L"Reset all"
+                : language == UiLanguage::traditional_chinese
+                    ? L"全部恢復預設"
+                    : L"全部恢复默认", 13.0,
             (d.reset_all_rect.left + d.reset_all_rect.right) / 2.0,
             d.reset_all_rect.top + 19.0, 0xFFD9E5EBu);
         draw_ui_text(ui, *resources.ui_layouts,
@@ -1356,6 +1458,10 @@ void paint_window(HWND window) noexcept {
         if (FAILED(target->EndDraw())) {
             resources.target.Reset();
             resources.brush.Reset();
+        }
+        {
+            std::lock_guard lock(control->mutex);
+            control->diagnostics.visible_ui_text = control->visible_ui_text;
         }
         ValidateRect(window, nullptr);
     } catch (...) {
@@ -1487,7 +1593,10 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         }
         if (hit(d.ui_selector_rect, x, y)) {
             apply_mutation(control,
-                [](SettingsState& state) { state.ui_language = next_language(state.ui_language); },
+                [](SettingsState& state) {
+                    state.ui_language = next_language(state.ui_language);
+                    state.ui_language_manual = true;
+                },
                 SettingsPage::appearance, std::nullopt, true);
             return;
         }
@@ -2091,7 +2200,7 @@ void layout_rects(SettingsControl& control) noexcept {
 }
 
 bool create_settings_window(SettingsControl& control) {
-    control.ui.reset(new UiResources());
+    control.ui.reset(new UiResources{&control});
     auto* resources = static_cast<UiResources*>(control.ui.get());
     if (control.font == nullptr) {
         return false;

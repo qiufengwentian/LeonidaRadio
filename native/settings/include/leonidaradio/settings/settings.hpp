@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace leonidaradio::settings {
 
@@ -48,6 +49,7 @@ enum class SettingsPage : std::uint8_t {
 struct SettingsState {
     std::uint32_t schema_version = 1;
     UiLanguage ui_language = UiLanguage::simplify_chinese;
+    bool ui_language_manual = false;
     int han_spacing_percent = -40;
     CaptionMode lyrics_mode = CaptionMode::bilingual;
     CaptionMode bottom_caption_mode = CaptionMode::translation;
@@ -117,6 +119,8 @@ struct SettingsDiagnostics {
     std::string last_save_status;
     std::string last_error;
     std::wstring status_text;
+    // 最近一次生产绘制实际写出的界面文案，供可见语言切换回归核对。
+    std::wstring visible_ui_text;
     HudApplyStatus hud_apply_status = HudApplyStatus::not_configured;
     ResourceSnapshot resources;
     // 资源缺失引导：visible 表示资源页正在展示引导卡片；
@@ -219,6 +223,9 @@ struct SettingsOptions {
     // 系统 URL 打开边界：缺省时控制器安装 ShellExecuteW 实现。
     // 回调返回 false 表示打开失败，资源页据此显示可见反馈。
     std::function<bool(const std::wstring& url)> open_url;
+    // 系统界面首选语言边界：缺省时使用 Windows 用户首选界面语言列表。
+    // 列表按优先级排列，为空或全部未命中时回退英语；区域格式不参与判定。
+    std::function<std::vector<std::wstring>()> preferred_ui_languages;
 };
 
 namespace detail {
@@ -239,6 +246,7 @@ public:
 
     [[nodiscard]] SettingsState state() const noexcept;
     [[nodiscard]] SettingsDiagnostics diagnostics() const noexcept;
+    [[nodiscard]] UiLanguage detected_ui_language() const noexcept;
     [[nodiscard]] leonidaradio::hud::HudScene hud_scene() const noexcept;
 
     [[nodiscard]] bool toggle_open() noexcept;

@@ -19,6 +19,8 @@ namespace {
 constexpr std::string_view kUiSimplify = "zh-CN";
 constexpr std::string_view kUiTraditional = "zh-TW";
 constexpr std::string_view kUiEnglish = "en";
+constexpr std::string_view kLegacyUiSimplify = "zh-Hans";
+constexpr std::string_view kLegacyUiTraditional = "zh-Hant";
 constexpr std::string_view kModeBilingual = "bilingual";
 constexpr std::string_view kModeOriginal = "original";
 constexpr std::string_view kModeTranslation = "translation";
@@ -26,6 +28,8 @@ constexpr std::string_view kOrderTranslationFirst = "translation_first";
 constexpr std::string_view kOrderOriginalFirst = "original_first";
 constexpr std::string_view kStartupCheckTrue = "true";
 constexpr std::string_view kStartupCheckFalse = "false";
+constexpr std::string_view kUiLanguageAuto = "auto";
+constexpr std::string_view kUiLanguageManual = "manual";
 
 std::string_view tag(UiLanguage value) noexcept {
     switch (value) {
@@ -68,6 +72,10 @@ bool parse_ui_language(std::string_view value, UiLanguage& out) noexcept {
         out = UiLanguage::traditional_chinese;
     } else if (value == kUiEnglish) {
         out = UiLanguage::english;
+    } else if (value == kLegacyUiSimplify) {
+        out = UiLanguage::simplify_chinese;
+    } else if (value == kLegacyUiTraditional) {
+        out = UiLanguage::traditional_chinese;
     } else {
         return false;
     }
@@ -104,6 +112,8 @@ std::string serialize(const SettingsState& state) {
     text += "{\n";
     text += "  \"schema_version\": " + std::to_string(state.schema_version) + ",\n";
     text += "  \"ui_language\": \"" + std::string(tag(state.ui_language)) + "\",\n";
+    text += "  \"ui_language_mode\": \"" +
+        std::string(state.ui_language_manual ? kUiLanguageManual : kUiLanguageAuto) + "\",\n";
     text += "  \"han_spacing_percent\": " + std::to_string(state.han_spacing_percent) + ",\n";
     text += "  \"lyrics_mode\": \"" + std::string(tag(state.lyrics_mode)) + "\",\n";
     text += "  \"bottom_caption_mode\": \"" + std::string(tag(state.bottom_caption_mode)) + "\",\n";
@@ -119,13 +129,15 @@ public:
     explicit FlatJsonParser(std::string_view input) noexcept : input_(input) {}
 
     bool parse(SettingsState& raw) noexcept {
+        has_ui_language_mode_ = false;
+        has_legacy_ui_language_ = false;
         skip_space();
         if (!consume('{')) {
             return false;
         }
         skip_space();
         if (consume('}')) {
-            return finish();
+            return finish() && resolve_ui_language_intent(raw);
         }
         for (;;) {
             std::string key;
@@ -170,7 +182,7 @@ public:
             }
             skip_space();
             if (consume('}')) {
-                return finish();
+                return finish() && resolve_ui_language_intent(raw);
             }
             if (!consume(',')) {
                 return false;
@@ -263,7 +275,11 @@ private:
             UiLanguage parsed = raw.ui_language;
             if (parse_ui_language(value, parsed)) {
                 raw.ui_language = parsed;
+                has_legacy_ui_language_ = true;
             }
+        } else if (key == "ui_language_mode") {
+            raw.ui_language_manual = value == kUiLanguageManual;
+            has_ui_language_mode_ = true;
         } else if (key == "lyrics_mode") {
             CaptionMode parsed = raw.lyrics_mode;
             if (parse_caption_mode(value, parsed)) {
@@ -316,8 +332,17 @@ private:
         return position_ == input_.size();
     }
 
+    bool resolve_ui_language_intent(SettingsState& raw) const noexcept {
+        if (!has_ui_language_mode_ && has_legacy_ui_language_) {
+            raw.ui_language_manual = true;
+        }
+        return true;
+    }
+
     std::string_view input_;
     std::size_t position_ = 0;
+    bool has_ui_language_mode_ = false;
+    bool has_legacy_ui_language_ = false;
 };
 
 bool read_file(const std::filesystem::path& path, std::string& text) {
@@ -394,6 +419,7 @@ SettingsState default_settings() noexcept {
     SettingsState state;
     state.schema_version = 1;
     state.ui_language = UiLanguage::simplify_chinese;
+    state.ui_language_manual = false;
     state.han_spacing_percent = -40;
     state.lyrics_mode = CaptionMode::bilingual;
     state.bottom_caption_mode = CaptionMode::translation;
