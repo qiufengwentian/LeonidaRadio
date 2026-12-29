@@ -1603,7 +1603,10 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
     } else if (d.page == SettingsPage::captions) {
         if (hit(d.lyrics_selector_rect, x, y)) {
             apply_mutation(control,
-                [](SettingsState& state) { state.lyrics_mode = next_caption(state.lyrics_mode); },
+                [](SettingsState& state) {
+                    state.lyrics_mode = next_caption(state.lyrics_mode);
+                    state.lyrics_mode_explicit = true;
+                },
                 SettingsPage::captions, PreviewChannel::lyrics, true);
             return;
         }

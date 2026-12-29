@@ -26,6 +26,8 @@ constexpr std::string_view kModeOriginal = "original";
 constexpr std::string_view kModeTranslation = "translation";
 constexpr std::string_view kOrderTranslationFirst = "translation_first";
 constexpr std::string_view kOrderOriginalFirst = "original_first";
+constexpr std::string_view kMissingFallbackOriginal = "fallback_original";
+constexpr std::string_view kMissingHide = "hide";
 constexpr std::string_view kStartupCheckTrue = "true";
 constexpr std::string_view kStartupCheckFalse = "false";
 constexpr std::string_view kUiLanguageAuto = "auto";
@@ -63,6 +65,16 @@ std::string_view tag(BilingualOrder value) noexcept {
             return kOrderOriginalFirst;
     }
     return kOrderTranslationFirst;
+}
+
+std::string_view tag(MissingTranslationPolicy value) noexcept {
+    switch (value) {
+        case MissingTranslationPolicy::fallback_original:
+            return kMissingFallbackOriginal;
+        case MissingTranslationPolicy::hide:
+            return kMissingHide;
+    }
+    return kMissingFallbackOriginal;
 }
 
 bool parse_ui_language(std::string_view value, UiLanguage& out) noexcept {
@@ -106,6 +118,32 @@ bool parse_bilingual_order(std::string_view value, BilingualOrder& out) noexcept
     return true;
 }
 
+bool parse_missing_translation_policy(
+    std::string_view value, MissingTranslationPolicy& out) noexcept {
+    if (value == kMissingFallbackOriginal) {
+        out = MissingTranslationPolicy::fallback_original;
+    } else if (value == kMissingHide) {
+        out = MissingTranslationPolicy::hide;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_json_bool(std::string_view input, std::size_t& position, bool& out) noexcept {
+    if (input.substr(position, 4) == "true") {
+        position += 4;
+        out = true;
+        return true;
+    }
+    if (input.substr(position, 5) == "false") {
+        position += 5;
+        out = false;
+        return true;
+    }
+    return false;
+}
+
 std::string serialize(const SettingsState& state) {
     std::string text;
     text.reserve(240);
@@ -118,6 +156,12 @@ std::string serialize(const SettingsState& state) {
     text += "  \"lyrics_mode\": \"" + std::string(tag(state.lyrics_mode)) + "\",\n";
     text += "  \"bottom_caption_mode\": \"" + std::string(tag(state.bottom_caption_mode)) + "\",\n";
     text += "  \"bilingual_order\": \"" + std::string(tag(state.bilingual_order)) + "\",\n";
+    text += "  \"missing_translation_policy\": \"" +
+        std::string(tag(state.missing_translation_policy)) + "\",\n";
+    text += "  \"police_caption_mode\": \"" +
+        std::string(tag(state.police_caption_mode)) + "\",\n";
+    text += "  \"lyrics_mode_explicit\": " +
+        std::string(state.lyrics_mode_explicit ? kStartupCheckTrue : kStartupCheckFalse) + ",\n";
     text += "  \"startup_update_check\": " +
         std::string(state.startup_update_check ? kStartupCheckTrue : kStartupCheckFalse) + "\n";
     text += "}\n";
@@ -157,18 +201,10 @@ public:
                 if (!assign_string(key, value, raw)) {
                     return false;
                 }
-            } else if (key == "startup_update_check") {
-                if (input_.substr(position_, 4) == "true") {
-                    position_ += 4;
-                    if (!assign_bool(key, true, raw)) {
-                        return false;
-                    }
-                } else if (input_.substr(position_, 5) == "false") {
-                    position_ += 5;
-                    if (!assign_bool(key, false, raw)) {
-                        return false;
-                    }
-                } else {
+            } else if (key == "startup_update_check" || key == "lyrics_mode_explicit") {
+                bool value = false;
+                if (!parse_json_bool(input_, position_, value) ||
+                    !assign_bool(key, value, raw)) {
                     return false;
                 }
             } else {
@@ -284,6 +320,7 @@ private:
             CaptionMode parsed = raw.lyrics_mode;
             if (parse_caption_mode(value, parsed)) {
                 raw.lyrics_mode = parsed;
+                raw.lyrics_mode_explicit = true;
             }
         } else if (key == "bottom_caption_mode") {
             CaptionMode parsed = raw.bottom_caption_mode;
@@ -295,6 +332,18 @@ private:
             if (parse_bilingual_order(value, parsed)) {
                 raw.bilingual_order = parsed;
             }
+        } else if (key == "missing_translation_policy") {
+            MissingTranslationPolicy parsed = raw.missing_translation_policy;
+            if (parse_missing_translation_policy(value, parsed)) {
+                raw.missing_translation_policy = parsed;
+            }
+        } else if (key == "police_caption_mode") {
+            CaptionMode parsed = raw.police_caption_mode;
+            if (parse_caption_mode(value, parsed)) {
+                raw.police_caption_mode = parsed;
+            }
+        } else if (key == "lyrics_mode_explicit") {
+            raw.lyrics_mode_explicit = value == kStartupCheckTrue;
         }
         return true;
     }
@@ -305,6 +354,8 @@ private:
         SettingsState& raw) noexcept {
         if (key == "startup_update_check") {
             raw.startup_update_check = value;
+        } else if (key == "lyrics_mode_explicit") {
+            raw.lyrics_mode_explicit = value;
         }
         return true;
     }
@@ -424,6 +475,9 @@ SettingsState default_settings() noexcept {
     state.lyrics_mode = CaptionMode::bilingual;
     state.bottom_caption_mode = CaptionMode::translation;
     state.bilingual_order = BilingualOrder::translation_first;
+    state.missing_translation_policy = MissingTranslationPolicy::fallback_original;
+    state.police_caption_mode = CaptionMode::translation;
+    state.lyrics_mode_explicit = false;
     return state;
 }
 
@@ -438,7 +492,11 @@ bool valid(const SettingsState& state) noexcept {
         state.bottom_caption_mode >= CaptionMode::bilingual &&
         state.bottom_caption_mode <= CaptionMode::translation &&
         state.bilingual_order >= BilingualOrder::translation_first &&
-        state.bilingual_order <= BilingualOrder::original_first;
+        state.bilingual_order <= BilingualOrder::original_first &&
+        state.missing_translation_policy >= MissingTranslationPolicy::fallback_original &&
+        state.missing_translation_policy <= MissingTranslationPolicy::hide &&
+        state.police_caption_mode >= CaptionMode::bilingual &&
+        state.police_caption_mode <= CaptionMode::translation;
 }
 
 SettingsState sanitize(SettingsState state) noexcept {
@@ -460,6 +518,14 @@ SettingsState sanitize(SettingsState state) noexcept {
     if (state.bilingual_order < BilingualOrder::translation_first ||
         state.bilingual_order > BilingualOrder::original_first) {
         state.bilingual_order = defaults.bilingual_order;
+    }
+    if (state.missing_translation_policy < MissingTranslationPolicy::fallback_original ||
+        state.missing_translation_policy > MissingTranslationPolicy::hide) {
+        state.missing_translation_policy = defaults.missing_translation_policy;
+    }
+    if (state.police_caption_mode < CaptionMode::bilingual ||
+        state.police_caption_mode > CaptionMode::translation) {
+        state.police_caption_mode = defaults.police_caption_mode;
     }
     return state;
 }

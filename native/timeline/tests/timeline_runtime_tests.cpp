@@ -130,8 +130,14 @@ using leonidaradio::hud::HudScene;
 using leonidaradio::hud::HudOverlay;
 using leonidaradio::hud::HudSceneCommitToken;
 using leonidaradio::resources::ExpectedIdentity;
+using leonidaradio::resources::QueryResult;
+using leonidaradio::resources::SubtitleCue;
 using leonidaradio::resources::SubtitlePack;
+using leonidaradio::settings::BilingualOrder;
+using leonidaradio::settings::CaptionMode;
+using leonidaradio::settings::MissingTranslationPolicy;
 using leonidaradio::timeline::PlaybackSnapshot;
+using leonidaradio::timeline::TimelineDisplayPolicy;
 using leonidaradio::timeline::TimelineHiddenReason;
 using leonidaradio::timeline::TimelineQueryPort;
 using leonidaradio::timeline::TimelinePresentationObservation;
@@ -544,8 +550,8 @@ void test_jump_invalid_playback_and_wrong_identity_clear_stale_caption() {
         "negative playback position hides subtitle");
     apply_and_expect(
         *runtime, recorder, PlaybackSnapshot{track, revision, 5500, true},
-        false, {}, TimelineHiddenReason::no_display_text,
-        "untranslated source is hidden in default translated mode");
+        true, L"One moment please.", TimelineHiddenReason::none,
+        "untranslated source falls back to original in default translated mode");
     apply_and_expect(
         *runtime, recorder, PlaybackSnapshot{track, revision, 4000, true},
         true, L"下一站是旧码头。", TimelineHiddenReason::none,
@@ -2679,6 +2685,148 @@ void test_no_cue_compensation_recovers_after_clear_rejection() {
     expect(runtime->wait_until_stopped(2000), "no-cue rejection recovery runtime stops");
 }
 
+void test_display_policy_modes_missing_fallback_and_deduplication() {
+    struct PolicyState {
+        std::mutex mutex;
+        std::vector<HudScene> scenes;
+        SubtitleCue cue{};
+        bool has_cue = true;
+    };
+    auto state = std::make_shared<PolicyState>();
+    state->cue = SubtitleCue{
+        "policy_audio", 0.0, 10.0, "Original line", "译 line", "host", "policy_c001", 1};
+
+    TimelineQueryPort query;
+    query.query_at_seconds = [state](const std::string&, double) {
+        QueryResult result;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->has_cue) result.cue = state->cue;
+        }
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        const bool visible = !state->scenes.empty() && state->scenes.back().visible;
+        return TimelinePresentationObservation{true, visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "display policy runtime starts");
+    if (!runtime) return;
+    const PlaybackSnapshot playback{"policy_audio", "policy-rev", 1000, true};
+
+    runtime->submit_playback(playback);
+    expect(runtime->wait_until_presented(2000), "translation mode presents");
+    {
+        const HudScene scene = runtime->current_scene();
+        expect(scene.lines.size() == 1 && scene.lines[0].text == L"译 line",
+               "default translation mode shows only translation");
+    }
+
+    expect(runtime->set_display_policy(
+               TimelineDisplayPolicy{CaptionMode::bilingual,
+                   BilingualOrder::translation_first,
+                   MissingTranslationPolicy::fallback_original}),
+           "switch to bilingual translation-first");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.lines.size() == 2 &&
+               scene.lines[0].text == L"译 line" &&
+               scene.lines[1].text == L"Original line" &&
+               scene.lines[0].design_baseline_y == 909.0 &&
+               scene.lines[1].design_baseline_y == 940.0;
+    }, 2000), "bilingual translation-first layout matches confirmed baseline");
+
+    expect(runtime->set_display_policy(
+               TimelineDisplayPolicy{CaptionMode::bilingual,
+                   BilingualOrder::original_first,
+                   MissingTranslationPolicy::fallback_original}),
+           "reverse bilingual order");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.lines.size() == 2 &&
+               scene.lines[0].text == L"Original line" &&
+               scene.lines[1].text == L"译 line";
+    }, 2000), "bilingual original-first reverses the lines");
+
+    {
+        std::lock_guard lock(state->mutex);
+        state->cue.translated_text.clear();
+    }
+    runtime->submit_playback(playback);
+    expect(runtime->wait_until_presented(2000), "missing translation settles");
+    expect(runtime->status().hidden_reason == TimelineHiddenReason::none,
+           "missing translation with fallback remains visible");
+    {
+        const HudScene scene = runtime->current_scene();
+        expect(scene.lines.size() == 1 && scene.lines[0].text == L"Original line",
+               "missing translation in bilingual mode falls back to original");
+    }
+
+    expect(runtime->set_display_policy(
+               TimelineDisplayPolicy{CaptionMode::translation,
+                   BilingualOrder::translation_first,
+                   MissingTranslationPolicy::hide}),
+           "hide missing translation");
+    expect(wait_for_hud([&]() { return !runtime->current_scene().visible; }, 2000),
+           "translation mode with hide policy hides untranslated cue");
+    expect(runtime->status().hidden_reason == TimelineHiddenReason::no_display_text,
+           "hidden missing translation reports no_display_text");
+
+    expect(runtime->set_display_policy(
+               TimelineDisplayPolicy{CaptionMode::original,
+                   BilingualOrder::translation_first,
+                   MissingTranslationPolicy::hide}),
+           "original mode ignores hide policy");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines[0].text == L"Original line";
+    }, 2000), "original mode always shows source text");
+
+    {
+        std::lock_guard lock(state->mutex);
+        state->cue.translated_text = state->cue.source_text;
+    }
+    runtime->submit_playback(playback);
+    expect(runtime->wait_until_presented(2000), "identical translation settles");
+    expect(runtime->set_display_policy(
+               TimelineDisplayPolicy{CaptionMode::bilingual,
+                   BilingualOrder::translation_first,
+                   MissingTranslationPolicy::fallback_original}),
+           "bilingual with identical source and translation");
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines[0].text == L"Original line";
+    }, 2000), "identical source and translation collapse to one line");
+
+    {
+        std::lock_guard lock(state->mutex);
+        state->cue.source_text.clear();
+        state->cue.translated_text.clear();
+    }
+    runtime->submit_playback(playback);
+    expect(runtime->wait_until_settled(2000), "empty cue settles");
+    expect(!runtime->current_scene().visible &&
+               runtime->status().hidden_reason == TimelineHiddenReason::no_display_text,
+           "both empty source and translation hide the cue");
+
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000), "display policy runtime stops");
+}
+
 }  // namespace
 
 int main() {
@@ -2713,6 +2861,7 @@ int main() {
     test_whitespace_only_cue_identity_is_rejected_through_real_pack();
     test_preclear_rejection_recovers_while_query_stays_blocked();
     test_no_cue_compensation_recovers_after_clear_rejection();
+    test_display_policy_modes_missing_fallback_and_deduplication();
     test_start_allocation_failure_returns_safe_error_and_releases_cleanup();
     test_retry_allocation_failure_does_not_terminate_or_lose_runtime();
     if (failures != 0) {

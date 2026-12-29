@@ -66,6 +66,7 @@ if(BUILD_TESTING)
         TIMEOUT 120)
     set(LEONIDARADIO_SETTINGS_SCENARIOS
         defaults
+        caption-policy
         persistence
         hotkey
         captions

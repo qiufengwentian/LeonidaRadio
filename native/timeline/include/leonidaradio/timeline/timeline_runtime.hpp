@@ -3,6 +3,7 @@
 #include "leonidaradio/hud/overlay.hpp"
 #include "leonidaradio/hud/port_module_pin.hpp"
 #include "leonidaradio/resources/subtitle_pack.hpp"
+#include "leonidaradio/settings/settings.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -36,6 +37,13 @@ enum class TimelineHiddenReason {
     missing_glyph,
     presentation_unavailable,
     stopped,
+};
+
+struct TimelineDisplayPolicy {
+    settings::CaptionMode mode = settings::CaptionMode::translation;
+    settings::BilingualOrder order = settings::BilingualOrder::translation_first;
+    settings::MissingTranslationPolicy missing =
+        settings::MissingTranslationPolicy::fallback_original;
 };
 
 struct TimelineStatus {
@@ -83,6 +91,11 @@ struct TimelineScenePort {
     // Keep the loader reference alive until after the std::function members have
     // destroyed the DLL-side PortLease and its callback managers.
     hud::detail::PortModulePin module_pin;
+    std::function<bool(
+        const resources::SubtitleCue& cue,
+        TimelineDisplayPolicy policy,
+        const hud::HudScene& scene,
+        hud::HudSceneCommitToken commit)> publish_cue;
     std::function<bool(const hud::HudScene& scene, hud::HudSceneCommitToken commit)> publish;
     std::function<TimelinePresentationObservation()> observe;
 
@@ -91,11 +104,13 @@ struct TimelineScenePort {
         if (!module_pin.retain_from(other.module_pin)) {
             throw std::runtime_error("module pin retain failed");
         }
+        publish_cue = other.publish_cue;
         publish = other.publish;
         observe = other.observe;
     }
     TimelineScenePort(TimelineScenePort&& other) noexcept
         : module_pin(std::move(other.module_pin)),
+          publish_cue(std::move(other.publish_cue)),
           publish(std::move(other.publish)),
           observe(std::move(other.observe)) {}
     TimelineScenePort& operator=(const TimelineScenePort& other) {
@@ -109,18 +124,21 @@ struct TimelineScenePort {
         if (this != &other) {
             clear_callbacks();
             module_pin = std::move(other.module_pin);
+            publish_cue = std::move(other.publish_cue);
             publish = std::move(other.publish);
             observe = std::move(other.observe);
         }
         return *this;
     }
     void clear_callbacks() noexcept {
+        publish_cue = {};
         publish = {};
         observe = {};
         module_pin.release_handle();
     }
     void swap(TimelineScenePort& other) noexcept {
         std::swap(module_pin.handle, other.module_pin.handle);
+        publish_cue.swap(other.publish_cue);
         publish.swap(other.publish);
         observe.swap(other.observe);
     }
@@ -155,6 +173,9 @@ public:
         TimelineScenePort scenes,
         const hud::HudScene& template_scene,
         std::unique_ptr<TimelineRuntime>& out);
+
+    [[nodiscard]] bool set_display_policy(TimelineDisplayPolicy policy) noexcept;
+    [[nodiscard]] bool refresh_display_policy() noexcept;
 
     void submit_playback(PlaybackSnapshot snapshot) noexcept;
     [[nodiscard]] TimelineStatus status() const;

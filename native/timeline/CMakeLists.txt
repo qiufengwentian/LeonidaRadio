@@ -19,6 +19,7 @@ target_compile_features(leonidaradio_timeline PUBLIC cxx_std_20)
 target_link_libraries(leonidaradio_timeline PUBLIC
     leonidaradio_resources
     leonidaradio_hud
+    leonidaradio_settings
 )
 if(WIN32)
     target_compile_definitions(leonidaradio_timeline PRIVATE

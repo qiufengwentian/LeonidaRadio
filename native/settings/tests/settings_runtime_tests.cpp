@@ -96,7 +96,10 @@ bool same_state_values(const SettingsState& left, const SettingsState& right) no
         left.han_spacing_percent == right.han_spacing_percent &&
         left.lyrics_mode == right.lyrics_mode &&
         left.bottom_caption_mode == right.bottom_caption_mode &&
-        left.bilingual_order == right.bilingual_order;
+        left.bilingual_order == right.bilingual_order &&
+        left.missing_translation_policy == right.missing_translation_policy &&
+        left.police_caption_mode == right.police_caption_mode &&
+        left.lyrics_mode_explicit == right.lyrics_mode_explicit;
 }
 
 std::filesystem::path source_root() {
@@ -592,6 +595,10 @@ void test_defaults_and_spacing_endpoints() {
     CHECK(defaults.lyrics_mode == CaptionMode::bilingual);
     CHECK(defaults.bottom_caption_mode == CaptionMode::translation);
     CHECK(defaults.bilingual_order == BilingualOrder::translation_first);
+    CHECK(defaults.missing_translation_policy ==
+        MissingTranslationPolicy::fallback_original);
+    CHECK(defaults.police_caption_mode == CaptionMode::translation);
+    CHECK(!defaults.lyrics_mode_explicit);
     CHECK(valid(defaults));
 
     SettingsState bad;
@@ -1113,6 +1120,9 @@ void test_persistence_and_recovery_contract() {
     state.lyrics_mode = CaptionMode::original;
     state.bottom_caption_mode = CaptionMode::bilingual;
     state.bilingual_order = BilingualOrder::original_first;
+    state.missing_translation_policy = MissingTranslationPolicy::hide;
+    state.police_caption_mode = CaptionMode::bilingual;
+    state.lyrics_mode_explicit = true;
     state.ui_language = UiLanguage::traditional_chinese;
     state.startup_update_check = true;
     CHECK(save_settings_file(path, state) == SaveStatus::saved);
@@ -1122,6 +1132,9 @@ void test_persistence_and_recovery_contract() {
     CHECK(loaded.lyrics_mode == CaptionMode::original);
     CHECK(loaded.bottom_caption_mode == CaptionMode::bilingual);
     CHECK(loaded.bilingual_order == BilingualOrder::original_first);
+    CHECK(loaded.missing_translation_policy == MissingTranslationPolicy::hide);
+    CHECK(loaded.police_caption_mode == CaptionMode::bilingual);
+    CHECK(loaded.lyrics_mode_explicit);
     CHECK(loaded.ui_language == UiLanguage::traditional_chinese);
     CHECK(loaded.startup_update_check);
     CHECK(save_settings_file(path, sanitize(state)) == SaveStatus::unchanged);
@@ -1955,10 +1968,64 @@ void test_stop_serializes_with_mutations_and_owned_hud_release() {
 
 }  // namespace
 
+void test_caption_policy_defaults_persistence_and_runtime_updates() {
+    const std::filesystem::path path = test_config(L"caption-policy");
+    SettingsState defaults;
+    CHECK(load_settings_file(path, defaults) == LoadStatus::defaults);
+    CHECK(defaults.lyrics_mode == CaptionMode::bilingual);
+    CHECK(!defaults.lyrics_mode_explicit);
+    CHECK(defaults.bottom_caption_mode == CaptionMode::translation);
+    CHECK(defaults.police_caption_mode == CaptionMode::translation);
+    CHECK(defaults.missing_translation_policy ==
+        MissingTranslationPolicy::fallback_original);
+
+    const std::string legacy =
+        "{\"schema_version\":1,\"lyrics_mode\":\"original\","
+        "\"bottom_caption_mode\":\"translation\","
+        "\"bilingual_order\":\"translation_first\"}\n";
+    write_utf8(path, legacy);
+    SettingsState legacy_state;
+    CHECK(load_settings_file(path, legacy_state) == LoadStatus::loaded);
+    CHECK(legacy_state.lyrics_mode == CaptionMode::original);
+    CHECK(legacy_state.lyrics_mode_explicit);
+    CHECK(legacy_state.missing_translation_policy ==
+        MissingTranslationPolicy::fallback_original);
+    CHECK(legacy_state.police_caption_mode == CaptionMode::translation);
+
+    SettingsOptions options;
+    options.config_path = path;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(controller->set_missing_translation_policy(
+        MissingTranslationPolicy::hide));
+    CHECK(controller->set_police_caption_mode(CaptionMode::original));
+    const SettingsState updated = controller->state();
+    CHECK(updated.missing_translation_policy == MissingTranslationPolicy::hide);
+    CHECK(updated.police_caption_mode == CaptionMode::original);
+    CHECK(updated.lyrics_mode == CaptionMode::original);
+    SettingsState reloaded;
+    CHECK(load_settings_file(path, reloaded) == LoadStatus::loaded);
+    CHECK(same_state_values(reloaded, updated));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "all";
     std::fprintf(stderr, "RUN %s\n", only.c_str());
     if (only == "defaults") test_defaults_and_spacing_endpoints();
+    else if (only == "caption-policy") test_caption_policy_defaults_persistence_and_runtime_updates();
     else if (only == "persistence") test_persistence_and_recovery_contract();
     else if (only == "hotkey") test_hotkey_controls_live_hud_autosave_and_restart();
     else if (only == "captions") test_caption_mode_and_order_drive_hud_and_preview();

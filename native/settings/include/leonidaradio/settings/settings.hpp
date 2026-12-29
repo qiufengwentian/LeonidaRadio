@@ -37,6 +37,11 @@ enum class BilingualOrder : std::uint8_t {
     original_first = 1,
 };
 
+enum class MissingTranslationPolicy : std::uint8_t {
+    fallback_original = 0,
+    hide = 1,
+};
+
 enum class SettingsPage : std::uint8_t {
     appearance = 0,
     captions = 1,
@@ -54,6 +59,10 @@ struct SettingsState {
     CaptionMode lyrics_mode = CaptionMode::bilingual;
     CaptionMode bottom_caption_mode = CaptionMode::translation;
     BilingualOrder bilingual_order = BilingualOrder::translation_first;
+    MissingTranslationPolicy missing_translation_policy =
+        MissingTranslationPolicy::fallback_original;
+    CaptionMode police_caption_mode = CaptionMode::translation;
+    bool lyrics_mode_explicit = false;
     bool startup_update_check = false;
 };
 
@@ -257,6 +266,9 @@ public:
     [[nodiscard]] bool set_lyrics_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_bottom_caption_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_bilingual_order(BilingualOrder order) noexcept;
+    [[nodiscard]] bool set_missing_translation_policy(
+        MissingTranslationPolicy policy) noexcept;
+    [[nodiscard]] bool set_police_caption_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_startup_update_check(bool enabled) noexcept;
     [[nodiscard]] bool reset_page(SettingsPage page) noexcept;
     [[nodiscard]] bool reset_all() noexcept;
