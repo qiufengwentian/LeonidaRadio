@@ -10,7 +10,7 @@ param(
     [string]$CTest = '',
     [string]$Ninja = '',
     [string]$VCVars = '',
-    [string]$Chcp = 'C:/Windows/System32/chcp.com'
+    [string]$Chcp = 'C:\Windows\System32\chcp.com'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,7 +42,9 @@ function Invoke-Tool {
         [string[]]$Arguments,
         [string]$LogPath,
         [int]$WaitTimeoutMilliseconds = 0,
-        [switch]$DecodeOutput
+        [switch]$DecodeOutput,
+        [int]$DecodeCodePage = 0,
+        [switch]$NormalizeLib
     )
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -66,7 +68,7 @@ function Invoke-Tool {
     if ($env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE) {
         $process.StartInfo.EnvironmentVariables['INCLUDE'] = $env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE
     }
-    if ($Arguments.Count -ge 2 -and [string]$Arguments[0] -eq '--build') {
+    if ($NormalizeLib -or ($Arguments.Count -ge 2 -and [string]$Arguments[0] -eq '--build')) {
         $libEntries = @($env:LEONIDARADIO_NATIVE_VALIDATION_LIB -split ';')
         $normalized = @($libEntries | ForEach-Object {
             $trimmed = $_.TrimEnd('\')
@@ -103,8 +105,9 @@ function Invoke-Tool {
             throw "Failed to drain stdout/stderr within 5000ms: $FilePath"
         }
         [void]$process.WaitForExit()
-        if ($DecodeOutput) {
-            $decoder = [Text.Encoding]::GetEncoding(936, [Text.EncoderReplacementFallback]::new('?'), [Text.DecoderReplacementFallback]::new('?'))
+        if ($DecodeOutput -or $DecodeCodePage -gt 0) {
+            $codePage = if ($DecodeCodePage -gt 0) { $DecodeCodePage } else { 936 }
+            $decoder = [Text.Encoding]::GetEncoding($codePage, [Text.EncoderReplacementFallback]::new('?'), [Text.DecoderReplacementFallback]::new('?'))
             $output = $decoder.GetString($stdoutStream.ToArray()) + $decoder.GetString($stderrStream.ToArray())
         } else {
             $output = [Text.Encoding]::UTF8.GetString($stdoutStream.ToArray()) +
@@ -136,14 +139,91 @@ function Get-CacheValue {
     return ($line.Line -replace '^[^=]*=', '').Trim()
 }
 
-function Get-RulesDepsPrefix {
+function Test-ByteArrayEqual {
+    param([byte[]]$Left, [byte[]]$Right)
+    if ($null -eq $Left -or $null -eq $Right -or $Left.Length -ne $Right.Length) { return $false }
+    for ($index = 0; $index -lt $Left.Length; $index++) {
+        if ($Left[$index] -ne $Right[$index]) { return $false }
+    }
+    return $true
+}
+
+function Convert-PrefixBytesToText {
+    param([byte[]]$Bytes, [int]$CodePage = 0)
+    if ($null -eq $Bytes) { return '<missing>' }
+    if ($CodePage -gt 0) {
+        return [Text.Encoding]::GetEncoding($CodePage).GetString($Bytes)
+    }
+    try {
+        return [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+    } catch {
+        return [Text.Encoding]::GetEncoding(936).GetString($Bytes)
+    }
+}
+
+function Format-PrefixBytes {
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) { return '<missing>' }
+    return (($Bytes | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')
+}
+
+function Get-RulesDepsPrefixBytes {
     param([string]$Directory)
     $rulesPath = Join-Path $Directory 'CMakeFiles/rules.ninja'
     if (-not (Test-Path -LiteralPath $rulesPath -PathType Leaf)) { return $null }
-    $line = [IO.File]::ReadAllLines($rulesPath, [Text.Encoding]::GetEncoding(936, [Text.EncoderReplacementFallback]::new('?'), [Text.DecoderReplacementFallback]::new('?'))) |
-        Where-Object { $_ -match '^msvc_deps_prefix\s*=' } | Select-Object -First 1
-    if ($null -eq $line) { return $null }
-    return ($line -replace '^msvc_deps_prefix\s*=\s*', '').TrimEnd()
+    $bytes = [IO.File]::ReadAllBytes($rulesPath)
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
+    $markerIndex = $text.IndexOf("msvc_deps_prefix")
+    if ($markerIndex -lt 0) { return $null }
+    $lineStart = $markerIndex
+    while ($lineStart -gt 0 -and $bytes[$lineStart - 1] -ne 10) { $lineStart-- }
+    if (-not $text.Substring($lineStart, $markerIndex - $lineStart).Trim().Equals('')) { return $null }
+    $lineEnd = $markerIndex
+    while ($lineEnd -lt $bytes.Length -and $bytes[$lineEnd] -ne 13 -and $bytes[$lineEnd] -ne 10) { $lineEnd++ }
+    $equalsIndex = [Array]::IndexOf($bytes, [byte]61, $markerIndex, $lineEnd - $markerIndex)
+    if ($equalsIndex -lt 0) { return $null }
+    $prefixStart = $equalsIndex + 1
+    while ($prefixStart -lt $lineEnd -and $bytes[$prefixStart] -eq 32) { $prefixStart++ }
+    $prefixEnd = $lineEnd
+    while ($prefixEnd -gt $prefixStart -and $bytes[$prefixEnd - 1] -eq 32) { $prefixEnd-- }
+    if ($prefixEnd -le $prefixStart) { return ,[byte[]]@() }
+    return ,[byte[]]$bytes[$prefixStart..($prefixEnd - 1)]
+}
+
+function Get-RawShowIncludesPrefixBytes {
+    param([string]$RawLogPath, [string]$HeaderPath, [int]$CodePage)
+    if (-not (Test-Path -LiteralPath $RawLogPath -PathType Leaf)) { return $null }
+    $bytes = [IO.File]::ReadAllBytes($RawLogPath)
+    $token = [Text.Encoding]::GetEncoding($CodePage).GetBytes($HeaderPath)
+    $tokenIndex = -1
+    for ($byteIndex = 0; $byteIndex -le $bytes.Length - $token.Length; $byteIndex++) {
+        $matched = $true
+        for ($offset = 0; $offset -lt $token.Length; $offset++) {
+            if ($bytes[$byteIndex + $offset] -ne $token[$offset]) { $matched = $false; break }
+        }
+        if ($matched) { $tokenIndex = $byteIndex; break }
+    }
+    if ($tokenIndex -lt 0) { return $null }
+    $lineStart = $tokenIndex
+    while ($lineStart -gt 0 -and $bytes[$lineStart - 1] -ne 10) { $lineStart-- }
+    $prefixEnd = $tokenIndex
+    while ($prefixEnd -gt $lineStart -and $bytes[$prefixEnd - 1] -eq 32) { $prefixEnd-- }
+    if ($prefixEnd -le $lineStart) { return ,[byte[]]@() }
+    return ,[byte[]]$bytes[$lineStart..($prefixEnd - 1)]
+}
+
+function Get-RulesCompatibility {
+    param([byte[]]$RulesPrefixBytes, [byte[]]$Probe936Bytes, [byte[]]$Probe65001Bytes)
+    $matches936 = Test-ByteArrayEqual -Left $RulesPrefixBytes -Right $Probe936Bytes
+    $matches65001 = Test-ByteArrayEqual -Left $RulesPrefixBytes -Right $Probe65001Bytes
+    $codePage = if ($matches936 -and -not $matches65001) { 936 } elseif ($matches65001) { 65001 } else { 0 }
+    $probedBytes = if ($codePage -eq 936) { $Probe936Bytes } elseif ($codePage -eq 65001) { $Probe65001Bytes } else { $null }
+    return [pscustomobject]@{
+        CodePage = $codePage
+        ProbeBytes = $probedBytes
+        Matches936 = $matches936
+        Matches65001 = $matches65001
+    }
 }
 
 function Assert-CacheFlags {
@@ -159,6 +239,19 @@ function Assert-CacheFlags {
         if ($actual -ne $check.Expected) {
             throw "$($check.Name) expected '$($check.Expected)', actual '$actual'"
         }
+    }
+}
+
+function Assert-CacheSource {
+    param([string]$CachePath, [string]$ExpectedSource)
+    $actual = Get-CacheValue -CachePath $CachePath -Name 'CMAKE_HOME_DIRECTORY'
+    if ([string]::IsNullOrWhiteSpace($actual)) {
+        throw "Existing cache has no CMAKE_HOME_DIRECTORY: $CachePath"
+    }
+    $expectedFull = [IO.Path]::GetFullPath($ExpectedSource).TrimEnd('\', '/')
+    $actualFull = [IO.Path]::GetFullPath($actual).TrimEnd('\', '/')
+    if (-not [string]::Equals($expectedFull, $actualFull, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Existing cache source mismatch: CMAKE_HOME_DIRECTORY='$actualFull', SourceDir='$expectedFull'. Use a fresh BuildDir for this source."
     }
 }
 
@@ -180,36 +273,43 @@ function Assert-OldBadDependencyCache {
     param(
         [string]$Directory,
         [string[]]$DepsOutput,
-        [string]$ProbedPrefix,
+        [byte[]]$RulesPrefixBytes,
+        [byte[]]$Probe936Bytes,
+        [byte[]]$Probe65001Bytes,
+        [pscustomobject]$Compatibility,
         [string]$SummaryPath
     )
     $counts = Get-DepsRecordCounts -DepsOutput $DepsOutput
     if ($counts.Total -eq 0) { return 'FRESH_NO_OBJECTS' }
-    $rulesPrefix = Get-RulesDepsPrefix -Directory $Directory
-    $badPrefix = ($null -ne $rulesPrefix -and $rulesPrefix -notmatch '包含文件|include files')
+    $badPrefix = ($Compatibility.CodePage -eq 0)
     $allZero = ($counts.Zero -eq $counts.Total)
     if ($badPrefix -or $allZero) {
         $hint = 'One-time recovery: stop processes using this build directory, archive evidence, remove CMakeFiles/<CMakeVersion>/CMakeCCompiler.cmake and CMakeCXXCompiler.cmake, reconfigure with chcp 65001 before compiler detection, verify rules.ninja msvc_deps_prefix matches the compiler probe, then clean and fully rebuild once.'
         $reason = if ($badPrefix) { 'BAD_PREFIX' } else { 'ALL_ZERO_DEPS' }
-        Write-ResultLine -Path $SummaryPath -Value "old_dependency_preflight=$reason rules_prefix=$rulesPrefix probed_prefix=$ProbedPrefix objects=$($counts.Total) zero_deps=$($counts.Zero) recovery=$hint"
+        Write-ResultLine -Path $SummaryPath -Value (
+            "old_dependency_preflight=$reason rules_prefix=$(Convert-PrefixBytesToText -Bytes $RulesPrefixBytes) " +
+            "rules_prefix_hex=$(Format-PrefixBytes -Bytes $RulesPrefixBytes) " +
+            "probe936_hex=$(Format-PrefixBytes -Bytes $Probe936Bytes) " +
+            "probe65001_hex=$(Format-PrefixBytes -Bytes $Probe65001Bytes) " +
+            "objects=$($counts.Total) zero_deps=$($counts.Zero) recovery=$hint")
         throw "Old bad MSVC/Ninja dependency cache in $Directory ($reason, zero_deps=$($counts.Zero)/$($counts.Total)). $hint"
     }
-    if ($rulesPrefix -ne $ProbedPrefix) {
-        return "OLD_CACHE_PREFIX_LOCALE_DIFFERS rules_prefix=$rulesPrefix probed_prefix=$ProbedPrefix"
-    }
-    return 'OLD_CACHE_OK'
+    return "OLD_CACHE_OK codepage=$($Compatibility.CodePage)"
 }
 
 function Assert-RealDepsMapping {
     param(
         [string[]]$DepsOutput,
-        [string]$ProbedPrefix,
+        [byte[]]$RulesPrefixBytes,
+        [byte[]]$ProbedPrefixBytes,
+        [int]$SelectedCodePage,
         [string]$SummaryPath
     )
-    $rulesPrefix = Get-RulesDepsPrefix -Directory $BuildDir
-    if ($rulesPrefix -notmatch '包含文件|include files') {
-        throw "rules.ninja msvc_deps_prefix '$rulesPrefix' is mojibake; Ninja header tracking is broken."
+    if (-not (Test-ByteArrayEqual -Left $RulesPrefixBytes -Right $ProbedPrefixBytes)) {
+        throw "rules.ninja msvc_deps_prefix bytes do not match MSVC /showIncludes output bytes for code page $SelectedCodePage; Ninja header tracking is broken."
     }
+    $rulesPrefix = Convert-PrefixBytesToText -Bytes $RulesPrefixBytes -CodePage $SelectedCodePage
+    $probedPrefix = Convert-PrefixBytesToText -Bytes $ProbedPrefixBytes -CodePage $SelectedCodePage
     $counts = Get-DepsRecordCounts -DepsOutput $DepsOutput
     if ($counts.Total -eq 0 -or $counts.Zero -eq $counts.Total) {
         throw "ninja -t deps has no usable MSVC header dependency mapping (objects=$($counts.Total), zero_deps=$($counts.Zero))."
@@ -239,7 +339,8 @@ function Assert-RealDepsMapping {
         throw "settings_core.cpp.obj has $settingsHeaders settings headers and resource_service_port.hpp=$serviceHeader; header mapping is incomplete."
     }
     Write-ResultLine -Path $SummaryPath -Value (
-        "real_deps_mapping=OK rules_prefix=$rulesPrefix probed_prefix=$ProbedPrefix objects=$($counts.Total) " +
+        "real_deps_mapping=OK codepage=$SelectedCodePage rules_prefix=$rulesPrefix probed_prefix=$probedPrefix " +
+        "rules_prefix_hex=$(Format-PrefixBytes -Bytes $RulesPrefixBytes) objects=$($counts.Total) " +
         "mapped=$($counts.Mapped) zero_deps=$($counts.Zero) settings_core_deps=$settingsCoreDeps " +
         "settings_core_headers=$settingsHeaders resource_service_port.hpp=verified")
 }
@@ -368,6 +469,9 @@ $acquired = $false
 try {
     $cachePath = Join-Path $BuildDir 'CMakeCache.txt'
     $needConfigure = -not (Test-Path -LiteralPath $cachePath -PathType Leaf)
+    if (-not $needConfigure) {
+        Assert-CacheSource -CachePath $cachePath -ExpectedSource $sourceFull
+    }
     $probeDir = Join-Path $runDir 'compiler-probe'
     New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
     $env:VSCMD_ARG_TGT_ARCH = 'x64'
@@ -398,43 +502,37 @@ try {
     [IO.File]::WriteAllText($probeHeader, "#pragma once`n", [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText($probeSource, "#include `"compiler-probe.hpp`"`nint compiler_probe() { return 0; }`n", [Text.UTF8Encoding]::new($false))
     $probeCmd = Join-Path $probeDir 'compiler-probe.cmd'
+    $probeObj936 = Join-Path $probeDir 'compiler-probe-936.obj'
+    $probeObj65001 = Join-Path $probeDir 'compiler-probe-65001.obj'
+    $probeRaw936 = Join-Path $runDir 'compiler-probe-936.log'
+    $probeRaw65001 = Join-Path $runDir 'compiler-probe-65001.log'
     [IO.File]::WriteAllText($probeCmd, (
         '@echo off', 'setlocal', 'set "VSCMD_ARG_TGT_ARCH=x64"',
         "call `"$VCVars`" >nul", 'if errorlevel 1 exit /b 1',
-        "`"$probeCl`" /nologo /c /showIncludes /Fo`"$(Join-Path $probeDir 'compiler-probe.obj')`" `"$probeSource`"",
+        "`"$Chcp`" 936 >nul",
+        'if errorlevel 1 exit /b 12',
+        "`"$probeCl`" /nologo /c /showIncludes /Fo`"$probeObj936`" `"$probeSource`" > `"$probeRaw936`" 2>&1",
+        'if errorlevel 1 exit /b 11',
+        "`"$Chcp`" 65001 >nul",
+        'if errorlevel 1 exit /b 13',
+        "`"$probeCl`" /nologo /c /showIncludes /Fo`"$probeObj65001`" `"$probeSource`" > `"$probeRaw65001`" 2>&1",
         'exit /b %ERRORLEVEL%'
     ) -join "`r`n", [Text.UTF8Encoding]::new($false))
-    $probeLog = Join-Path $runDir 'compiler-probe.log'
-    $probe = Invoke-Tool -FilePath $probeCmd -Arguments @() -LogPath $probeLog -WaitTimeoutMilliseconds $MutexWaitMilliseconds -DecodeOutput
+    $probeDriverLog = Join-Path $runDir 'compiler-probe-driver.log'
+    $probe = Invoke-Tool -FilePath $probeCmd -Arguments @() -LogPath $probeDriverLog -WaitTimeoutMilliseconds $MutexWaitMilliseconds
     if ($probe.ExitCode -ne 0) {
-        $probeText = [IO.File]::ReadAllText($probeLog, [Text.Encoding]::UTF8)
-        throw "MSVC /showIncludes probe failed with exit $($probe.ExitCode); see $probeLog; raw=$probeText"
+        throw "MSVC /showIncludes probe failed with exit $($probe.ExitCode); see $probeRaw936 and $probeRaw65001"
     }
-    $probeBytes = [IO.File]::ReadAllBytes($probeLog)
-    $headerUtf8 = [Text.Encoding]::UTF8.GetBytes($probeHeader)
-    $headerIndex = -1
-    for ($byteIndex = 0; $byteIndex -le $probeBytes.Length - $headerUtf8.Length; $byteIndex++) {
-        $matched = $true
-        for ($offset = 0; $offset -lt $headerUtf8.Length; $offset++) {
-            if ($probeBytes[$byteIndex + $offset] -ne $headerUtf8[$offset]) { $matched = $false; break }
-        }
-        if ($matched) { $headerIndex = $byteIndex; break }
+    $probePrefix936 = Get-RawShowIncludesPrefixBytes -RawLogPath $probeRaw936 -HeaderPath $probeHeader -CodePage 936
+    $probePrefix65001 = Get-RawShowIncludesPrefixBytes -RawLogPath $probeRaw65001 -HeaderPath $probeHeader -CodePage 65001
+    if ($null -eq $probePrefix936 -or $probePrefix936.Length -eq 0 -or $null -eq $probePrefix65001 -or $probePrefix65001.Length -eq 0) {
+        throw "MSVC /showIncludes probe did not locate '$probeHeader' in raw output; see $probeRaw936 and $probeRaw65001"
     }
-    if ($headerIndex -le 0) {
-        throw "MSVC /showIncludes probe did not locate '$probeHeader'; see $probeLog"
-    }
-    $lineStart = $headerIndex
-    while ($lineStart -gt 0 -and $probeBytes[$lineStart - 1] -ne 10) { $lineStart-- }
-    $prefixBytes = $probeBytes[$lineStart..($headerIndex - 1)]
-    while ($prefixBytes.Length -gt 0 -and $prefixBytes[-1] -eq 32) {
-        $prefixBytes = $prefixBytes[0..($prefixBytes.Length - 2)]
-    }
-    $prefix = [Text.Encoding]::UTF8.GetString($prefixBytes)
-    $headerToken = $probeHeader
-    if ([string]::IsNullOrWhiteSpace($prefix)) {
-        throw "MSVC /showIncludes probe did not locate '$headerToken'; see $probeLog"
-    }
-    Write-ResultLine -Path $summaryPath -Value "compiler_probe=OK cl=$probeCl probed_prefix=$prefix log=$probeLog"
+    Write-ResultLine -Path $summaryPath -Value (
+        "compiler_probe=OK cl=$probeCl " +
+        "cp936_prefix=$(Convert-PrefixBytesToText -Bytes $probePrefix936 -CodePage 936) cp936_hex=$(Format-PrefixBytes -Bytes $probePrefix936) " +
+        "cp65001_prefix=$(Convert-PrefixBytesToText -Bytes $probePrefix65001 -CodePage 65001) cp65001_hex=$(Format-PrefixBytes -Bytes $probePrefix65001) " +
+        "log936=$probeRaw936 log65001=$probeRaw65001")
 
     $envCmd = Join-Path $probeDir 'vcvars-env.cmd'
     [IO.File]::WriteAllText($envCmd, (
@@ -444,7 +542,7 @@ try {
         'echo PATH=%PATH%', 'echo INCLUDE=%INCLUDE%'
     ) -join "`r`n", [Text.UTF8Encoding]::new($false))
     $envLog = Join-Path $runDir 'vcvars-env.log'
-    $envResult = Invoke-Tool -FilePath $envCmd -Arguments @() -LogPath $envLog -WaitTimeoutMilliseconds $MutexWaitMilliseconds
+    $envResult = Invoke-Tool -FilePath $envCmd -Arguments @() -LogPath $envLog -WaitTimeoutMilliseconds $MutexWaitMilliseconds -DecodeOutput
     if ($envResult.ExitCode -ne 0) { throw "Failed to read VS x64 developer environment LIB/LIBPATH; see $envLog" }
     $envValues = @{}
     foreach ($line in @([IO.File]::ReadAllText($envLog, [Text.Encoding]::UTF8) -split "`r?`n")) {
@@ -462,14 +560,24 @@ try {
     if ($envValues.ContainsKey('INCLUDE')) { $env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE = $envValues['INCLUDE'] }
     Write-ResultLine -Path $summaryPath -Value "developer_env=OK lib_from_vcvars=True log=$envLog"
 
+    $selectedCodePage = 0
+    $selectedProbeBytes = $null
+    $rulesPrefixBytes = $null
     $depsLog = Join-Path $runDir 'prebuild-deps.txt'
     $depsBefore = Invoke-Tool -FilePath $Ninja -Arguments @('-C', $BuildDir, '-t', 'deps') -LogPath $depsLog -WaitTimeoutMilliseconds $MutexWaitMilliseconds
     if ($depsBefore.ExitCode -ne 0) {
         Write-ResultLine -Path $summaryPath -Value 'old_dependency_preflight=NO_BUILD_GRAPH'
     } else {
+        $rulesPrefixBytes = Get-RulesDepsPrefixBytes -Directory $BuildDir
+        $compatibility = Get-RulesCompatibility -RulesPrefixBytes $rulesPrefixBytes `
+            -Probe936Bytes $probePrefix936 -Probe65001Bytes $probePrefix65001
         $preflight = Assert-OldBadDependencyCache -Directory $BuildDir `
-            -DepsOutput @($depsBefore.Output -split "`r?`n") -ProbedPrefix $prefix -SummaryPath $summaryPath
+            -DepsOutput @($depsBefore.Output -split "`r?`n") -RulesPrefixBytes $rulesPrefixBytes `
+            -Probe936Bytes $probePrefix936 -Probe65001Bytes $probePrefix65001 `
+            -Compatibility $compatibility -SummaryPath $summaryPath
         Write-ResultLine -Path $summaryPath -Value "old_dependency_preflight=$preflight"
+        $selectedCodePage = $compatibility.CodePage
+        $selectedProbeBytes = $compatibility.ProbeBytes
     }
 
     if ($needConfigure) {
@@ -496,7 +604,6 @@ try {
             "-DCMAKE_C_FLAGS_DEBUG=$debugFlags", "-DCMAKE_CXX_FLAGS_DEBUG=$debugFlags",
             "-DCMAKE_C_FLAGS_RELEASE=$releaseFlags", "-DCMAKE_CXX_FLAGS_RELEASE=$releaseFlags",
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>',
-            "-DCMAKE_CL_SHOWINCLUDES_PREFIX=$prefix",
             "-DLEONIDARADIO_VICEHOOK_SDK=$($sdk.Replace('\', '/'))", '-DBUILD_TESTING=ON'
         )
         $cmdQuotedArgs = ($configureArgs | ForEach-Object {
@@ -505,7 +612,8 @@ try {
         [IO.File]::WriteAllText($configureCmd, (
             '@echo off', 'setlocal',
             "call `"$VCVars`" >nul", 'if errorlevel 1 exit /b 1',
-            "$Chcp 65001 >nul",
+            "`"$Chcp`" 65001 >nul",
+            'if errorlevel 1 exit /b 12',
             "`"$CMake`" $cmdQuotedArgs",
             'exit /b %ERRORLEVEL%'
         ) -join "`r`n", [Text.UTF8Encoding]::new($false))
@@ -515,27 +623,76 @@ try {
             throw "CMake configure failed with exit $($configure.ExitCode); see $configureLog"
         }
         Write-ResultLine -Path $summaryPath -Value "configure=OK log=$configureLog"
+        $configureText = [IO.File]::ReadAllText($configureLog, [Text.Encoding]::UTF8)
+        if ($configureText -match 'cannot be safely placed under this directory') {
+            Write-ResultLine -Path $summaryPath -Value "build_path_budget=FAIL max_object_path=250 log=$configureLog"
+            throw "CMake reported object paths that cannot be safely placed under this build directory (Windows MAX_PATH). Use a short BuildDir such as C:\lrfix-probe\build-d; see $configureLog"
+        }
+        $rulesPrefixBytes = Get-RulesDepsPrefixBytes -Directory $BuildDir
+        if (-not (Test-ByteArrayEqual -Left $rulesPrefixBytes -Right $probePrefix65001)) {
+            Write-ResultLine -Path $summaryPath -Value (
+                "fresh_rules_prefix=BYTE_MISMATCH rules_prefix_hex=$(Format-PrefixBytes -Bytes $rulesPrefixBytes) " +
+                "probe65001_hex=$(Format-PrefixBytes -Bytes $probePrefix65001)")
+            throw 'Fresh CMake rules.ninja msvc_deps_prefix bytes do not match the CP65001 MSVC /showIncludes probe.'
+        }
+        $selectedCodePage = 65001
+        $selectedProbeBytes = $probePrefix65001
     } else {
         Write-ResultLine -Path $summaryPath -Value 'configure=REUSED_EXISTING_CACHE'
+        if ($selectedCodePage -eq 0) {
+            $rulesPrefixBytes = Get-RulesDepsPrefixBytes -Directory $BuildDir
+            $compatibility = Get-RulesCompatibility -RulesPrefixBytes $rulesPrefixBytes `
+                -Probe936Bytes $probePrefix936 -Probe65001Bytes $probePrefix65001
+            if ($compatibility.CodePage -eq 0) {
+                Write-ResultLine -Path $summaryPath -Value (
+                    "old_dependency_preflight=BAD_PREFIX rules_prefix_hex=$(Format-PrefixBytes -Bytes $rulesPrefixBytes) " +
+                    "probe936_hex=$(Format-PrefixBytes -Bytes $probePrefix936) probe65001_hex=$(Format-PrefixBytes -Bytes $probePrefix65001)")
+                throw "Existing cache rules.ninja prefix bytes match neither CP936 nor CP65001 MSVC output; use a fresh BuildDir or follow the one-time recovery steps."
+            }
+            $selectedCodePage = $compatibility.CodePage
+            $selectedProbeBytes = $compatibility.ProbeBytes
+        }
     }
     Assert-CacheFlags -CachePath $cachePath -ExpectedConfig $Config -ExpectedNinja $Ninja
+    Write-ResultLine -Path $summaryPath -Value (
+        "prefix_contract=OK codepage=$selectedCodePage " +
+        "probed_prefix=$(Convert-PrefixBytesToText -Bytes $selectedProbeBytes -CodePage $selectedCodePage) " +
+        "probe_hex=$(Format-PrefixBytes -Bytes $selectedProbeBytes)")
 
     $buildLog = Join-Path $runDir 'build.log'
-    $build = Invoke-Tool -FilePath $CMake -Arguments @('--build', $BuildDir, '--config', $Config) -LogPath $buildLog
+    $buildCmd = Join-Path $runDir 'build.cmd'
+    $buildArgs = @('--build', $BuildDir, '--config', $Config)
+    $buildQuotedArgs = ($buildArgs | ForEach-Object {
+        if ($_ -match '[\s&<>|^]') { '"' + $_.Replace('"', '""') + '"' } else { $_ }
+    }) -join ' '
+    [IO.File]::WriteAllText($buildCmd, (
+        '@echo off', 'setlocal',
+        "`"$Chcp`" $selectedCodePage >nul",
+        'if errorlevel 1 exit /b 12',
+        "`"$CMake`" $buildQuotedArgs",
+        'exit /b %ERRORLEVEL%'
+    ) -join "`r`n", [Text.UTF8Encoding]::new($false))
+    $build = Invoke-Tool -FilePath $buildCmd -Arguments @() -LogPath $buildLog `
+        -DecodeCodePage $selectedCodePage -NormalizeLib
     if ($build.ExitCode -ne 0) {
         Write-ResultLine -Path $summaryPath -Value "build=FAIL exit=$($build.ExitCode) log=$buildLog"
         throw "Build failed with exit $($build.ExitCode); see $buildLog"
     }
-    if ($build.Output -match '(?m)^.*注意: 包含文件:') {
+    $selectedPrefixText = Convert-PrefixBytesToText -Bytes $selectedProbeBytes -CodePage $selectedCodePage
+    if ($build.Output -match ('(?m)^' + [regex]::Escape($selectedPrefixText))) {
         Write-ResultLine -Path $summaryPath -Value 'build=FAIL_LEAKED_MSVC_INCLUDE_PREFIX'
         throw 'Build output leaked msvc_deps_prefix lines; Ninja header tracking is broken.'
     }
     Write-ResultLine -Path $summaryPath -Value "build=OK log=$buildLog"
 
     $postDepsLog = Join-Path $runDir 'postbuild-deps.txt'
-    $depsAfter = Invoke-Tool -FilePath $Ninja -Arguments @('-C', $BuildDir, '-t', 'deps') -LogPath $postDepsLog
+    $depsAfter = Invoke-Tool -FilePath $Ninja -Arguments @('-C', $BuildDir, '-t', 'deps') -LogPath $postDepsLog `
+        -DecodeCodePage $selectedCodePage
     if ($depsAfter.ExitCode -ne 0) { throw "ninja -t deps failed after build with exit $($depsAfter.ExitCode); see $postDepsLog" }
-    Assert-RealDepsMapping -DepsOutput @($depsAfter.Output -split "`r?`n") -ProbedPrefix $prefix -SummaryPath $summaryPath
+    $rulesPrefixAfter = Get-RulesDepsPrefixBytes -Directory $BuildDir
+    Assert-RealDepsMapping -DepsOutput @($depsAfter.Output -split "`r?`n") `
+        -RulesPrefixBytes $rulesPrefixAfter -ProbedPrefixBytes $selectedProbeBytes `
+        -SelectedCodePage $selectedCodePage -SummaryPath $summaryPath
 
     $selectionArgs = @('--test-dir', $BuildDir, '--show-only=json-v1')
     if ($CTestRegex -ne '') { $selectionArgs += @('-R', $CTestRegex) }
@@ -605,9 +762,9 @@ try {
         $ctestLog = Join-Path $runDir ("ctest-round$round.log")
         $ctestArgs = @('--test-dir', $BuildDir, '-j', '1', '--output-on-failure')
         if ($CTestRegex -ne '') { $ctestArgs += @('-R', $CTestRegex) }
-        $ctest = Invoke-Tool -FilePath $CTest -Arguments $ctestArgs -LogPath $ctestLog
+        $ctestResult = Invoke-Tool -FilePath $CTest -Arguments $ctestArgs -LogPath $ctestLog
         $counts = Get-CTestCounts -Output ([IO.File]::ReadAllText($ctestLog, [Text.Encoding]::UTF8))
-        $ctestExit = [int]$ctest.ExitCode
+        $ctestExit = [int]$ctestResult.ExitCode
         $totalMismatch = ($counts.Discovered -ne $tests.Count -or $counts.Executed -ne $tests.Count)
         $status = if ($ctestExit -eq 0 -and -not $totalMismatch -and
                       $counts.Passed + $counts.Skipped -eq $counts.Executed -and
