@@ -3327,6 +3327,135 @@ void test_policy_refresh_does_not_block_on_publish_and_stale_refresh_cannot_comm
     expect(runtime->wait_until_stopped(2000), "refresh-gate runtime stops");
 }
 
+void test_same_generation_policy_update_invalidates_old_publish_token() {
+    struct PolicyGate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool block_bilingual = false;
+        bool entered = false;
+        bool release = false;
+        bool old_commit_current = true;
+        bool old_scene_accepted = false;
+        int bilingual_publishes = 0;
+    };
+    auto gate = std::make_shared<PolicyGate>();
+    struct PublishedState {
+        std::mutex mutex;
+        bool rendered_visible = false;
+        std::vector<HudScene> scenes;
+    };
+    auto state = std::make_shared<PublishedState>();
+    TimelineQueryPort query;
+    query.query_at_seconds = [](const std::string& audio_id, double) {
+        QueryResult result;
+        result.cue = SubtitleCue{
+            audio_id, 0.0, 10.0, "Original line", "译 line", "host",
+            "same_generation_c001", 1};
+        return result;
+    };
+    TimelineScenePort port;
+    port.publish_cue = [gate, state](
+                           const SubtitleCue&,
+                           TimelineDisplayPolicy policy,
+                           const HudScene& scene,
+                           HudSceneCommitToken commit) {
+        if (policy.mode == CaptionMode::bilingual) {
+            std::unique_lock gate_lock(gate->mutex);
+            ++gate->bilingual_publishes;
+            if (gate->block_bilingual) {
+                gate->entered = true;
+                gate->changed.notify_all();
+                gate->changed.wait(
+                    gate_lock, [gate]() { return gate->release; });
+            }
+            const bool current = commit.current();
+            gate->old_commit_current = current;
+            if (!current) {
+                return false;
+            }
+            gate->old_scene_accepted = true;
+            std::lock_guard lock(state->mutex);
+            state->rendered_visible = scene.visible;
+            state->scenes.push_back(scene);
+            return true;
+        }
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->rendered_visible = scene.visible;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.publish = [state](const HudScene& scene, HudSceneCommitToken commit) {
+        std::lock_guard lock(state->mutex);
+        if (!commit.current()) return false;
+        state->rendered_visible = scene.visible;
+        state->scenes.push_back(scene);
+        return true;
+    };
+    port.observe = [state]() {
+        std::lock_guard lock(state->mutex);
+        return TimelinePresentationObservation{
+            true, state->rendered_visible, false, false};
+    };
+    std::unique_ptr<TimelineRuntime> runtime;
+    expect(TimelineRuntime::start(
+               ExpectedIdentity{"radio", "policy-rev"},
+               std::move(query), std::move(port), hidden_template(), runtime) ==
+               TimelineStartError::none,
+           "same-generation policy runtime starts");
+    if (!runtime) return;
+    runtime->submit_playback(
+        PlaybackSnapshot{"policy_audio", "policy-rev", 500, true});
+    expect(runtime->wait_until_presented(2000),
+           "same-generation baseline caption presents");
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->block_bilingual = true;
+    }
+    const TimelineDisplayPolicy bilingual{
+        CaptionMode::bilingual, BilingualOrder::translation_first,
+        MissingTranslationPolicy::fallback_original};
+    expect(runtime->set_display_policy(bilingual),
+           "same-generation bilingual policy update returns immediately");
+    {
+        std::unique_lock lock(gate->mutex);
+        expect(gate->changed.wait_for(
+                   lock, std::chrono::seconds(2),
+                   [gate]() { return gate->entered; }),
+               "old bilingual refresh enters the blocked publish callback");
+    }
+    const auto second_update_started = std::chrono::steady_clock::now();
+    const bool second_update_accepted = runtime->set_display_policy(
+        TimelineDisplayPolicy{CaptionMode::original,
+            BilingualOrder::translation_first,
+            MissingTranslationPolicy::fallback_original});
+    const auto second_update_elapsed =
+        std::chrono::steady_clock::now() - second_update_started;
+    expect(second_update_accepted &&
+               second_update_elapsed < std::chrono::milliseconds(150),
+           "second policy update does not block on the stale publish");
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->release = true;
+    }
+    gate->changed.notify_all();
+    expect(wait_for_hud([&]() {
+        const HudScene scene = runtime->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines[0].text == L"Original line";
+    }, 2000), "latest same-generation policy publishes after stale token rejection");
+    {
+        std::lock_guard lock(gate->mutex);
+        expect(!gate->old_commit_current,
+               "same-generation policy update invalidates the old publish token");
+        expect(!gate->old_scene_accepted,
+               "stale same-generation bilingual scene is not accepted");
+    }
+    runtime->request_stop();
+    expect(runtime->wait_until_stopped(2000),
+           "same-generation policy runtime stops");
+}
+
 void test_policy_refresh_scene_rejection_clears_old_caption_and_recovers() {
     struct RejectState {
         std::mutex mutex;
@@ -3781,6 +3910,7 @@ int main() {
     test_display_policy_publishes_raw_cue_through_public_cue_port();
     test_policy_change_while_query_blocked_is_nonblocking_and_latest_policy_wins();
     test_policy_refresh_does_not_block_on_publish_and_stale_refresh_cannot_commit();
+    test_same_generation_policy_update_invalidates_old_publish_token();
     test_policy_refresh_scene_rejection_clears_old_caption_and_recovers();
     test_policy_refresh_clear_rejection_retries_until_port_recovers();
     test_policy_refresh_while_observation_blocked_updates_scene_and_stops();

@@ -18,7 +18,6 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <array>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -52,25 +51,28 @@ std::string effective_subtitle_locale(
 timeline::TimelineDisplayPolicy display_policy_for(
     const settings::SettingsState& state,
     std::string_view subtitle_locale,
-    bool police) {
-    const bool english_default_original =
-        is_english_subtitle_locale(subtitle_locale) &&
-        !state.lyrics_mode_explicit;
-    settings::CaptionMode mode = police
-        ? state.police_caption_mode
-        : (state.bottom_caption_mode == settings::CaptionMode::bilingual
-               ? (english_default_original
-                      ? settings::CaptionMode::original
-                      : state.lyrics_mode)
-               : state.bottom_caption_mode);
-    if (police && english_default_original &&
-        !state.lyrics_mode_explicit) {
-        mode = settings::CaptionMode::translation;
+    timeline::TimelineCaptionChannel channel) {
+    settings::CaptionMode mode = settings::CaptionMode::translation;
+    switch (channel) {
+        case timeline::TimelineCaptionChannel::police:
+            mode = state.police_caption_mode;
+            break;
+        case timeline::TimelineCaptionChannel::lyrics:
+            mode = is_english_subtitle_locale(subtitle_locale) &&
+                       !state.lyrics_mode_explicit
+                ? settings::CaptionMode::original
+                : state.lyrics_mode;
+            break;
+        case timeline::TimelineCaptionChannel::bottom_caption:
+        default:
+            mode = state.bottom_caption_mode;
+            break;
     }
     return timeline::TimelineDisplayPolicy{
         .mode = mode,
         .order = state.bilingual_order,
         .missing = state.missing_translation_policy,
+        .channel = channel,
     };
 }
 
@@ -480,8 +482,8 @@ struct HudPresentationCoordinator::Impl {
     std::uint64_t cached_cue_epoch = 0;
     bool has_cached_cue_commit = false;
     bool last_cue_visible = false;
-    bool cached_cue_police = false;
-    std::array<timeline::TimelineDisplayPolicy, 2> active_policies{};
+    timeline::TimelineCaptionChannel cached_cue_channel =
+        timeline::TimelineCaptionChannel::bottom_caption;
     std::atomic<HANDLE> stop_event{nullptr};
     HMODULE worker_module = nullptr;
     std::atomic<HANDLE> worker_thread{nullptr};
@@ -689,12 +691,9 @@ struct HudPresentationCoordinator::Impl {
                 const hud::HudScene previous_timeline_scene = timeline_scene;
                 const bool previous_visible = last_cue_visible;
                 const auto policy = display_policy_for(
-                    state, effective_subtitle_locale, cached_cue_police);
+                    state, effective_subtitle_locale, cached_cue_channel);
                 const auto formatted =
                     timeline::format_caption(*cached_cue, policy);
-                const auto previous_policy =
-                    active_policies[cached_cue_police ? 1 : 0];
-                active_policies[cached_cue_police ? 1 : 0] = policy;
                 timeline_scene = formatted.visible
                     ? visible_scene(
                           template_scene, formatted.first_line,
@@ -712,7 +711,6 @@ struct HudPresentationCoordinator::Impl {
                 if (!publish_locked(false, state, refresh_commit)) {
                     timeline_scene = previous_timeline_scene;
                     last_cue_visible = previous_visible;
-                    active_policies[cached_cue_police ? 1 : 0] = previous_policy;
                     diagnostics.last_error = "HUD settings port rejected state";
                     return false;
                 }
@@ -758,14 +756,14 @@ struct HudPresentationCoordinator::Impl {
             const std::uint64_t previous_epoch = cached_cue_epoch;
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
-            const bool previous_police = cached_cue_police;
-            const auto previous_policies = active_policies;
+            const auto previous_channel = cached_cue_channel;
             timeline_scene = scene;
             has_timeline_scene = true;
             cached_cue.reset();
             cached_cue_epoch = 0;
             has_cached_cue_commit = false;
-            cached_cue_police = false;
+            cached_cue_channel =
+                timeline::TimelineCaptionChannel::bottom_caption;
             last_cue_visible = scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
@@ -774,8 +772,7 @@ struct HudPresentationCoordinator::Impl {
                 cached_cue_epoch = previous_epoch;
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
-                cached_cue_police = previous_police;
-                active_policies = previous_policies;
+                cached_cue_channel = previous_channel;
                 return false;
             }
             return true;
@@ -809,19 +806,18 @@ struct HudPresentationCoordinator::Impl {
             template_scene.lines.clear();
             template_scene.font_path = font_path;
             template_scene.spacing_percent = settings_state.han_spacing_percent;
-            const bool police = policy == display_policy_for(
-                settings_state, effective_subtitle_locale, true) &&
-                !(policy == display_policy_for(
-                    settings_state, effective_subtitle_locale, false));
-            const auto formatted = timeline::format_caption(cue, policy);
+            const auto channel = policy.channel;
+            const auto effective_policy = display_policy_for(
+                settings_state, effective_subtitle_locale, channel);
+            const auto formatted =
+                timeline::format_caption(cue, effective_policy);
             const hud::HudScene previous_scene = timeline_scene;
             const bool had_timeline_scene = has_timeline_scene;
             const std::optional<resources::SubtitleCue> previous_cue = cached_cue;
             const std::uint64_t previous_epoch = cached_cue_epoch;
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
-            const bool previous_police = cached_cue_police;
-            const auto previous_policies = active_policies;
+            const auto previous_channel = cached_cue_channel;
             timeline_scene = scene.visible && formatted.visible
                 ? visible_scene(
                       template_scene, formatted.first_line,
@@ -831,8 +827,7 @@ struct HudPresentationCoordinator::Impl {
             cached_cue = cue;
             cached_cue_epoch = publish_epoch;
             has_cached_cue_commit = true;
-            cached_cue_police = police;
-            active_policies[police ? 1 : 0] = policy;
+            cached_cue_channel = channel;
             last_cue_visible = timeline_scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
@@ -841,8 +836,7 @@ struct HudPresentationCoordinator::Impl {
                 cached_cue_epoch = previous_epoch;
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
-                cached_cue_police = previous_police;
-                active_policies = previous_policies;
+                cached_cue_channel = previous_channel;
                 return false;
             }
             return true;
@@ -1429,8 +1423,8 @@ bool HudPresentationCoordinator::start(
             impl->cached_cue_epoch = 0;
             impl->has_cached_cue_commit = false;
             impl->last_cue_visible = false;
-            impl->cached_cue_police = false;
-            impl->active_policies = {};
+            impl->cached_cue_channel =
+                timeline::TimelineCaptionChannel::bottom_caption;
             impl->exited = false;
         }
 
@@ -1643,8 +1637,8 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->cached_cue_epoch = 0;
             impl->has_cached_cue_commit = false;
             impl->last_cue_visible = false;
-            impl->cached_cue_police = false;
-            impl->active_policies = {};
+            impl->cached_cue_channel =
+                timeline::TimelineCaptionChannel::bottom_caption;
             impl->exited = false;
         }
 

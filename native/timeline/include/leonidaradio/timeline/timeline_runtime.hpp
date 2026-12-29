@@ -39,18 +39,25 @@ enum class TimelineHiddenReason {
     stopped,
 };
 
+enum class TimelineCaptionChannel : std::uint8_t {
+    bottom_caption = 0,
+    police = 1,
+    lyrics = 2,
+};
+
 struct TimelineDisplayPolicy {
     settings::CaptionMode mode = settings::CaptionMode::translation;
     settings::BilingualOrder order = settings::BilingualOrder::translation_first;
     settings::MissingTranslationPolicy missing =
         settings::MissingTranslationPolicy::fallback_original;
+    TimelineCaptionChannel channel = TimelineCaptionChannel::bottom_caption;
 };
 
 [[nodiscard]] inline bool operator==(
     const TimelineDisplayPolicy& left,
     const TimelineDisplayPolicy& right) noexcept {
     return left.mode == right.mode && left.order == right.order &&
-           left.missing == right.missing;
+           left.missing == right.missing && left.channel == right.channel;
 }
 
 // Pure caption formatting result for one raw timeline cue under a display
