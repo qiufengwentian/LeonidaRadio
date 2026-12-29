@@ -250,7 +250,7 @@ void test_auto_detect_and_manual_priority() {
     CHECK(controller->diagnostics().status_text == L"更改已实时生效");
     CHECK(controller->diagnostics().load_status == LoadStatus::defaults);
     CHECK(read_file(config).find("\"ui_language\": \"zh-TW\"") != std::string::npos);
-    CHECK(read_file(config).find("\"ui_language_mode\": \"manual\"") != std::string::npos);
+    CHECK(read_file(config).find("\"ui_language_mode\": \"auto\"") != std::string::npos);
     CHECK(wait_until(2500, [&]() {
         return visible_settings_window(*controller) &&
             painted_ui_matches(*controller, L"疊加層設定", L"介面語言", L"變更已即時生效") &&
@@ -290,6 +290,7 @@ void test_auto_detect_and_manual_priority() {
         return restarted->state().ui_language == UiLanguage::traditional_chinese;
     }));
     CHECK(read_file(config).find("\"ui_language\": \"zh-TW\"") != std::string::npos);
+    CHECK(read_file(config).find("\"ui_language_mode\": \"auto\"") != std::string::npos);
     CHECK(wait_until(2500, [&]() {
         return visible_settings_window(*restarted) &&
             painted_ui_matches(*restarted, L"疊加層設定", L"介面語言", L"變更已即時生效") &&
@@ -314,7 +315,7 @@ void test_unmatched_and_legacy_config() {
     CHECK(controller->diagnostics().status_text == L"Changes applied live");
     CHECK(controller->diagnostics().load_status == LoadStatus::defaults);
     CHECK(read_file(fallback).find("\"ui_language\": \"en\"") != std::string::npos);
-    CHECK(read_file(fallback).find("\"ui_language_mode\": \"manual\"") != std::string::npos);
+    CHECK(read_file(fallback).find("\"ui_language_mode\": \"auto\"") != std::string::npos);
     CHECK(wait_until(2500, [&]() {
         return visible_settings_window(*controller) &&
             painted_ui_matches(*controller, L"Overlay settings", L"Interface language", L"Changes applied live") &&
@@ -384,6 +385,7 @@ void test_reset_redetects_current_provider_and_ui_click_marks_manual() {
         return controller->state().ui_language == UiLanguage::traditional_chinese &&
             controller->detected_ui_language() == UiLanguage::traditional_chinese;
     }));
+    CHECK(read_file(config).find("\"ui_language_mode\": \"auto\"") != std::string::npos);
 
     *preferred = {L"en-US", L"zh-Hant-HK"};
     CHECK(controller->reset_all());
@@ -392,6 +394,7 @@ void test_reset_redetects_current_provider_and_ui_click_marks_manual() {
             controller->detected_ui_language() == UiLanguage::english;
     }));
     CHECK(read_file(config).find("\"ui_language\": \"en\"") != std::string::npos);
+    CHECK(read_file(config).find("\"ui_language_mode\": \"auto\"") != std::string::npos);
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
     pump_messages(40);
@@ -412,6 +415,7 @@ void test_spacing_only_save_follows_system_change_on_restart() {
     CHECK(wait_until(1500, [&]() {
         return controller->state().han_spacing_percent == -20;
     }));
+    CHECK(read_file(config).find("\"ui_language_mode\": \"auto\"") != std::string::npos);
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
     pump_messages(40);

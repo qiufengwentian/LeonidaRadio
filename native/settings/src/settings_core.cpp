@@ -996,7 +996,6 @@ bool SettingsController::start(
             (control->state_snapshot.ui_language != UiLanguage::simplify_chinese ||
              control->state_snapshot.ui_language_manual)) {
             SettingsState persisted = control->state_snapshot;
-            persisted.ui_language_manual = true;
             (void)save_settings_file(options.config_path, persisted);
         }
 

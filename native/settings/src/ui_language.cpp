@@ -138,35 +138,7 @@ UiLanguage detect_ui_language(
 }
 
 UiLanguage detect_system_ui_language() {
-    std::vector<std::wstring> preferred = windows_preferred_ui_languages();
-    const UiLanguage matched = ui_language_from_preference(preferred);
-    if (matched != UiLanguage::english) {
-        return matched;
-    }
-    if (std::any_of(preferred.begin(), preferred.end(),
-            [](const std::wstring& name) {
-                const std::wstring normalized = lowercase_wide(name);
-                return normalized == L"en" ||
-                    normalized.starts_with(L"en-") ||
-                    normalized.starts_with(L"en_");
-            })) {
-        return UiLanguage::english;
-    }
-    const LANGID language_id = GetUserDefaultUILanguage();
-    wchar_t locale_name[LOCALE_NAME_MAX_LENGTH]{};
-    const int length = LCIDToLocaleName(
-        MAKELCID(language_id, SORT_DEFAULT),
-        locale_name,
-        LOCALE_NAME_MAX_LENGTH,
-        0);
-    if (length > 1) {
-        const UiLanguage default_ui_language = ui_language_from_locale_name(
-            std::wstring_view(locale_name, static_cast<std::size_t>(length - 1)));
-        if (default_ui_language != UiLanguage::english) {
-            return default_ui_language;
-        }
-    }
-    return UiLanguage::english;
+    return ui_language_from_preference(windows_preferred_ui_languages());
 }
 
 }  // namespace leonidaradio::settings::detail
