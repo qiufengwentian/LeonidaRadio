@@ -389,6 +389,112 @@ bool is_inside(const std::filesystem::path& path, const std::filesystem::path& r
     return candidate_part != candidate.end();
 }
 
+bool has_reparse_component(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::filesystem::path current = path.root_path();
+    for (const auto& part : path.relative_path()) {
+        current /= part;
+        const DWORD attributes = GetFileAttributesW(extended_path(current).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                return true;
+            }
+            continue;
+        }
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return true;
+        }
+    }
+    return false;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+bool remove_plain_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const std::wstring wide = extended_path(path).wstring();
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return false;
+    }
+    if (DeleteFileW(wide.c_str()) != FALSE) {
+        return true;
+    }
+    return GetLastError() == ERROR_FILE_NOT_FOUND;
+#else
+    std::error_code error;
+    std::filesystem::remove(extended_path(path), error);
+    return !error;
+#endif
+}
+
+bool remove_empty_directory(const std::filesystem::path& path) {
+    if (has_reparse_component(path)) {
+        return false;
+    }
+    std::error_code error;
+    if (!std::filesystem::exists(extended_path(path), error)) {
+        return !error;
+    }
+    if (error || !std::filesystem::is_directory(extended_path(path), error) || error) {
+        return false;
+    }
+    return std::filesystem::remove(extended_path(path), error) && !error;
+}
+
+std::filesystem::path managed_snapshots_root(
+    const std::filesystem::path& companion_directory) {
+    return companion_directory / "resources" / "languages" / "snapshots";
+}
+
+bool is_managed_snapshot_directory(
+    const std::filesystem::path& directory,
+    const std::filesystem::path& companion_directory) {
+    const std::filesystem::path snapshots_root = managed_snapshots_root(companion_directory);
+    const std::filesystem::path canonical_snapshots = canonical_key(snapshots_root);
+    const std::filesystem::path canonical_directory = canonical_key(directory);
+    if (!is_inside(directory, snapshots_root) || canonical_directory == canonical_snapshots) {
+        return false;
+    }
+    // 实际关联单位是 <snapshots>/<sha256>/<locale>；sha 目录可被多个语言共享。
+    const std::filesystem::path sha_directory = canonical_directory.parent_path();
+    if (sha_directory.parent_path() != canonical_snapshots) {
+        return false;
+    }
+    const std::string sha = sha_directory.filename().string();
+    if (sha.size() != 64) {
+        return false;
+    }
+    for (const char character : sha) {
+        const bool hex = (character >= '0' && character <= '9') ||
+            (character >= 'a' && character <= 'f');
+        if (!hex) {
+            return false;
+        }
+    }
+    if (canonical_directory.filename().empty() ||
+        has_reparse_component(canonical_directory)) {
+        return false;
+    }
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             extended_path(canonical_directory), error)) {
+        if (error) {
+            return false;
+        }
+        if (!entry.is_regular_file(error) || error) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #ifdef _WIN32
 std::wstring fold_windows_path_case(std::wstring_view text) {
     if (text.empty()) {
@@ -671,6 +777,77 @@ struct LanguagePackManager::Impl {
         });
     }
 
+    ManagerError remove_managed(const std::filesystem::path& directory) {
+        return with_latest_state([&] {
+            const auto existing = std::find_if(
+                state.associated_paths.begin(), state.associated_paths.end(),
+                [&](const std::filesystem::path& path) {
+                    return same_path(path, directory);
+                });
+            if (existing == state.associated_paths.end()) {
+                return ManagerError::pack_not_found;
+            }
+            if (!is_managed_snapshot_directory(*existing, companion_directory)) {
+                return ManagerError::association_rejected;
+            }
+            const std::filesystem::path snapshots_root =
+                managed_snapshots_root(companion_directory).lexically_normal();
+            const std::filesystem::path language_directory = canonical_key(*existing);
+            const std::filesystem::path sha_directory = language_directory.parent_path();
+            std::error_code error;
+            bool sqlite_open = false;
+            for (const auto& entry : std::filesystem::directory_iterator(
+                     extended_path(language_directory), error)) {
+                if (error) {
+                    return ManagerError::persistence_failed;
+                }
+                if (!entry.is_regular_file(error) || error) {
+                    return ManagerError::association_rejected;
+                }
+                const std::wstring wide = extended_path(entry.path()).wstring();
+                const HANDLE handle = CreateFileW(
+                    wide.c_str(), 0, 0, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (handle == INVALID_HANDLE_VALUE) {
+                    return ManagerError::persistence_failed;
+                }
+                CloseHandle(handle);
+                sqlite_open = true;
+            }
+            if (!sqlite_open) {
+                return ManagerError::pack_incomplete;
+            }
+            PersistedState candidate = state;
+            candidate.associated_paths.erase(
+                candidate.associated_paths.begin() +
+                static_cast<std::ptrdiff_t>(
+                    existing - state.associated_paths.begin()));
+            if (candidate.selected_path.has_value() &&
+                same_path(*candidate.selected_path, *existing)) {
+                candidate.selected_path.reset();
+            }
+            const ManagerError committed = save_locked(std::move(candidate));
+            if (committed != ManagerError::none) {
+                return committed;
+            }
+            for (const auto& entry : std::filesystem::directory_iterator(
+                     extended_path(language_directory), error)) {
+                if (error) {
+                    return ManagerError::persistence_failed;
+                }
+                if (!remove_plain_file(entry.path())) {
+                    return ManagerError::persistence_failed;
+                }
+            }
+            // 目标 locale 已成功删除；共享 sha 父和 snapshots 根可能仍有其它
+            // 语言或修订，非空是正常状态，不作为失败条件。
+            (void)remove_empty_directory(language_directory);
+            (void)remove_empty_directory(sha_directory);
+            (void)remove_empty_directory(snapshots_root);
+            return ManagerError::none;
+        });
+    }
+
     ManagerError query_at_time_impl(
         const std::string& resource_id,
         const std::string& audio_id,
@@ -749,6 +926,10 @@ ManagerError LanguagePackManager::unassociate_directory(const std::filesystem::p
 
 ManagerError LanguagePackManager::select_pack(const std::filesystem::path& directory) {
     return impl_->select(canonical_key(directory));
+}
+
+ManagerError LanguagePackManager::remove_managed_pack(const std::filesystem::path& directory) {
+    return impl_->remove_managed(canonical_key(directory));
 }
 
 ManagerError LanguagePackManager::query_at_time(

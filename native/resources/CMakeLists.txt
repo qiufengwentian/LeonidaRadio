@@ -84,6 +84,8 @@ if(BUILD_TESTING)
     target_compile_options(leonidaradio_language_pack_manager_tests PRIVATE /utf-8)
     add_test(NAME leonidaradio_language_pack_manager_tests
              COMMAND leonidaradio_language_pack_manager_tests)
+    add_test(NAME leonidaradio_language_pack_manager_tests.remove-managed
+             COMMAND leonidaradio_language_pack_manager_tests remove-managed)
 
     add_executable(leonidaradio_offline_pack_import_tests
         ../../tests/import/offline_pack_import_tests.cpp

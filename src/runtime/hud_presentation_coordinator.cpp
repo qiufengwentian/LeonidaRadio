@@ -4,6 +4,7 @@
 #include "runtime/supported_resource_identity.hpp"
 
 #include "leonidaradio/resources/subtitle_pack.hpp"
+#include "leonidaradio/settings/settings.hpp"
 
 #include <windows.h>
 #include <winnls.h>
@@ -789,6 +790,11 @@ struct HudPresentationCoordinator::Impl {
 
             std::shared_ptr<LanguageResourceService> service;
             try {
+                settings::SettingsState startup_settings;
+                if (load_settings_file(config, startup_settings) !=
+                    settings::LoadStatus::loaded) {
+                    startup_settings = settings::SettingsState{};
+                }
                 LanguageResourceServiceOptions resource_options;
                 resource_options.companion_directory =
                     std::filesystem::path(companion);
@@ -796,6 +802,8 @@ struct HudPresentationCoordinator::Impl {
                     supported_v142_expected_identities();
                 resource_options.preferred_locale =
                     preferred_locale_from_system();
+                resource_options.startup_update_check =
+                    startup_settings.startup_update_check;
                 service = std::make_shared<LanguageResourceService>(
                     std::move(resource_options));
             } catch (...) {

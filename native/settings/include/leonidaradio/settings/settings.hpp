@@ -52,6 +52,7 @@ struct SettingsState {
     CaptionMode lyrics_mode = CaptionMode::bilingual;
     CaptionMode bottom_caption_mode = CaptionMode::translation;
     BilingualOrder bilingual_order = BilingualOrder::translation_first;
+    bool startup_update_check = false;
 };
 
 [[nodiscard]] SettingsState default_settings() noexcept;
@@ -153,6 +154,7 @@ struct SettingsDiagnostics {
     RECT language_card_rect{};
     RECT resource_list_rect{};
     std::array<RECT, 4> resource_action_rects{};
+    RECT startup_update_check_rect{};
     SettingsState state;
     leonidaradio::hud::HudScene hud_scene;
     leonidaradio::hud::OverlayError hud_start_error =
@@ -247,6 +249,7 @@ public:
     [[nodiscard]] bool set_lyrics_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_bottom_caption_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_bilingual_order(BilingualOrder order) noexcept;
+    [[nodiscard]] bool set_startup_update_check(bool enabled) noexcept;
     [[nodiscard]] bool reset_page(SettingsPage page) noexcept;
     [[nodiscard]] bool reset_all() noexcept;
     [[nodiscard]] bool request_resource(const ResourceRequest& request) noexcept;

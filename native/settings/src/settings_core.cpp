@@ -323,6 +323,14 @@ const wchar_t* action_name(ResourceRequestKind kind) noexcept {
             return L"fetch_release_catalog";
         case ResourceRequestKind::download_release:
             return L"download_release";
+        case ResourceRequestKind::check_updates:
+            return L"check_updates";
+        case ResourceRequestKind::update_pack:
+            return L"update_pack";
+        case ResourceRequestKind::reinstall_pack:
+            return L"reinstall_pack";
+        case ResourceRequestKind::remove_pack:
+            return L"remove_pack";
     }
     return L"unknown";
 }
@@ -333,12 +341,17 @@ bool valid_request(const ResourceRequest& request) noexcept {
         case ResourceRequestKind::unlink_external:
         case ResourceRequestKind::fetch_release_catalog:
         case ResourceRequestKind::download_release:
+        case ResourceRequestKind::check_updates:
+        case ResourceRequestKind::update_pack:
+        case ResourceRequestKind::remove_pack:
             return true;
         case ResourceRequestKind::select_directory:
         case ResourceRequestKind::import_archive:
             return !request.request_path.empty();
         case ResourceRequestKind::select_pack:
             return !request.locale.empty();
+        case ResourceRequestKind::reinstall_pack:
+            return !request.request_path.empty();
     }
     return false;
 }
@@ -463,7 +476,9 @@ void resource_worker(ResourceWorkerContext& context) noexcept {
         const std::wstring service_failure = result.task.last_error;
         const bool online_request =
             request.kind == ResourceRequestKind::fetch_release_catalog ||
-            request.kind == ResourceRequestKind::download_release;
+            request.kind == ResourceRequestKind::download_release ||
+            request.kind == ResourceRequestKind::check_updates ||
+            request.kind == ResourceRequestKind::update_pack;
         const bool rejected = online_request && !service_failure.empty();
 
         if (!user_request) {
@@ -1309,6 +1324,18 @@ bool SettingsController::set_bilingual_order(BilingualOrder order) noexcept {
         *control_,
         [order](SettingsState& state) { state.bilingual_order = order; },
         SettingsPage::captions,
+        std::nullopt,
+        true);
+}
+
+bool SettingsController::set_startup_update_check(bool enabled) noexcept {
+    if (control_ == nullptr) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [enabled](SettingsState& state) { state.startup_update_check = enabled; },
+        SettingsPage::resources,
         std::nullopt,
         true);
 }

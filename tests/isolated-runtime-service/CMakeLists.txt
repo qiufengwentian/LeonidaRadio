@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded CACHE STRING "" FORCE)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "" FORCE)
 
 project(leonidaradio_language_resource_service_tests LANGUAGES C CXX)
 
@@ -18,15 +19,12 @@ set(LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT
     CACHE PATH
     "含 .tmp 官方输入的主仓库根；自动识别主根与 .worktrees 布局，也可显式覆盖")
 get_filename_component(REPO_ROOT "${LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT}" ABSOLUTE)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set(CMAKE_C_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
-set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Ob0 /Od /RTC1")
-set(CMAKE_C_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
-set(CMAKE_CXX_FLAGS_RELEASE "/Z7 /O2 /Ob2 /DNDEBUG")
-if(MSVC)
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /Z7")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Z7")
-endif()
+set(CMAKE_C_FLAGS_DEBUG "/Ob0 /Od /RTC1")
+set(CMAKE_CXX_FLAGS_DEBUG "/Ob0 /Od /RTC1")
+set(CMAKE_C_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG")
+set(CMAKE_C_FLAGS_RELWITHDEBINFO "/O2 /Ob1 /DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Ob1 /DNDEBUG")
 set(LEONIDARADIO_RESOURCES_INCLUDE "${SERVICE_WORKTREE_ROOT}/native/resources/include")
 set(LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_ROOT
     "${CMAKE_CURRENT_BINARY_DIR}/service-output"
@@ -97,5 +95,13 @@ endif()
 enable_testing()
 add_test(NAME leonidaradio_language_resource_service_tests
          COMMAND leonidaradio_language_resource_service_tests)
+set(_runtime_service_test_env
+    "LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT=${REPO_ROOT};LEONIDARADIO_RUNTIME_SERVICE_WORKTREE_ROOT=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_DIR=${LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_ROOT}")
 set_tests_properties(leonidaradio_language_resource_service_tests PROPERTIES
-    ENVIRONMENT "LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT=${REPO_ROOT};LEONIDARADIO_RUNTIME_SERVICE_WORKTREE_ROOT=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_DIR=${LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_ROOT}")
+    ENVIRONMENT "${_runtime_service_test_env}")
+foreach(_scenario IN ITEMS i16-check i16-update i16-interrupt i16-reject i16-remove)
+    add_test(NAME "leonidaradio_language_resource_service_tests.${_scenario}"
+             COMMAND leonidaradio_language_resource_service_tests "${_scenario}")
+    set_tests_properties("leonidaradio_language_resource_service_tests.${_scenario}" PROPERTIES
+        ENVIRONMENT "${_runtime_service_test_env}")
+endforeach()

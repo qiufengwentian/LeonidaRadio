@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -347,6 +348,16 @@ std::map<std::string, ExpectedIdentity> fixture_expected() {
         {"radio", ExpectedIdentity{"radio", "demo-audio-rev-v1"}},
         {"music", ExpectedIdentity{"music", "demo-audio-rev-v1"}},
     };
+}
+
+// 资源快照里当前被选中的语言包；没有选中项时返回空指针。
+const ResourcePackSnapshot* selected_pack(const ResourceSnapshot& view) {
+    for (const auto& pack : view.packs) {
+        if (pack.selected) {
+            return &pack;
+        }
+    }
+    return nullptr;
 }
 
 std::filesystem::path v142_external_directory() {
@@ -1704,6 +1715,459 @@ void test_online_release_source_end_to_end() {
               "Estás escuchando el turno nocturno.");
 }
 
+// #16 手动/启动检查：默认启动不联网、不后台下载；显式 check_updates 只取
+// 官方发行索引；持久化 startup_update_check 后重启也只取索引。
+void test_issue16_update_check_only() {
+    LocalReleaseServer server;
+    CHECK(server.port() > 0);
+    const std::filesystem::path external = fixture_directory("i16-check-external");
+    ControlledRelease release = make_controlled_release("i16-check", external);
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    release.bundle_prefix = base + "/" + release.release_tag + "/";
+    release.index_url = base + release.index_path;
+    release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
+    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+
+    const auto options = [&]() {
+        LanguageResourceServiceOptions value;
+        value.companion_directory = release.companion;
+        value.expected_by_resource = fixture_expected();
+        value.preferred_locale = "es-419";
+        value.release_source.index_url = release.index_url;
+        value.release_source.repository = release.repository;
+        value.release_source.release_tag = release.release_tag;
+        value.release_source.bundle_url_prefix = release.bundle_prefix;
+        return value;
+    };
+
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        CHECK(server.request_count(release.index_path) == 0);
+        CHECK(server.request_count(release.bundle_path) == 0);
+        CHECK(!port.snapshot().download.running);
+
+        // 手动检查更新只取索引，不下载 ZIP。
+        port.submit({ResourceRequestKind::check_updates, L"", ""});
+        CHECK(wait_until(10000, [&]() {
+            return !port.snapshot().download.running &&
+                   !port.snapshot().release_packs.empty();
+        }));
+        CHECK(server.request_count(release.index_path) == 1);
+        CHECK(server.request_count(release.bundle_path) == 0);
+        CHECK(port.snapshot().download.stage == ResourceDownloadStage::idle);
+        CHECK(port.snapshot().packs.empty());
+    }
+
+    {
+        LanguageResourceServiceOptions enabled = options();
+        enabled.startup_update_check = true;
+        LanguageResourceService service(enabled);
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return !port.snapshot().release_packs.empty();
+        }));
+        CHECK(server.request_count(release.index_path) == 2);
+        CHECK(server.request_count(release.bundle_path) == 0);
+        CHECK(!port.snapshot().download.running);
+        CHECK(port.snapshot().packs.empty());
+    }
+}
+
+// #16 手动更新：新发行包下载、校验、关联并启用；重启后新 revision 可查询。
+void test_issue16_update_pack_survives_restart() {
+    LocalReleaseServer server;
+    CHECK(server.port() > 0);
+    const std::filesystem::path external = fixture_directory("i16-update-external");
+    ControlledRelease release = make_controlled_release("i16-update", external);
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    release.bundle_prefix = base + "/" + release.release_tag + "/";
+    release.index_url = base + release.index_path;
+    release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
+    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+
+    const auto options = [&]() {
+        LanguageResourceServiceOptions value;
+        value.companion_directory = release.companion;
+        value.expected_by_resource = fixture_expected();
+        value.preferred_locale = "es-419";
+        value.release_source.index_url = release.index_url;
+        value.release_source.repository = release.repository;
+        value.release_source.release_tag = release.release_tag;
+        value.release_source.bundle_url_prefix = release.bundle_prefix;
+        return value;
+    };
+
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
+        CHECK(wait_until(30000, [&]() {
+            const ResourceSnapshot view = port.snapshot();
+            return !view.download.running &&
+                   view.download.stage != ResourceDownloadStage::idle;
+        }));
+        CHECK(port.snapshot().download.stage == ResourceDownloadStage::succeeded);
+        CHECK(server.request_count(release.bundle_path) == 1);
+        CHECK(port.snapshot().packs.size() == 1);
+    }
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        CHECK(port.snapshot().packs.size() == 1);
+        CHECK(port.snapshot().selected_locale.has_value() &&
+              *port.snapshot().selected_locale == "es-419");
+        leonidaradio::resources::QueryResult query;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  query) == ManagerError::none);
+        CHECK(query.ok() &&
+              query.cue->translated_text ==
+                  "Estás escuchando el turno nocturno.");
+    }
+}
+
+// #16 下载中途中断与持久切换前中断：下载阶段用真实进度停止，切换阶段
+// 用公开的 before_release_commit 边界停在【已验证安装快照、尚未持久切换】
+// 上；两次中断后重建服务，旧 path、audio_revision 与 cue 仍可查。
+void test_issue16_real_interruption_restart_keeps_old_revision() {
+    LocalReleaseServer server;
+    CHECK(server.port() > 0);
+    server.set_chunk_delay(std::chrono::milliseconds(50));
+    const std::filesystem::path external = fixture_directory("i16-interrupt-external");
+    const std::filesystem::path good_external =
+        fixture_directory("i16-interrupt-good-external");
+    ControlledRelease release = make_controlled_release("i16-interrupt", external);
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    release.bundle_prefix = base + "/" + release.release_tag + "/";
+    release.index_url = base + release.index_path;
+    release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
+    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+
+    const auto options = [&]() {
+        LanguageResourceServiceOptions value;
+        value.companion_directory = release.companion;
+        value.expected_by_resource = fixture_expected();
+        value.preferred_locale = "es-419";
+        value.release_source.index_url = release.index_url;
+        value.release_source.repository = release.repository;
+        value.release_source.release_tag = release.release_tag;
+        value.release_source.bundle_url_prefix = release.bundle_prefix;
+        return value;
+    };
+
+    std::wstring old_path;
+    std::string old_version;
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        port.submit({ResourceRequestKind::select_directory,
+                     good_external.wstring(), "es-419"});
+        CHECK(port.snapshot().packs.size() == 1);
+        const ResourceSnapshot baseline = port.snapshot();
+        const ResourcePackSnapshot* selected = selected_pack(baseline);
+        CHECK(selected != nullptr);
+        if (selected != nullptr) {
+            old_path = selected->path;
+            old_version = selected->version;
+        }
+        // 第一中断：真实在途下载期间（received>0 且 <expected）停止。
+        port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
+        CHECK(wait_until(30000, [&]() {
+            const ResourceSnapshot view = port.snapshot();
+            return view.download.running &&
+                   view.download.stage == ResourceDownloadStage::downloading_pack &&
+                   view.download.received_bytes > 0 &&
+                   view.download.received_bytes < view.download.expected_bytes;
+        }));
+        service.request_stop();
+        CHECK(wait_until(30000, [&]() {
+            const ResourceSnapshot view = port.snapshot();
+            return !view.download.running &&
+                   view.download.stage == ResourceDownloadStage::failed;
+        }));
+        CHECK(port.snapshot().download.failure_reason == L"下载已取消。");
+        const ResourceSnapshot view = port.snapshot();
+        const ResourcePackSnapshot* kept_pack = selected_pack(view);
+        CHECK(kept_pack != nullptr);
+        CHECK(kept_pack != nullptr && kept_pack->path == old_path);
+        CHECK(kept_pack != nullptr && kept_pack->version == old_version);
+    }
+
+    // 第二中断在新服务实例中执行：整包已校验并装入受管快照，持久切换
+    // 尚未开始。公开的 before_release_commit 边界在这里停住提交，此刻
+    // request_stop 使关联/选择的 CAS 不能进入 committing。
+    {
+        std::mutex gate_mutex;
+        std::condition_variable gate_signal;
+        bool gate_reached = false;
+        bool gate_released = false;
+        LanguageResourceServiceOptions gated = options();
+        gated.before_release_commit = [&]() {
+            std::unique_lock lock(gate_mutex);
+            gate_reached = true;
+            gate_signal.notify_all();
+            gate_signal.wait(lock, [&]() { return gate_released; });
+        };
+        LanguageResourceService service(gated);
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
+        // 等到提交边界被停住：此时整包已经过校验并装入受管快照。
+        CHECK(wait_until(30000, [&]() {
+            std::lock_guard lock(gate_mutex);
+            return gate_reached;
+        }));
+        service.request_stop();
+        {
+            std::lock_guard lock(gate_mutex);
+            gate_released = true;
+        }
+        gate_signal.notify_all();
+        CHECK(wait_until(30000, [&]() {
+            const ResourceSnapshot view = port.snapshot();
+            return !view.download.running &&
+                   view.download.failure_reason == L"下载已取消。";
+        }));
+        // 旧关联与旧选择保持：已装入受管根的新包没有接管当前选择。
+        const ResourceSnapshot view = port.snapshot();
+        const ResourcePackSnapshot* kept_pack = selected_pack(view);
+        CHECK(kept_pack != nullptr);
+        CHECK(kept_pack != nullptr && kept_pack->path == old_path);
+        CHECK(kept_pack != nullptr && kept_pack->version == old_version);
+    }
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        // 重启后旧库仍是当前选择：受管快照没有抢走旧外部包的选中状态。
+        const ResourceSnapshot view = port.snapshot();
+        const ResourcePackSnapshot* kept_pack = selected_pack(view);
+        CHECK(kept_pack != nullptr);
+        CHECK(kept_pack != nullptr && kept_pack->path == old_path);
+        CHECK(kept_pack != nullptr && kept_pack->version == old_version);
+        CHECK(kept_pack != nullptr && kept_pack->external_readonly);
+        // 重启后受管快照被发现并关联：整包确实经过校验并安装过，但选择
+        // 仍落在旧外部包上，切换没有发生。
+        bool managed_snapshot_associated = false;
+        for (const auto& pack : view.packs) {
+            if (!pack.external_readonly) {
+                managed_snapshot_associated = true;
+            }
+        }
+        CHECK(managed_snapshot_associated);
+        CHECK(port.snapshot().selected_locale.has_value() &&
+              *port.snapshot().selected_locale == "es-419");
+        leonidaradio::resources::QueryResult retained;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  retained) == ManagerError::none);
+        CHECK(retained.ok() &&
+              retained.cue->audio_id == "fictional_demo_radio_01" &&
+              retained.cue->translated_text ==
+                  "Estás escuchando el turno nocturno.");
+    }
+}
+
+// #16 校验拒绝准确命名：损坏包 SHA-256 失败与合法 ZIP 的字幕版本不符，
+// 均不得替换旧持久选择；这是校验失败，不冒充下载/切换中断。
+void test_issue16_corrupt_and_version_rejection_keeps_old_revision() {
+    LocalReleaseServer server;
+    CHECK(server.port() > 0);
+    const std::filesystem::path external = fixture_directory("i16-reject-external");
+    const std::filesystem::path good_external =
+        fixture_directory("i16-reject-good-external");
+    ControlledRelease release = make_controlled_release("i16-reject", external);
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    release.bundle_prefix = base + "/" + release.release_tag + "/";
+    release.index_url = base + release.index_path;
+    release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
+    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    write_file(
+        external / "pack.json",
+        "{\"schema_version\":1,\"locale\":\"es-419\",\"native_name\":\"Espa" "\xC3\xB1" "ol\","
+        "\"pack_tier\":\"approved\",\"subtitle_revision\":\"1.4.1\","
+        "\"updated_at\":\"2026-12-27T00:00:00Z\"}\n");
+    release.zip_path = make_zip_from_directory(
+        external, release.zip_path.parent_path() / "pack.rev141.zip");
+    release.zip_bytes = static_cast<std::uint64_t>(
+        std::filesystem::file_size(release.zip_path));
+    release.zip_sha256 = sha256_file_hex(release.zip_path);
+    release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
+    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+
+    LanguageResourceServiceOptions options;
+    options.companion_directory = release.companion;
+    options.expected_by_resource = fixture_expected();
+    options.preferred_locale = "es-419";
+    options.release_source.index_url = release.index_url;
+    options.release_source.repository = release.repository;
+    options.release_source.release_tag = release.release_tag;
+    options.release_source.bundle_url_prefix = release.bundle_prefix;
+
+    std::wstring old_path;
+    {
+        LanguageResourceService service(options);
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        port.submit({ResourceRequestKind::select_directory,
+                     good_external.wstring(), "es-419"});
+        CHECK(port.snapshot().packs.size() == 1);
+        if (!port.snapshot().packs.empty()) {
+            old_path = port.snapshot().packs.front().path;
+        }
+        server.publish(release.bundle_path,
+                       ReleaseBody{std::string(1024, 'X'), true});
+        port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
+        CHECK(wait_until(30000, [&]() {
+            const ResourceSnapshot view = port.snapshot();
+            return !view.download.running &&
+                   view.download.stage == ResourceDownloadStage::failed &&
+                   view.download.failure_reason == L"语言包大小校验失败。";
+        }));
+        CHECK(port.snapshot().packs.size() == 1);
+        CHECK(port.snapshot().packs.front().path == old_path);
+
+        server.publish(release.bundle_path,
+                       ReleaseBody{read_file(release.zip_path), true});
+        port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
+        CHECK(wait_until(30000, [&]() {
+            return !port.snapshot().download.running &&
+                   port.snapshot().download.failure_reason == L"字幕版本不兼容。";
+        }));
+        CHECK(port.snapshot().packs.size() == 1);
+        CHECK(port.snapshot().packs.front().path == old_path);
+    }
+    {
+        LanguageResourceService service(options);
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        CHECK(port.snapshot().packs.size() == 1);
+        CHECK(port.snapshot().packs.front().path == old_path);
+        leonidaradio::resources::QueryResult retained;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  retained) == ManagerError::none);
+        CHECK(retained.ok());
+    }
+}
+
+// #16 重装与移除：ZIP 重装后重启仍可查；外部包只读解除关联；受管包移除后
+// 重启不可查，且共享 snapshots 父目录中的其它修订不受影响。
+void test_issue16_reinstall_and_remove() {
+    LocalReleaseServer server;
+    CHECK(server.port() > 0);
+    const std::filesystem::path external = fixture_directory("i16-remove-external");
+    ControlledRelease release = make_controlled_release("i16-remove", external);
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    release.bundle_prefix = base + "/" + release.release_tag + "/";
+    release.index_url = base + release.index_path;
+    release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
+    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+
+    const auto options = [&]() {
+        LanguageResourceServiceOptions value;
+        value.companion_directory = release.companion;
+        value.expected_by_resource = fixture_expected();
+        value.preferred_locale = "es-419";
+        value.release_source.index_url = release.index_url;
+        value.release_source.repository = release.repository;
+        value.release_source.release_tag = release.release_tag;
+        value.release_source.bundle_url_prefix = release.bundle_prefix;
+        return value;
+    };
+
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
+        CHECK(wait_until(30000, [&]() {
+            const ResourceSnapshot view = port.snapshot();
+            return !view.download.running &&
+                   view.download.stage == ResourceDownloadStage::succeeded;
+        }));
+        port.submit({ResourceRequestKind::reinstall_pack,
+                     release.zip_path.wstring(), ""});
+        CHECK(wait_until(10000, [&]() {
+            return !port.snapshot().task.running &&
+                   port.snapshot().status_message == L"已重装并切换语言包";
+        }));
+        CHECK(port.snapshot().packs.size() == 1);
+    }
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        CHECK(port.snapshot().packs.size() == 1);
+        leonidaradio::resources::QueryResult reinstalled;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  reinstalled) == ManagerError::none);
+        CHECK(reinstalled.ok());
+
+        std::wstring managed_path;
+        if (port.snapshot().packs.size() == 1) {
+            managed_path = port.snapshot().packs.front().path;
+        }
+        port.submit({ResourceRequestKind::remove_pack, managed_path, ""});
+        CHECK(wait_until(10000, [&]() {
+            return !port.snapshot().task.running &&
+                   port.snapshot().status_message == L"已移除受管理语言包";
+        }));
+        CHECK(port.snapshot().packs.empty());
+
+        // 外部包只读解除关联：remove_pack 明确拒绝，unlink_external 不改字节。
+        port.submit({ResourceRequestKind::select_directory,
+                     external.wstring(), "es-419"});
+        CHECK(port.snapshot().packs.size() == 1);
+        const std::string before = read_file(external / "pack.json");
+        std::wstring external_path;
+        if (port.snapshot().packs.size() == 1) {
+            external_path = port.snapshot().packs.front().path;
+        }
+        port.submit({ResourceRequestKind::remove_pack, external_path, ""});
+        CHECK(wait_until(10000, [&]() {
+            return !port.snapshot().task.running &&
+                   port.snapshot().task.last_error ==
+                       L"该包位于外部目录，仅支持解除关联。";
+        }));
+        port.submit({ResourceRequestKind::unlink_external,
+                     external_path, ""});
+        CHECK(wait_until(10000, [&]() {
+            return !port.snapshot().task.running &&
+                   port.snapshot().packs.empty();
+        }));
+        CHECK(read_file(external / "pack.json") == before);
+    }
+    {
+        LanguageResourceService service(options());
+        ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+        CHECK(wait_until(10000, [&]() {
+            return port.snapshot().discovery_completed;
+        }));
+        CHECK(port.snapshot().packs.empty());
+        CHECK(!port.snapshot().selected_locale.has_value());
+    }
+}
+
 // 失败同入口重试：同一个 download_release 请求先失败，失败可见且不破坏
 // 既有选择；再次提交同一请求成功并启用。
 void test_online_release_retry_after_failure() {
@@ -1956,39 +2420,24 @@ void test_online_stop_during_inflight_download() {
         CHECK(wait_until(10000, [&]() {
             return !port.snapshot().release_packs.empty();
         }));
-        const ULONGLONG catalog_done = GetTickCount64();
         port.submit({ResourceRequestKind::download_release, L"", "es-419"});
         // 先确认下载真的在途：已经收到中间字节但尚未结束。
         CHECK(wait_until(30000, [&]() {
             const ResourceSnapshot view = port.snapshot();
             return view.download.running && view.download.received_bytes > 0;
         }));
-        const ULONGLONG inflight_reached = GetTickCount64();
-        std::fprintf(stderr,
-                     "DIAG stop catalog_ms=%llu inflight_ms=%llu received=%llu\n",
-                     static_cast<unsigned long long>(catalog_done - started_at),
-                     static_cast<unsigned long long>(inflight_reached - catalog_done),
-                     static_cast<unsigned long long>(
-                         port.snapshot().download.received_bytes));
-
         service.request_stop();
         // 停止后在途请求必须在既有约 30 秒界限内收尾。
         CHECK(wait_until(30000, [&]() {
             return !port.snapshot().download.running;
         }));
-        const ULONGLONG stopped_at = GetTickCount64();
         const ResourceSnapshot stopped = port.snapshot();
-        std::fwprintf(stderr,
-                      L"DIAG stop settle_ms=%llu reason=%ls\n",
-                      static_cast<unsigned long long>(stopped_at - inflight_reached),
-                      stopped.download.failure_reason.c_str());
         CHECK(stopped.download.stage == ResourceDownloadStage::failed);
         // 停止必须落在取消上：失败原因是固定的取消文案，既有选择不受影响。
         CHECK(stopped.download.failure_reason == L"下载已取消。");
     }
     // 端口与服务在这里析构：必须等到在途线程收尾，不能挂住。
-    const ULONGLONG elapsed_ms = GetTickCount64() - started_at;
-    CHECK(elapsed_ms < 30000);
+    CHECK(GetTickCount64() - started_at < 30000);
     const int wakes_after_destroy = wake_count.load();
     Sleep(300);
     CHECK(wake_count.load() == wakes_after_destroy);
@@ -2253,6 +2702,26 @@ void test_online_stop_race_before_persistent_commit() {
 int main(int argc, char** argv) {
     if (argc > 1) {
         const std::string scenario = argv[1];
+        if (scenario == "i16-check") {
+            test_issue16_update_check_only();
+            return failures != 0 ? 1 : 0;
+        }
+        if (scenario == "i16-update") {
+            test_issue16_update_pack_survives_restart();
+            return failures != 0 ? 1 : 0;
+        }
+        if (scenario == "i16-interrupt") {
+            test_issue16_real_interruption_restart_keeps_old_revision();
+            return failures != 0 ? 1 : 0;
+        }
+        if (scenario == "i16-reject") {
+            test_issue16_corrupt_and_version_rejection_keeps_old_revision();
+            return failures != 0 ? 1 : 0;
+        }
+        if (scenario == "i16-remove") {
+            test_issue16_reinstall_and_remove();
+            return failures != 0 ? 1 : 0;
+        }
         if (scenario == "first-slice") {
             test_first_slice_create_port_and_snapshot();
         } else if (scenario == "directory") {
@@ -2322,6 +2791,11 @@ int main(int argc, char** argv) {
         test_online_stop_during_inflight_download();
         test_online_stop_race_before_release_job_start();
         test_online_stop_race_before_persistent_commit();
+        test_issue16_update_check_only();
+        test_issue16_update_pack_survives_restart();
+        test_issue16_real_interruption_restart_keeps_old_revision();
+        test_issue16_corrupt_and_version_rejection_keeps_old_revision();
+        test_issue16_reinstall_and_remove();
         if (!run_official_v142) {
             std::cout << "PASS language_resource_service_tests "
                          "(official-v142 skipped: opt-in env not set)\n";

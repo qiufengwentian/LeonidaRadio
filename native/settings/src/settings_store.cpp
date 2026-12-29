@@ -24,6 +24,8 @@ constexpr std::string_view kModeOriginal = "original";
 constexpr std::string_view kModeTranslation = "translation";
 constexpr std::string_view kOrderTranslationFirst = "translation_first";
 constexpr std::string_view kOrderOriginalFirst = "original_first";
+constexpr std::string_view kStartupCheckTrue = "true";
+constexpr std::string_view kStartupCheckFalse = "false";
 
 std::string_view tag(UiLanguage value) noexcept {
     switch (value) {
@@ -105,7 +107,9 @@ std::string serialize(const SettingsState& state) {
     text += "  \"han_spacing_percent\": " + std::to_string(state.han_spacing_percent) + ",\n";
     text += "  \"lyrics_mode\": \"" + std::string(tag(state.lyrics_mode)) + "\",\n";
     text += "  \"bottom_caption_mode\": \"" + std::string(tag(state.bottom_caption_mode)) + "\",\n";
-    text += "  \"bilingual_order\": \"" + std::string(tag(state.bilingual_order)) + "\"\n";
+    text += "  \"bilingual_order\": \"" + std::string(tag(state.bilingual_order)) + "\",\n";
+    text += "  \"startup_update_check\": " +
+        std::string(state.startup_update_check ? kStartupCheckTrue : kStartupCheckFalse) + "\n";
     text += "}\n";
     return text;
 }
@@ -139,6 +143,20 @@ public:
                     return false;
                 }
                 if (!assign_string(key, value, raw)) {
+                    return false;
+                }
+            } else if (key == "startup_update_check") {
+                if (input_.substr(position_, 4) == "true") {
+                    position_ += 4;
+                    if (!assign_bool(key, true, raw)) {
+                        return false;
+                    }
+                } else if (input_.substr(position_, 5) == "false") {
+                    position_ += 5;
+                    if (!assign_bool(key, false, raw)) {
+                        return false;
+                    }
+                } else {
                     return false;
                 }
             } else {
@@ -261,6 +279,16 @@ private:
             if (parse_bilingual_order(value, parsed)) {
                 raw.bilingual_order = parsed;
             }
+        }
+        return true;
+    }
+
+    bool assign_bool(
+        const std::string& key,
+        bool value,
+        SettingsState& raw) noexcept {
+        if (key == "startup_update_check") {
+            raw.startup_update_check = value;
         }
         return true;
     }

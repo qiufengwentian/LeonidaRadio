@@ -79,6 +79,38 @@ std::map<std::string, ExpectedIdentity> valid_expected() {
     };
 }
 
+// 受管快照的生产布局固定为 <snapshots>/<sha256>/<locale>，这一层已经很深。
+// 测试夹具用短目录名并显式检查文件系统错误：路径过长时直接报告失败，
+// 不让未捕获异常把进程停在 WER 弹窗上。
+constexpr std::string_view kFixtureSha256 =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+bool create_fixture_directory(const std::filesystem::path& directory) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) {
+        std::cerr << "FAIL: cannot create fixture directory "
+                  << directory.string() << ": " << error.message() << '\n';
+        ++failures;
+        return false;
+    }
+    return true;
+}
+
+bool copy_fixture_file(const std::filesystem::path& from,
+                        const std::filesystem::path& to) {
+    std::error_code error;
+    std::filesystem::copy_file(
+        from, to, std::filesystem::copy_options::overwrite_existing, error);
+    if (error) {
+        std::cerr << "FAIL: cannot copy fixture file " << from.string()
+                  << " -> " << to.string() << ": " << error.message() << '\n';
+        ++failures;
+        return false;
+    }
+    return true;
+}
+
 class ScopedCurrentPath {
 public:
     explicit ScopedCurrentPath(const std::filesystem::path& directory)
@@ -288,6 +320,131 @@ void test_unassociate_external_directory_only_writes_companion_state() {
     expect(read_file(external / "radio.sqlite") == radio_before &&
                read_file(external / "pack.json") == manifest_before,
            "unassociation leaves external files byte-for-byte unchanged");
+}
+
+void test_remove_managed_pack_clears_persistent_association_and_files() {
+    const std::filesystem::path companion = test_output() / "rm";
+    const std::filesystem::path external = test_output() / "rx";
+    std::filesystem::remove_all(companion);
+    std::filesystem::remove_all(external);
+    if (!create_fixture_directory(companion)) {
+        return;
+    }
+    prepare_external_directory(external);
+    const std::string radio_before = read_file(external / "radio.sqlite");
+    const std::string manifest_before = read_file(external / "pack.json");
+
+    const std::filesystem::path snapshot_hash =
+        companion / "resources" / "languages" / "snapshots" /
+        std::string(kFixtureSha256);
+    const std::filesystem::path managed = snapshot_hash / "es-419";
+    if (!create_fixture_directory(managed)) {
+        return;
+    }
+    for (const auto& name : {"radio.sqlite", "music.sqlite", "pack.json"}) {
+        if (!copy_fixture_file(external / name, managed / name)) {
+            return;
+        }
+    }
+
+    LanguagePackManager manager(companion, valid_expected());
+    const ManagerError associated = manager.associate_directory(managed);
+    const ManagerError selected = manager.select_pack(managed);
+    expect(associated == ManagerError::none,
+           "managed snapshot is associated and selected through persistent state");
+    expect(selected == ManagerError::none,
+           "managed snapshot is selected through persistent state");
+    if (associated != ManagerError::none || selected != ManagerError::none) {
+        std::cerr << "associate=" << static_cast<int>(associated)
+                  << " select=" << static_cast<int>(selected) << '\n';
+        return;
+    }
+    const ManagerError external_removal = manager.remove_managed_pack(external);
+    expect(external_removal == ManagerError::pack_not_found ||
+               external_removal == ManagerError::association_rejected,
+           "remove_managed_pack refuses an unassociated external directory");
+    const ManagerError managed_removal = manager.remove_managed_pack(managed);
+    expect(managed_removal == ManagerError::none,
+           "managed snapshot is removed");
+    if (managed_removal != ManagerError::none) {
+        std::cerr << "managed_removal error=" << static_cast<int>(managed_removal)
+                  << '\n';
+    }
+    expect(!std::filesystem::exists(managed) && !std::filesystem::exists(snapshot_hash),
+           "managed snapshot files are removed");
+    expect(read_file(external / "radio.sqlite") == radio_before &&
+               read_file(external / "pack.json") == manifest_before,
+           "external library remains byte-for-byte unchanged");
+    LanguagePackManager restarted(companion, valid_expected());
+    expect(restarted.snapshot().packs.empty() &&
+               !restarted.snapshot().selected_path.has_value(),
+           "restart sees no association or selection after managed removal");
+    QueryResult result;
+    expect(restarted.query_by_cue_id(
+               "radio", "fictional_demo_radio_01", "demo_radio_01_c001", result) ==
+               ManagerError::pack_not_found,
+           "removed managed pack is no longer queryable after restart");
+}
+
+void test_remove_one_managed_locale_keeps_coexisting_snapshots() {
+    const auto same_path_for_test = [](const std::filesystem::path& left,
+                                        const std::filesystem::path& right) {
+        std::error_code error;
+        const auto canonical_left = std::filesystem::weakly_canonical(left, error);
+        if (error) return left == right;
+        const auto canonical_right = std::filesystem::weakly_canonical(right, error);
+        return !error && canonical_left == canonical_right;
+    };
+    const std::filesystem::path companion = test_output() / "rm1";
+    const std::filesystem::path external = test_output() / "rx1";
+    std::filesystem::remove_all(companion);
+    std::filesystem::remove_all(external);
+    if (!create_fixture_directory(companion)) {
+        return;
+    }
+    prepare_external_directory(external);
+
+    const std::filesystem::path snapshots =
+        companion / "resources" / "languages" / "snapshots";
+    const std::filesystem::path shared_sha =
+        snapshots / std::string(kFixtureSha256);
+    const std::filesystem::path other_sha =
+        snapshots / "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const std::filesystem::path target = shared_sha / "es-419";
+    const std::filesystem::path sibling_locale = shared_sha / "zh-Hans";
+    const std::filesystem::path other_pack = other_sha / "zh-Hans";
+    for (const auto& directory : {target, sibling_locale, other_pack}) {
+        if (!create_fixture_directory(directory)) {
+            return;
+        }
+        for (const auto& name : {"radio.sqlite", "music.sqlite", "pack.json"}) {
+            if (!copy_fixture_file(external / name, directory / name)) {
+                return;
+            }
+        }
+    }
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(target) == ManagerError::none &&
+               manager.associate_directory(sibling_locale) == ManagerError::none &&
+               manager.associate_directory(other_pack) == ManagerError::none &&
+               manager.select_pack(target) == ManagerError::none,
+           "coexisting managed locales and revision snapshots are associated");
+    expect(manager.remove_managed_pack(target) == ManagerError::none,
+           "removing one managed locale does not fail on shared parent directories");
+    expect(!std::filesystem::exists(target) &&
+               std::filesystem::exists(sibling_locale) &&
+               std::filesystem::exists(other_pack),
+           "only the requested managed locale directory is removed");
+    LanguagePackManager restarted(companion, valid_expected());
+    const ManagerSnapshot view = restarted.snapshot();
+    expect(view.packs.size() == 2 &&
+               !view.selected_path.has_value() &&
+               std::none_of(view.packs.begin(), view.packs.end(),
+                   [&](const leonidaradio::resources::ManagedPack& pack) {
+                       return same_path_for_test(pack.path, target);
+                   }),
+           "restart keeps coexisting snapshots and drops the removed association");
 }
 
 void test_partial_pack_selects_existing_resources_and_missing_resource_is_unavailable() {
@@ -684,12 +841,27 @@ void test_concurrent_retry_and_crash_temp_state_never_become_selection() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string scenario = argc > 1 ? argv[1] : "all";
+    if (scenario == "remove-managed") {
+        test_remove_managed_pack_clears_persistent_association_and_files();
+        if (failures != 0) {
+            std::cerr << failures << " language pack manager assertion(s) failed\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "remove-managed scenario passed\n";
+        return EXIT_SUCCESS;
+    } else if (scenario != "all") {
+        std::cerr << "unknown scenario " << scenario << '\n';
+        return EXIT_FAILURE;
+    }
     test_associate_select_and_real_query();
     test_restart_restores_same_selection_and_idempotent_association();
     test_corrupt_pack_and_persistence_failure_keep_old_selection();
     test_state_target_directory_blocks_commit();
     test_unassociate_external_directory_only_writes_companion_state();
+    test_remove_managed_pack_clears_persistent_association_and_files();
+    test_remove_one_managed_locale_keeps_coexisting_snapshots();
     test_partial_pack_selects_existing_resources_and_missing_resource_is_unavailable();
     test_utf8_paths_round_trip_through_companion_state();
     test_relative_paths_survive_cwd_changes_and_restart();
