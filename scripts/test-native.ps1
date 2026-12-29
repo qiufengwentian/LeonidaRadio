@@ -68,6 +68,8 @@ function Invoke-Tool {
     if ($env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE) {
         $process.StartInfo.EnvironmentVariables['INCLUDE'] = $env:LEONIDARADIO_NATIVE_VALIDATION_INCLUDE
     }
+    $process.StartInfo.EnvironmentVariables['TEMP'] = $projectTempRoot
+    $process.StartInfo.EnvironmentVariables['TMP'] = $projectTempRoot
     if ($NormalizeLib -or ($Arguments.Count -ge 2 -and [string]$Arguments[0] -eq '--build')) {
         $libEntries = @($env:LEONIDARADIO_NATIVE_VALIDATION_LIB -split ';')
         $normalized = @($libEntries | ForEach-Object {
@@ -570,9 +572,12 @@ function Get-CompileDefinitionsFromCommands {
     if ($result.ExitCode -ne 0) { return ,$definitions }
     foreach ($line in $result.Lines) {
         foreach ($match in [regex]::Matches($line, '-D([A-Za-z_][A-Za-z0-9_]*)=((?:"[^"]*")|(?:\S+))')) {
-            $value = $match.Groups[2].Value.Trim('"')
-            if ($value.StartsWith('\"') -and $value.EndsWith('\"')) {
-                $value = $value.Substring(2, $value.Length - 4)
+            $rawValue = $match.Groups[2].Value
+            $escapedQuotes = '\"'
+            if ($rawValue.StartsWith($escapedQuotes) -and $rawValue.EndsWith($escapedQuotes)) {
+                $value = $rawValue.Substring(2, $rawValue.Length - 4)
+            } else {
+                $value = $rawValue.Trim('"')
             }
             $definitions.Add([pscustomobject]@{
                 Name = $match.Groups[1].Value
@@ -626,83 +631,151 @@ function Test-SafeOutputPath {
     return $true
 }
 
-$sourceRoot = if ($SourceDir -eq '') { Split-Path -Parent $PSScriptRoot } else { $SourceDir }
-$sourceFull = [IO.Path]::GetFullPath($sourceRoot)
-if (-not (Test-Path -LiteralPath (Join-Path $sourceFull 'CMakeLists.txt') -PathType Leaf)) {
-    throw "SourceDir does not contain CMakeLists.txt: $sourceFull"
+function Get-ProjectRoot {
+    param([string]$RepoRoot, [switch]$SourceTree)
+    $candidate = [IO.Path]::GetFullPath($RepoRoot)
+    while (-not [string]::IsNullOrWhiteSpace($candidate)) {
+        $dotGit = Join-Path $candidate '.git'
+        if (Test-Path -LiteralPath $dotGit -PathType Container) {
+            return $candidate
+        }
+        if (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+            # A linked worktree keeps a .git file that points at the main
+            # checkout, so the main checkout stays the single artifact root.
+            if ($SourceTree) { return $candidate }
+            $gitFile = [IO.File]::ReadAllText($dotGit).Trim()
+            if ($gitFile -match '^gitdir:\s*(.+?)[/\\]\.git[/\\]worktrees[/\\]') {
+                return [IO.Path]::GetFullPath($Matches[1])
+            }
+        }
+        $parent = Split-Path -Parent $candidate
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $candidate) { break }
+        $candidate = $parent
+    }
+    return [IO.Path]::GetFullPath($RepoRoot)
 }
 
-$vswhere = 'C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
-if ($CMake -eq '') {
-    $default = 'C:/Program Files/CMake/bin/cmake.exe'
-    $CMake = if (Test-Path -LiteralPath $default -PathType Leaf) { $default } else { (Get-Command cmake.exe -ErrorAction Stop).Source }
+function Test-PathUnderRoot {
+    param([string]$Path, [string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    if ([string]::Equals($full, $rootFull, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $full.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)
 }
-if ($CTest -eq '') {
-    $sibling = Join-Path (Split-Path -Parent $CMake) 'ctest.exe'
-    $CTest = if (Test-Path -LiteralPath $sibling -PathType Leaf) { $sibling } else { (Get-Command ctest.exe -ErrorAction Stop).Source }
-}
-if ($Ninja -eq '') {
-    $default = 'C:/Strawberry/c/bin/ninja.exe'
-    $Ninja = if (Test-Path -LiteralPath $default -PathType Leaf) { $default } else { (Get-Command ninja.exe -ErrorAction Stop).Source }
-}
-if ($VCVars -eq '') {
-    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-        throw 'vswhere.exe not found; pass -VCVars to an existing x64 VS developer environment.'
-    }
-    $vsInstall = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)[0]
-    if ([string]::IsNullOrWhiteSpace($vsInstall)) {
-        throw 'No Visual Studio installation with x64 VC tools found; pass -VCVars explicitly.'
-    }
-    $VCVars = Join-Path $vsInstall 'VC/Auxiliary/Build/vcvars64.bat'
-}
-foreach ($required in @($CMake, $CTest, $Ninja, $VCVars, $Chcp)) {
-    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-        throw "Required tool not found: $required"
-    }
-}
-$cmakeVersionLine = @(& $CMake --version)[0]
-if ($cmakeVersionLine -notmatch '^cmake version (\d+)\.(\d+)') { throw 'Unable to read CMake version.' }
-$cmakeVersion = [version]($Matches[1] + '.' + $Matches[2])
-if ($cmakeVersion -lt [version]'3.24') { throw "CMake $cmakeVersion is older than the project minimum 3.24." }
 
-if ($BuildDir -eq '') {
-    if ($OutputRoot -eq '') { $artifactRoot = Join-Path $env:TEMP 'leonidaradio-native-validation' }
-    else { $artifactRoot = Join-Path ([IO.Path]::GetFullPath($OutputRoot)) 'leonidaradio-native-validation' }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sourceFull))).Replace('-', '').Substring(0, 12).ToLowerInvariant()
-    } finally { $sha.Dispose() }
-    $BuildDir = Join-Path $artifactRoot ("$Config-$digest")
-} else {
-    $BuildDir = [IO.Path]::GetFullPath($BuildDir)
-}
-if ($OutputRoot -eq '') { $artifactRoot = Split-Path -Parent $BuildDir }
-else { $artifactRoot = [IO.Path]::GetFullPath($OutputRoot) }
-if (Test-Path -LiteralPath $artifactRoot -PathType Leaf) {
-    throw "Output root is a file, not a directory: $artifactRoot"
-}
-New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
-if (-not (Test-WritableDirectory -Path $artifactRoot)) { throw "Output root is missing or not writable: $artifactRoot" }
-New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
-if (-not (Test-WritableDirectory -Path $BuildDir)) { throw "Build directory is not writable: $BuildDir" }
+$projectRoot = Get-ProjectRoot -RepoRoot (Split-Path -Parent $PSScriptRoot)
+$projectArtifactRoot = Join-Path $projectRoot '.tmp'
+$projectTempRoot = Join-Path $projectArtifactRoot 'tmp'
+$originalTemp = $env:TEMP
+$originalTmp = $env:TMP
+$env:TEMP = $projectTempRoot
+$env:TMP = $projectTempRoot
 
-$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
-$runDir = Join-Path $artifactRoot ("validation-$stamp-" + [Guid]::NewGuid().ToString('N').Substring(0, 6))
-New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$summaryPath = Join-Path $runDir 'summary.txt'
-Write-ResultLine -Path $summaryPath -Value "source_dir=$sourceFull"
-Write-ResultLine -Path $summaryPath -Value "build_dir=$BuildDir"
-Write-ResultLine -Path $summaryPath -Value "output_root=$artifactRoot"
-Write-ResultLine -Path $summaryPath -Value "config=$Config"
-Write-ResultLine -Path $summaryPath -Value "ctest_regex=$(if ($CTestRegex -eq '') { '<all>' } else { $CTestRegex })"
-Write-ResultLine -Path $summaryPath -Value "repeat=$Repeat"
-Write-ResultLine -Path $summaryPath -Value "summary=$summaryPath"
-Write-ResultLine -Path $summaryPath -Value "tools cmake=$CMake ctest=$CTest ninja=$Ninja vcvars=$VCVars chcp=$Chcp"
+function Test-NoCDrivePath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $false }
+    $normalized = [regex]::Replace($full, '^(?:\\\\\?\\|\\\\\.\\|//\?/|//\./)', '')
+    $withoutDrive = $normalized -replace '^[A-Za-z]:', ''
+    return -not $normalized.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase) -and
+        -not $normalized.StartsWith('C:/', [StringComparison]::OrdinalIgnoreCase) -and
+        -not $withoutDrive.StartsWith(':', [StringComparison]::Ordinal)
+}
 
 $mutex = $null
 $acquired = $false
 $wrapperExit = 1
 try {
+    New-Item -ItemType Directory -Force -Path $projectTempRoot | Out-Null
+    # Build and test artifacts stay inside the project .tmp directory. An explicit
+    # path pointing anywhere else is rejected before a directory or probe is
+    # created, so nothing is written to C: or to another project location.
+    foreach ($explicitPath in @(
+            @{ Name = 'BuildDir'; Value = $BuildDir },
+            @{ Name = 'OutputRoot'; Value = $OutputRoot })) {
+        if ([string]::IsNullOrWhiteSpace($explicitPath.Value)) { continue }
+        $resolvedPath = [IO.Path]::GetFullPath($explicitPath.Value)
+        if (-not (Test-NoCDrivePath -Path $resolvedPath) -or
+            -not (Test-PathUnderRoot -Path $resolvedPath -Root $projectArtifactRoot)) {
+            throw ("{0} must stay under the project artifact root {1} (got {2}). Project build and test artifacts are not written outside the project .tmp directory; use a short path such as {1}\native-validation\build-d." -f $explicitPath.Name, $projectArtifactRoot, $resolvedPath)
+        }
+    }
+
+    $sourceRoot = if ($SourceDir -eq '') { Split-Path -Parent $PSScriptRoot } else { $SourceDir }
+    $sourceFull = [IO.Path]::GetFullPath($sourceRoot)
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceFull 'CMakeLists.txt') -PathType Leaf)) {
+        throw "SourceDir does not contain CMakeLists.txt: $sourceFull"
+    }
+    $sourceArtifactRoot = Join-Path (Get-ProjectRoot -RepoRoot $sourceFull -SourceTree) '.tmp'
+
+    $vswhere = 'C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+    if ($CMake -eq '') {
+        $default = 'C:/Program Files/CMake/bin/cmake.exe'
+        $CMake = if (Test-Path -LiteralPath $default -PathType Leaf) { $default } else { (Get-Command cmake.exe -ErrorAction Stop).Source }
+    }
+    if ($CTest -eq '') {
+        $sibling = Join-Path (Split-Path -Parent $CMake) 'ctest.exe'
+        $CTest = if (Test-Path -LiteralPath $sibling -PathType Leaf) { $sibling } else { (Get-Command ctest.exe -ErrorAction Stop).Source }
+    }
+    if ($Ninja -eq '') {
+        $default = 'C:/Strawberry/c/bin/ninja.exe'
+        $Ninja = if (Test-Path -LiteralPath $default -PathType Leaf) { $default } else { (Get-Command ninja.exe -ErrorAction Stop).Source }
+    }
+    if ($VCVars -eq '') {
+        if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw 'vswhere.exe not found; pass -VCVars to an existing x64 VS developer environment.'
+        }
+        $vsInstall = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)[0]
+        if ([string]::IsNullOrWhiteSpace($vsInstall)) {
+            throw 'No Visual Studio installation with x64 VC tools found; pass -VCVars explicitly.'
+        }
+        $VCVars = Join-Path $vsInstall 'VC/Auxiliary/Build/vcvars64.bat'
+    }
+    foreach ($required in @($CMake, $CTest, $Ninja, $VCVars, $Chcp)) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "Required tool not found: $required"
+        }
+    }
+    $cmakeVersionLine = @(& $CMake --version)[0]
+    if ($cmakeVersionLine -notmatch '^cmake version (\d+)\.(\d+)') { throw 'Unable to read CMake version.' }
+    $cmakeVersion = [version]($Matches[1] + '.' + $Matches[2])
+    if ($cmakeVersion -lt [version]'3.24') { throw "CMake $cmakeVersion is older than the project minimum 3.24." }
+
+    if ($BuildDir -eq '') {
+        if ($OutputRoot -eq '') { $artifactRoot = Join-Path $projectArtifactRoot 'native-validation' }
+        else { $artifactRoot = Join-Path ([IO.Path]::GetFullPath($OutputRoot)) 'leonidaradio-native-validation' }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sourceFull))).Replace('-', '').Substring(0, 12).ToLowerInvariant()
+        } finally { $sha.Dispose() }
+        $BuildDir = Join-Path $artifactRoot ("$Config-$digest")
+    } else {
+        $BuildDir = [IO.Path]::GetFullPath($BuildDir)
+    }
+    if ($OutputRoot -eq '') { $artifactRoot = Split-Path -Parent $BuildDir }
+    else { $artifactRoot = [IO.Path]::GetFullPath($OutputRoot) }
+    if (Test-Path -LiteralPath $artifactRoot -PathType Leaf) {
+        throw "Output root is a file, not a directory: $artifactRoot"
+    }
+    New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
+    if (-not (Test-WritableDirectory -Path $artifactRoot)) { throw "Output root is missing or not writable: $artifactRoot" }
+    New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+    if (-not (Test-WritableDirectory -Path $BuildDir)) { throw "Build directory is not writable: $BuildDir" }
+
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+    $runDir = Join-Path $artifactRoot ("validation-$stamp-" + [Guid]::NewGuid().ToString('N').Substring(0, 6))
+    New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+    $summaryPath = Join-Path $runDir 'summary.txt'
+    Write-ResultLine -Path $summaryPath -Value "source_dir=$sourceFull"
+    Write-ResultLine -Path $summaryPath -Value "build_dir=$BuildDir"
+    Write-ResultLine -Path $summaryPath -Value "output_root=$artifactRoot"
+    Write-ResultLine -Path $summaryPath -Value "config=$Config"
+    Write-ResultLine -Path $summaryPath -Value "ctest_regex=$(if ($CTestRegex -eq '') { '<all>' } else { $CTestRegex })"
+    Write-ResultLine -Path $summaryPath -Value "repeat=$Repeat"
+    Write-ResultLine -Path $summaryPath -Value "summary=$summaryPath"
+    Write-ResultLine -Path $summaryPath -Value "tools cmake=$CMake ctest=$CTest ninja=$Ninja vcvars=$VCVars chcp=$Chcp"
+
     $cachePath = Join-Path $BuildDir 'CMakeCache.txt'
     $needConfigure = -not (Test-Path -LiteralPath $cachePath -PathType Leaf)
     if (-not $needConfigure) {
@@ -862,7 +935,7 @@ try {
         $configureText = [IO.File]::ReadAllText($configureLog, [Text.Encoding]::UTF8)
         if ($configureText -match 'cannot be safely placed under this directory') {
             Write-ResultLine -Path $summaryPath -Value "build_path_budget=FAIL max_object_path=250 log=$configureLog"
-            throw "CMake reported object paths that cannot be safely placed under this build directory (Windows MAX_PATH). Use a short BuildDir such as C:\lrfix-probe\build-d; see $configureLog"
+            throw "CMake reported object paths that cannot be safely placed under this build directory (Windows MAX_PATH). Use a short BuildDir under the project artifact root $projectArtifactRoot (for example $projectArtifactRoot\native-validation\build-d); see $configureLog"
         }
         $rulesPrefixBytes = Get-RulesDepsPrefixBytes -Directory $BuildDir
         if (-not (Test-ByteArrayEqual -Left $rulesPrefixBytes -Right $probePrefix65001)) {
@@ -1235,10 +1308,21 @@ try {
     foreach ($entry in $outputEntries) {
         $sourceText = ($entry.Sources -join ',')
         Write-ResultLine -Path $summaryPath -Value "output_dir=$($entry.Path) source=$sourceText"
+        if (-not (Test-NoCDrivePath -Path $entry.Path)) {
+            Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=OUTSIDE_PROJECT_ARTIFACT_ROOT"
+            Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=OUTSIDE_PROJECT_ARTIFACT_ROOT path=$($entry.Path)"
+            throw "Output directory is on C: and is not allowed: $($entry.Path) (source=$sourceText)"
+        }
         if (-not (Test-SafeOutputPath -Path $entry.Path)) {
             Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=UNSAFE_TARGET"
             Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=UNSAFE_TARGET path=$($entry.Path)"
             throw "Output directory target is not a safe directory path: $($entry.Path) (source=$sourceText)"
+        }
+        if (-not (Test-PathUnderRoot -Path $entry.Path -Root $projectArtifactRoot) -and
+            -not (Test-PathUnderRoot -Path $entry.Path -Root $sourceArtifactRoot)) {
+            Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=OUTSIDE_PROJECT_ARTIFACT_ROOT"
+            Write-ResultLine -Path $summaryPath -Value "ctest_not_run=OUTPUT_PREFLIGHT_FAILED reason=OUTSIDE_PROJECT_ARTIFACT_ROOT path=$($entry.Path)"
+            throw "Output directory is outside the project artifact root: $($entry.Path) (source=$sourceText)"
         }
         if (Test-Path -LiteralPath $entry.Path -PathType Leaf) {
             Write-ResultLine -Path $summaryPath -Value "writable_output_dir=FAIL path=$($entry.Path) source=$sourceText reason=NOT_A_DIRECTORY"
@@ -1307,5 +1391,7 @@ try {
 } finally {
     if ($acquired -and $null -ne $mutex) { $mutex.ReleaseMutex() }
     if ($null -ne $mutex) { $mutex.Dispose() }
+    $env:TEMP = $originalTemp
+    $env:TMP = $originalTmp
 }
 exit $wrapperExit
