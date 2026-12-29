@@ -239,9 +239,19 @@ $unionPreflight = $cSourceAst.Find({
         $node.Extent.Text -match 'Test-PathUnderRoot\s+-Path\s+\$entry\.Path\s+-Root\s+\$sourceArtifactRoot'
 }, $true)
 $noCDriveBeforeUnion = $false
+$extendedPrefixChecks = $false
+$combinedPrefixPreflight = $false
 if ($null -ne $noCDriveFunction -and $null -ne $unionPreflight -and
     $cSourceTokens -ne $null -and $cSourceErrors.Count -eq 0) {
     Invoke-Expression $noCDriveFunction.Extent.Text
+    foreach ($helperName in @('Test-SafeOutputPath', 'Test-PathUnderRoot')) {
+        $helper = $cSourceAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq $helperName
+        }, $true)
+        if ($null -ne $helper) { Invoke-Expression $helper.Extent.Text }
+    }
     $denyInSameLoop = $unionPreflight.Parent.Find({
         param($node)
         $node -is [System.Management.Automation.Language.IfStatementAst] -and
@@ -252,9 +262,24 @@ if ($null -ne $noCDriveFunction -and $null -ne $unionPreflight -and
         -not (Test-NoCDrivePath -Path 'C:\Windows\System32') -and
         -not (Test-NoCDrivePath -Path 'C:/Windows/System32') -and
         (Test-NoCDrivePath -Path $projectArtifactRoot)
+    $extendedPrefixChecks = -not (Test-NoCDrivePath -Path '\\?\C:\Windows\System32') -and
+        -not (Test-NoCDrivePath -Path '\\.\C:\Windows\System32') -and
+        -not (Test-NoCDrivePath -Path '//?/C:/Windows/System32') -and
+        -not (Test-NoCDrivePath -Path '//./C:/Windows/System32') -and
+        -not (Test-NoCDrivePath -Path '\\?\c:/Windows/System32') -and
+        (Test-NoCDrivePath -Path ('\\?\' + $projectArtifactRoot))
+    $extendedCEntry = '\\?\C:\Windows\System32\.tmp\x-out'
+    $combinedPrefixPreflight = -not (
+        (Test-NoCDrivePath -Path $extendedCEntry) -and
+        (Test-SafeOutputPath -Path $extendedCEntry) -and
+        (Test-PathUnderRoot -Path $extendedCEntry -Root '\\?\C:\Windows\System32\.tmp'))
 }
 Check-Condition ($noCDriveBeforeUnion) `
     'absolute C: denial precedes the source-root union in output preflight'
+Check-Condition ($extendedPrefixChecks) `
+    'extended Windows C: drive prefixes are denied while extended F: project paths remain allowed'
+Check-Condition ($combinedPrefixPreflight) `
+    'extended C: output cannot pass the combined NoCDrive/SafeOutput/source-root preflight'
 
 # 1c. An explicit project-local F: path is accepted.
 $legalOutputRoot = New-OutputRoot 'out-legal'

@@ -671,20 +671,23 @@ $originalTemp = $env:TEMP
 $originalTmp = $env:TMP
 $env:TEMP = $projectTempRoot
 $env:TMP = $projectTempRoot
-New-Item -ItemType Directory -Force -Path $projectTempRoot | Out-Null
 
 function Test-NoCDrivePath {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
     try { $full = [IO.Path]::GetFullPath($Path) } catch { return $false }
-    return -not $full.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase) -and
-        -not $full.StartsWith('C:/', [StringComparison]::OrdinalIgnoreCase)
+    $normalized = [regex]::Replace($full, '^(?:\\\\\?\\|\\\\\.\\|//\?/|//\./)', '')
+    $withoutDrive = $normalized -replace '^[A-Za-z]:', ''
+    return -not $normalized.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase) -and
+        -not $normalized.StartsWith('C:/', [StringComparison]::OrdinalIgnoreCase) -and
+        -not $withoutDrive.StartsWith(':', [StringComparison]::Ordinal)
 }
 
 $mutex = $null
 $acquired = $false
 $wrapperExit = 1
 try {
+    New-Item -ItemType Directory -Force -Path $projectTempRoot | Out-Null
     # Build and test artifacts stay inside the project .tmp directory. An explicit
     # path pointing anywhere else is rejected before a directory or probe is
     # created, so nothing is written to C: or to another project location.
