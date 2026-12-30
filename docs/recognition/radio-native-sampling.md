@@ -42,3 +42,13 @@
 该整数仅为候选时钟原值，不能标为可信 radio position，不能据此映射 `audio_id` 或渲染字幕。`native_exists=0` 时只写一行缺 native 记录并停止本轮，绝不调用 `GET_MUSIC_PLAYTIME`。本采样不采集音频、不做指纹、不读猜测 slot/offset、不操纵播放状态。0 游戏样本表示本改动尚未实机采集，需用户按上述步骤回传日志。
 
 当前代码以固定 `v0.37.0` 头文件签名编译；实机应确认 ViceHook 为 `v0.37.0` 或兼容公开 ABI 的版本。
+
+## 2026-12-30 实机采样结果
+
+主根独立核验的归档日志 SHA-256 为 `0C2767A90B3C6BCCE64F99AE658640EFDBA62A929255502CDF62D8F1EEEC7310`。本次日志位于主根 `.tmp/implement-spec/real-samples/20261230/LeonidaRadioNativeSampler.log`，同目录附 `source-integrity.json` 与 `parsed-stats.json`，分析报告见 `.tmp/implement-spec/reports/radio-native-sample-20261230.md`。主会话另核对 `ViceHook.log` 记录 ViceHook `0.37.0` release `cc6d7169`、游戏 Xbox Series `1.0.2.1`，采样器 ASI SHA-256 为 `FC1172ECD0D8F143B15987561A00BB5EF26F26A615D81437F9520AFA66A1AB5F`。
+
+日志共 314 条样本，3 轮分别 147、97、70 条。每轮先 `nativeExists` 检查且 `native_exists=1`、`get_music_playtime_called=yes`，314 次 `AUDIO::GET_MUSIC_PLAYTIME()` 均返回 `-1`。用户记录当时能一直听到电台，第三轮执行了关闭操作，因此可听场景的该接口没有产出可用时钟。`candidate_raw_only=yes`、`trusted_radio_position=no`、`audio_id=unmapped`、`recording_identity=absent`、`audible=unverified` 是采样行固定格式声明，未知录音标识、播放位置与逐秒可听状态仍需跟踪。
+
+`radioStationNow()` 候选站哈希 `2301169230` 出现 248 条，`3175016863` 出现 66 条，唯一变化在 seq 248→249，邻接 `host_monotonic_ms` 相差 515 ms，位于第三轮关闭操作附近。该变化不能当作人工切台成功证据，也不据此推断站名或哈希含义。314 个 `-1` 阻止把原始时钟直接接入生产，#6 与 #8 保持开放，M2、M6、M8 不因本轮样本通过。
+
+下一人工步骤见 [M2 样本测试包说明](./m2-sample-package.md)的 2026-12-30 实机结果节和 [ViceHook 调研](./vicehook-research.md)的 2026-12-30 实机与下一步节。
