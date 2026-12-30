@@ -28,6 +28,17 @@ if(BUILD_TESTING)
         NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(leonidaradio_settings_runtime_tests PRIVATE /W4 /WX /utf-8)
 
+    add_library(leonidaradio_settings_plugin_pin_dll SHARED
+        tests/plugin_update_module_pin_dll.cpp)
+    target_link_libraries(leonidaradio_settings_plugin_pin_dll PRIVATE
+        leonidaradio_settings leonidaradio_hud)
+    target_compile_features(leonidaradio_settings_plugin_pin_dll PRIVATE cxx_std_20)
+    target_compile_definitions(leonidaradio_settings_plugin_pin_dll PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(leonidaradio_settings_plugin_pin_dll PRIVATE /W4 /WX /utf-8)
+    add_dependencies(leonidaradio_settings_runtime_tests
+        leonidaradio_settings_plugin_pin_dll)
+
     add_executable(leonidaradio_settings_ui_tests
         tests/settings_ui_tests.cpp)
     target_link_libraries(leonidaradio_settings_ui_tests PRIVATE
@@ -94,4 +105,39 @@ if(BUILD_TESTING)
             TIMEOUT 120
             SKIP_RETURN_CODE 77)
     endforeach()
+    add_test(NAME "LeonidaRadio.Settings.plugin-update"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-states"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-states")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-states" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-worker-lifecycle"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-worker-lifecycle")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-worker-lifecycle" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-module-pin"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-module-pin")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-module-pin" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-worker-contention"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-worker-contention")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-worker-contention" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-worker-failures"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-worker-failures")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-worker-failures" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-worker-destructor"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-worker-destructor")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-worker-destructor" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
 endif()
