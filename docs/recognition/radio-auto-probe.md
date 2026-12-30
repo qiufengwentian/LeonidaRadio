@@ -29,13 +29,15 @@
 | `AUDIO_IS_MUSIC_PLAYING` | `0xB01105C17BA003C5` | 1 |
 | `VI_IS_ENTITY_RADIO_ON` | `0x2D6C7D8A73506B74` | 1 |
 
-固定 SDK 的精确 ABI 是 `BOOL nativeWatch(uint64_t id, void (*watcher)(uint64_t id, const uint64_t* args, int argc, const uint64_t* ret))`：注册导出返回 32 位 `BOOL` 并接收两参，注册的 watcher 是四参 `void` 回调，没有 context 参数。实现与构建期静态断言同时核对 `BOOL`、`NativeWatcher` 和 `decltype(&nativeWatch)`。watcher 在并发调用线程只做原子计数和固定队列的短 `atomic_flag` try-lock 标量复制，不调用 native、不等待、不做 IO；消费者先复制并释放队列，再格式化并调用脚本线程上的 `modLog`。队列容量为 128 条，单 tick 至多消费 32 条，溢出或争用计入 `dropped`，每条观察严格计入 `recorded` 或 `dropped` 之一。
+固定 SDK 的精确 ABI 是 `BOOL nativeWatch(uint64_t id, void (*watcher)(uint64_t id, const uint64_t* args, int argc, const uint64_t* ret))`：注册导出返回 32 位 `BOOL` 并接收两参，注册的 watcher 是四参 `void` 回调，没有 context 参数。实现与构建期静态断言同时核对 `BOOL`、`NativeWatcher` 和 `decltype(&nativeWatch)`。watcher 在并发调用线程只做原子计数和固定队列的短 `atomic_flag` try-lock 标量复制，不调用 native、不等待、不做 IO；消费者先复制并释放队列，再格式化并调用脚本线程上的 `modLog`。队列容量为 128 条，单 tick 至多消费 32 条，队列溢出或争用计入 `dropped`。
+
+重复值压缩只在消费者串行路径执行，仅作用于只读 getter 候选 `5..11`。缓存使用 `candidate + 实际复制的 args/argc` 作为固定有界键，仅对有效单格返回值 `retc=1` 缓存 `ret[0]`；无有效返回格时原样记录详情且不更新缓存。主机采样时间不混入键；相同键与相同返回值不再形成详情行，但沿用既有 `dropped` 计数，不新增 summary 字段；返回值变化仍记录，因此 `A → B → A` 三次变化都会保留。写操作候选 `0..4` 即使参数与返回值相同也不压缩。有界缓存满时宁可多记，任何未命中或淘汰只可能导致重复详情，不会吞掉真实变化。回调线程不读写该缓存。summary 快照中的 `obs` 可包含已排队或在途尚未处理的观察，因此周期或终止 summary 可能暂不满足 `obs=rec+d`；已处理观察归入 `rec` 或 `d`。
 
 回调只复制最多 4 个原始参数格和非 `void` 候选最多 1 个原始返回格，不做指针解引用；`void` 候选绝不读 `ret`。每个 ID 的注册成功/失败和累计命中数均落日志，包括 0 命中。脚本 fiber 通过公开 `nativeExists` 确认存在后逐个注册 `nativeWatch`，缺少 `nativeWatch` 时写明确降级日志并终止为 `reason=native_watch_missing`；缺少 `radioStationNow` 或 `gameState` 时写对应 `degraded` 日志并保留有界的降级轮询。缺少公开 `modLog` 时不会注册任何 watcher，也不会产生游戏内日志。
 
-`modLog` 只在脚本线程调用。调用结束后立即更新原子接受/拒绝计数并返回实际 `BOOL` 结果，该可观察操作避免编译器尾跳隐藏调用归属。周期与终止 summary 输出 `logok=<接受数> logref=<拒绝数>` 快照；快照在尝试写入当前 summary 行之前读取，因此**不包含当前 summary 自身**。若当前 summary 被接受，其计数只在后续 summary 可见；若被拒绝，该行不会出现在日志中。摘要格式化只读取已有计数，不会调用 `modLog`，不存在递归写入。摘要还以 `obs/rec/d/b/h` 分别表示观察数、已记录事件数、丢弃数、保守尝试字节数和 12 个候选命中数。
+`modLog` 只在脚本线程调用。调用结束后立即更新原子接受/拒绝计数并返回实际 `BOOL` 结果，该可观察操作避免编译器尾跳隐藏调用归属。周期与终止 summary 输出 `logok=<接受数> logref=<拒绝数>` 快照；快照在尝试写入当前 summary 行之前读取，因此**不包含当前 summary 自身**。若当前 summary 被接受，其计数只在后续 summary 可见；若被拒绝，该行不会出现在日志中。摘要格式化只读取已有计数，不会调用 `modLog`，不存在递归写入。摘要格式不变，仍以 `obs/rec/d/b/h` 分别表示观察数、已记录事件尝试数、丢弃数、保守尝试字节数和 12 个候选总命中数；`d` 包含队列争用/溢出、预算耗尽导致的丢弃以及被压缩的重复 getter 观察，`h` 包含这些重复观察的总命中数。
 
-单会话正文（含换行，不含 ViceHook 追加的时间戳）上限为 **700 KiB** 和 **3500 行**，并为最终 summary 预留 513 字节及 1 行；单行正文不超过 512 字节，最坏合法 summary 也严格不超过 512 字节。700 KiB/3500 行按**尝试写入**保守计费：即使宿主 `modLog` 拒绝某一行，该行仍消耗尝试行数/字节预算，从而保证正文上界不依赖宿主接收结果。该预算是单次加载会话的预算，跨多次启动时 ViceHook 会继续向同一日志追加，并由宿主在文件超过 1 MB 时轮转为 `.old.log`。
+单会话正文（含换行，不含 ViceHook 追加的时间戳）上限仍为 **700 KiB** 和 **3500 行**，并为最终 summary 预留 513 字节及 1 行；单行正文不超过 512 字节，最坏合法 summary 也严格不超过 512 字节。700 KiB/3500 行按**尝试写入**保守计费：即使宿主 `modLog` 拒绝某一行，该行仍消耗尝试行数/字节预算，从而保证正文上界不依赖宿主接收结果。默认正常稳定流中每 30 秒写一次周期 summary，活动运行至默认 10 分钟上限；周期 summary 与 watch 详情共用详情额度。详情额度耗尽时仍按原行为写 `reason=file_limit` 终止本次会话，不承诺耗尽后继续产生周期状态。该预算是单次加载会话的预算，跨多次启动时 ViceHook 会继续向同一日志追加，并由宿主在文件超过 1 MB 时轮转为 `.old.log`。
 
 所有共享状态为静态生命周期。卸载 handler 只置原子停止位并立即返回，不等待也不做大 IO；依据官方 reload 顺序（unload handlers → fiber 结束、其栈不运行析构 → 宿主收回 native watchers → `DllMain` detach），无需也不存在 `nativeUnwatch`。探针 destructor 仅在仍有借用中的 watcher 时等待，借用在进入四参桥接时增加并在返回前减少。核心 `finish()`（活动时限、总时限、预算耗尽或显式 `stop()`）会先关闭 `active_`、再排空至多 4 个 batch（覆盖队列容量 128），其余计入 `dropped` 后写一次保留预算的 summary；ASI 的 `stop()` 只在脚本 fiber 能继续执行到循环退出时可达，reload 会直接结束 fiber、进程退出也不保证调用它。因此周期 summary 与核心上限收尾是可用证据，退出/reload 的终止 summary 仍是尽力而为，不能承诺必写。
 
@@ -44,4 +46,4 @@
 - 观察的是游戏脚本调用，不含引擎内部与插件调用；某 ID 0 命中**不能**推断电台关闭或没有播放。
 - `radioStationNow()` 是选台状态，关机时也可能保留；轨道 artist/title 等 getter 的返回值只是原始线索格，仍需后续独立匹配，不能直接当作录音标识或可信播放位置。
 - 自动采样不等同于自动识别，仍无法承诺识别未知 native、可信播放身份或同步时钟。
-- 单会话记录有 700 KiB/3500 行正文预算，达到后停止本次会话记录并由 ViceHook 控制跨启动追加及 1 MB 轮转；ASI 不会自行删除、覆盖或另建日志文件。
+- 单会话保持 700 KiB/3500 行正文预算，只为最终 summary 预留 513 字节及 1 行。正常稳定流可在默认 10 分钟活动窗口内每 30 秒输出周期 summary；详情额度耗尽时写 `reason=file_limit` 并结束本次会话，不承诺此后仍有心跳。ViceHook 继续控制跨启动追加及 1 MB 轮转，ASI 不会自行删除、覆盖或另建日志文件。

@@ -144,9 +144,18 @@ public:
 private:
     enum class Phase { kWaitingForReady, kActive, kStopped };
 
+    struct GetterCacheEntry {
+        bool valid = false;
+        std::uint64_t id = 0;
+        std::uint64_t ret = 0;
+        std::array<std::uint64_t, kAutoProbeMaxArgCells> args{};
+        int argc = 0;
+    };
+
     [[nodiscard]] std::size_t event_byte_limit() const noexcept;
     [[nodiscard]] std::size_t event_line_limit() const noexcept;
     bool emit(const std::string& line, bool reserve_for_summary);
+    bool is_duplicate_getter(const AutoProbeWatchEvent& event);
     bool flush_events(std::uint64_t now);
     void discard_pending();
     void finish(std::uint32_t reason_code, std::uint64_t now);
@@ -169,6 +178,9 @@ private:
     std::size_t queue_head_ = 0;
     std::size_t queue_tail_ = 0;
     std::size_t queue_size_ = 0;
+    static constexpr std::size_t kGetterCacheCapacity = kAutoProbeQueueCapacity;
+    std::array<GetterCacheEntry, kGetterCacheCapacity> getter_cache_{};
+    std::size_t getter_cache_next_ = 0;
 };
 
 }  // namespace leonidaradio::radio

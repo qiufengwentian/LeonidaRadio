@@ -168,6 +168,90 @@ std::size_t count_lines(const FakeHost& fake, const char* needle) {
     return count;
 }
 
+std::size_t count_watch_events(const FakeHost& fake) {
+    return count_lines(fake, "event=radio_auto_probe_watch seq=");
+}
+
+void test_stable_getter_suppression_keeps_default_session_alive() {
+    FakeHost fake;
+    AutoProbeCounters counters;
+    RadioAutoProbe probe(host_api(fake), AutoProbeConfig{}, counters);
+    start_active(fake, probe);
+
+    std::uint64_t args[1] = {42};
+    std::uint64_t ret[1] = {100};
+    for (int sample = 0; sample < 75000; ++sample) {
+        probe.on_watch(6, candidate(6).id, args, 1, ret, 1);
+        probe.tick();
+    }
+    expect(counters.observations.load() == 75000 &&
+               counters.recorded.load() == 1 &&
+               counters.dropped.load() == 74999 &&
+               count_watch_events(fake) == 1,
+           "stable getter observations are compressed to one recorded value");
+
+    ret[0] = 200;
+    probe.on_watch(6, candidate(6).id, args, 1, ret, 1);
+    probe.tick();
+
+    fake.now_ms = 32000;
+    probe.tick();
+    expect(has_line(fake, "event=radio_auto_probe_summary reason=periodic"),
+           "periodic summary continues with no getter callback");
+
+    ret[0] = 100;
+    probe.on_watch(6, candidate(6).id, args, 1, ret, 1);
+    probe.tick();
+    args[0] = 99;
+    probe.on_watch(6, candidate(6).id, args, 1, ret, 1);
+    probe.tick();
+    expect(count_watch_events(fake) == 4,
+           "changed, restored, and different-entity getter values each record");
+
+    fake.now_ms = 602000;
+    probe.tick();
+    expect(counters.observations.load() == 75003 &&
+               counters.recorded.load() == 4 &&
+               counters.dropped.load() == 74999,
+           "stable getter suppression preserves exact observation accounting");
+    expect(has_line(fake, "event=radio_auto_probe_summary reason=active_time_limit") &&
+               !has_line(fake, "reason=file_limit"),
+           "default active session ends at ten minutes without exhausting detail budget");
+}
+
+void test_command_duplicates_keep_every_observation() {
+    FakeHost fake;
+    AutoProbeCounters counters;
+    RadioAutoProbe probe(host_api(fake), roomy_config(), counters);
+    start_active(fake, probe);
+
+    const std::uint64_t args[2] = {42, 99};
+    const std::uint64_t ret[1] = {7};
+    for (std::size_t index = 0; index < 5; ++index) {
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            probe.on_watch(index, candidate(index).id, args, 2, ret, 1);
+            probe.tick();
+        }
+    }
+
+    expect(counters.observations.load() == 10 &&
+               counters.recorded.load() == 10 &&
+               counters.dropped.load() == 0 &&
+               count_watch_events(fake) == 10,
+           "command duplicates are recorded every time without getter suppression");
+
+    for (std::size_t index = 5; index < kAutoProbeCandidates.size(); ++index) {
+        probe.on_watch(index, candidate(index).id, args, 2, ret, 1);
+        probe.on_watch(index, candidate(index).id, args, 2, ret, 1);
+        probe.tick();
+    }
+    expect(counters.observations.load() == 24 &&
+               counters.recorded.load() == 17 &&
+               counters.dropped.load() == 7 &&
+               count_watch_events(fake) == 17,
+           "every getter candidate suppresses its first stable repeat");
+}
+
 void test_real_four_argument_native_watch_adapter() {
     FakeHost fake;
     AutoProbeCounters counters;
@@ -532,6 +616,8 @@ void test_maximum_legal_lines_fit_the_shared_log_bound() {
 }  // namespace
 
 int main() {
+    test_stable_getter_suppression_keeps_default_session_alive();
+    test_command_duplicates_keep_every_observation();
     test_auto_start_only_after_ready_and_registers_every_candidate();
     test_ready_timeout_starts_bounded_session_and_logs_status();
     test_known_and_state_bits_are_interpreted_separately();

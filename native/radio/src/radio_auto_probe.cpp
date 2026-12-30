@@ -9,6 +9,8 @@ namespace leonidaradio::radio {
 
 namespace {
 
+constexpr std::size_t kFirstGetterCandidateIndex = 5;
+
 std::atomic<RadioAutoProbe*> g_active_probe{nullptr};
 std::atomic<std::size_t> g_watcher_borrows{0};
 
@@ -222,6 +224,40 @@ bool RadioAutoProbe::emit(const std::string& line, bool reserve_for_summary) {
     return true;
 }
 
+bool RadioAutoProbe::is_duplicate_getter(const AutoProbeWatchEvent& event) {
+    std::size_t candidate_index = kAutoProbeCandidates.size();
+    for (std::size_t index = 0; index < kAutoProbeCandidates.size(); ++index) {
+        if (kAutoProbeCandidates[index].id == event.id) {
+            candidate_index = index;
+            break;
+        }
+    }
+    if (candidate_index < kFirstGetterCandidateIndex ||
+        candidate_index >= kAutoProbeCandidates.size() ||
+        event.retc <= 0) {
+        return false;
+    }
+
+    for (auto& entry : getter_cache_) {
+        if (!entry.valid || entry.id != event.id || entry.argc != event.argc ||
+            entry.args != event.args) {
+            continue;
+        }
+        const bool duplicate = entry.ret == event.ret[0];
+        entry.ret = event.ret[0];
+        return duplicate;
+    }
+
+    GetterCacheEntry& entry = getter_cache_[getter_cache_next_];
+    getter_cache_next_ = (getter_cache_next_ + 1) % kGetterCacheCapacity;
+    entry.valid = true;
+    entry.id = event.id;
+    entry.ret = event.ret[0];
+    entry.args = event.args;
+    entry.argc = event.argc;
+    return false;
+}
+
 void RadioAutoProbe::on_watch(std::size_t index, std::uint64_t id,
                               const std::uint64_t* args, int argc,
                               const std::uint64_t* ret, int retc) {
@@ -287,6 +323,10 @@ bool RadioAutoProbe::flush_events(std::uint64_t) {
                                       ? host_.station_hash(host_.context)
                                       : 0;
     for (std::size_t index = 0; index < batch_size; ++index) {
+        if (is_duplicate_getter(batch[index])) {
+            counters_.dropped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         const std::uint64_t seq =
             counters_.recorded.load(std::memory_order_relaxed) + 1;
         if (emit(format_auto_probe_event(batch[index], seq, station, last_state_, last_known_),
