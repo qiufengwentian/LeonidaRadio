@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.24)
 
 project(leonidaradio_resources LANGUAGES C CXX)
 
+option(LEONIDARADIO_RADIO_CANDIDATE_REPLAY_CLI
+    "Build the opt-in offline radio candidate replay diagnostic" OFF)
+
 add_library(leonidaradio_resources STATIC
     src/subtitle_pack.cpp
     src/language_pack_catalog.cpp
@@ -33,6 +36,18 @@ else()
     target_link_libraries(leonidaradio_resources PUBLIC SQLite::SQLite3)
 endif()
 
+if(LEONIDARADIO_RADIO_CANDIDATE_REPLAY_CLI)
+    add_executable(leonidaradio_radio_candidate_replay_cli
+        tools/radio_candidate_replay_cli.cpp
+        src/radio_candidate_replay.cpp
+    )
+    target_link_libraries(leonidaradio_radio_candidate_replay_cli PRIVATE leonidaradio_resources)
+    target_compile_definitions(leonidaradio_radio_candidate_replay_cli PRIVATE
+        LEONIDARADIO_RADIO_CANDIDATE_REPLAY_OPT_IN=1
+    )
+    target_compile_options(leonidaradio_radio_candidate_replay_cli PRIVATE /utf-8)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(leonidaradio_resources_tests
@@ -45,6 +60,18 @@ if(BUILD_TESTING)
     )
     target_compile_options(leonidaradio_resources_tests PRIVATE /utf-8)
     add_test(NAME leonidaradio_resources_tests COMMAND leonidaradio_resources_tests)
+
+    add_executable(leonidaradio_radio_candidate_replay_tests
+        tests/radio_candidate_replay_tests.cpp
+        src/radio_candidate_replay.cpp
+    )
+    target_link_libraries(leonidaradio_radio_candidate_replay_tests PRIVATE leonidaradio_resources)
+    target_compile_definitions(leonidaradio_radio_candidate_replay_tests PRIVATE
+        LEONIDARADIO_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-output-candidate-replay"
+    )
+    target_compile_options(leonidaradio_radio_candidate_replay_tests PRIVATE /utf-8)
+    add_test(NAME leonidaradio_radio_candidate_replay_tests
+             COMMAND leonidaradio_radio_candidate_replay_tests)
 
     add_executable(leonidaradio_language_pack_catalog_tests
         tests/language_pack_catalog_tests.cpp
