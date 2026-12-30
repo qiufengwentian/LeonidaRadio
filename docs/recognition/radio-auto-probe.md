@@ -8,7 +8,7 @@
 2. 把 `LeonidaRadioAutoProbe.asi` 放入 `E:/GTA6-Build/Test/Larp/mods`，可与生产 `LeonidaRadio.asi` 共存，不需要移除生产 ASI。为减少旧按键采样器噪声，可在游戏退出时临时把旧的 `LeonidaRadioNativeSampler.asi` 移出 `mods`。ViceHook 运行时会从临时副本加载 ASI，请只在退出游戏后增删文件；回退时退出游戏并把 `LeonidaRadioAutoProbe.asi` 移出 `mods`。
 3. 启动游戏、读档、进车，能正常操作电台后按 **电台开/关** 2–3 轮（每轮间隔约 10–20 秒，可顺带切台一次）。无需热键、无需控制台命令。
 4. 做完 2–3 轮即可正常退出游戏，不需要等满自动窗口。ViceHook 的公开 `modLog` 会按原始 ASI 归属，把结果写到原 `mods` 目录的 `LeonidaRadioAutoProbe.log`（不是临时加载副本目录），并自动加日期时间前缀。优先只回传这份当前日志。若本次运行前未清走旧日志且累计文件超过 1 MB，ViceHook 会把旧内容轮转为 `LeonidaRadioAutoProbe.old.log` 并继续写当前日志；若确认发生轮转，请同时回传当前日志和 `.old.log`，并以当前日志中的本轮时间段为准。
-5. 自动路径先观察 `gameState` 的已知位与状态位：未知状态或处于加载/淡入淡出等阻塞位时不启动会话。可操作判据成立后自动注册 12 个被动 watcher，默认活动上限为 **10 分钟**；配置中的总上限为 30 分钟，但在默认配置下 10 分钟活动上限会先触发。达到活动上限会写 `reason=active_time_limit`。游戏退出或 reload 不保证写出 `reason=stopped` 终止行，因此判断一次测试是否完整应以本轮已出现 ready/watch/degraded 和可选 summary 为准，不能假定退出时必有 summary。
+5. 自动路径先观察 `gameState` 的已知位与状态位。未知状态、加载、淡入淡出等已知阻塞位不会判为就绪，也不会据此立即启动。**30 秒 ready timeout 是显式降级例外**：到期仍未满足就绪判据时会写 `degraded=ready_timeout`，随后仍启动有界被动观察，以便加载较慢时仍能回传日志。正常就绪路径会自动注册 12 个被动 watcher，默认活动上限为 **10 分钟**；配置中的总上限为 30 分钟，但在默认配置下 10 分钟活动上限会先触发。达到活动上限会写 `reason=active_time_limit`。游戏退出或 reload 不保证写出 `reason=stopped` 终止行，因此判断一次测试是否完整应以本轮已出现 ready/watch/degraded 和可选 summary 为准，不能假定退出时必有 summary。
 
 ## 被动观察范围
 
@@ -33,9 +33,11 @@
 
 回调只复制最多 4 个原始参数格和非 `void` 候选最多 1 个原始返回格，不做指针解引用；`void` 候选绝不读 `ret`。每个 ID 的注册成功/失败和累计命中数均落日志，包括 0 命中。脚本 fiber 通过公开 `nativeExists` 确认存在后逐个注册 `nativeWatch`，缺少 `nativeWatch` 时写明确降级日志并终止为 `reason=native_watch_missing`；缺少 `radioStationNow` 或 `gameState` 时写对应 `degraded` 日志并保留有界的降级轮询。缺少公开 `modLog` 时不会注册任何 watcher，也不会产生游戏内日志。
 
-`modLog` 只在脚本线程调用，调用后以原子接收/拒绝计数作为可观察副作用，避免编译器尾跳隐藏调用归属。单会话正文（含换行，不含 ViceHook 追加的时间戳）上限为 **700 KiB** 和 **3500 行**，并为最终 summary 预留 513 字节及 1 行；单行正文不超过 512 字节。700 KiB/3500 行是单次加载会话的预算，跨多次启动时 ViceHook 会继续向同一日志追加，并由宿主在文件超过 1 MB 时轮转为 `.old.log`。宿主日志队列繁忙或单条超过 1 MB 时 `modLog` 可能拒绝写入，ASI 也记录接受/拒绝计数。
+`modLog` 只在脚本线程调用。调用结束后立即更新原子接受/拒绝计数并返回实际 `BOOL` 结果，该可观察操作避免编译器尾跳隐藏调用归属。周期与终止 summary 输出 `logok=<接受数> logref=<拒绝数>` 快照；快照在尝试写入当前 summary 行之前读取，因此**不包含当前 summary 自身**。若当前 summary 被接受，其计数只在后续 summary 可见；若被拒绝，该行不会出现在日志中。摘要格式化只读取已有计数，不会调用 `modLog`，不存在递归写入。摘要还以 `obs/rec/d/b/h` 分别表示观察数、已记录事件数、丢弃数、保守尝试字节数和 12 个候选命中数。
 
-所有共享状态为静态生命周期。卸载 handler 只置原子停止位并立即返回，不等待也不做大 IO；依据官方 reload 顺序（unload handlers → fiber 结束、其栈不运行析构 → 宿主收回 native watchers → `DllMain` detach），无需也不存在 `nativeUnwatch`。探针 destructor 仅在仍有借用中的 watcher 时等待，借用在进入四参桥接时增加并在返回前减少；正常退出路径会先关闭 `active_`、再排空至多 4 个 batch（覆盖队列容量 128），其余计入 `dropped` 后写一次保留预算的 summary。
+单会话正文（含换行，不含 ViceHook 追加的时间戳）上限为 **700 KiB** 和 **3500 行**，并为最终 summary 预留 513 字节及 1 行；单行正文不超过 512 字节，最坏合法 summary 也严格不超过 512 字节。700 KiB/3500 行按**尝试写入**保守计费：即使宿主 `modLog` 拒绝某一行，该行仍消耗尝试行数/字节预算，从而保证正文上界不依赖宿主接收结果。该预算是单次加载会话的预算，跨多次启动时 ViceHook 会继续向同一日志追加，并由宿主在文件超过 1 MB 时轮转为 `.old.log`。
+
+所有共享状态为静态生命周期。卸载 handler 只置原子停止位并立即返回，不等待也不做大 IO；依据官方 reload 顺序（unload handlers → fiber 结束、其栈不运行析构 → 宿主收回 native watchers → `DllMain` detach），无需也不存在 `nativeUnwatch`。探针 destructor 仅在仍有借用中的 watcher 时等待，借用在进入四参桥接时增加并在返回前减少。核心 `finish()`（活动时限、总时限、预算耗尽或显式 `stop()`）会先关闭 `active_`、再排空至多 4 个 batch（覆盖队列容量 128），其余计入 `dropped` 后写一次保留预算的 summary；ASI 的 `stop()` 只在脚本 fiber 能继续执行到循环退出时可达，reload 会直接结束 fiber、进程退出也不保证调用它。因此周期 summary 与核心上限收尾是可用证据，退出/reload 的终止 summary 仍是尽力而为，不能承诺必写。
 
 ## 判读边界
 

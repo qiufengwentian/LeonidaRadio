@@ -54,10 +54,10 @@ void resolve_exports() {
     g_mod_log_ready.store(g_mod_log != nullptr, std::memory_order_release);
 }
 
-void emit_line(const char* line, std::size_t length, void*) {
+bool emit_line(const char* line, std::size_t length, void*) {
     if (!g_mod_log_ready.load(std::memory_order_acquire) ||
         line == nullptr || length == 0 || length >= 1024) {
-        return;
+        return false;
     }
     char buffer[1024];
     std::memcpy(buffer, line, length);
@@ -68,6 +68,7 @@ void emit_line(const char* line, std::size_t length, void*) {
     } else {
         g_mod_log_refused.fetch_add(1, std::memory_order_relaxed);
     }
+    return logged != FALSE;
 }
 
 bool native_exists_adapter(std::uint64_t id, void*) {
@@ -100,7 +101,11 @@ void emit_missing_optional_export(const char* name, bool present) {
     const std::string line =
         "event=radio_auto_probe_degraded degraded=" + std::string(name) +
         "_missing no_public_poll=yes";
-    emit_line(line.data(), line.size(), nullptr);
+    if (emit_line(line.data(), line.size(), nullptr)) {
+        g_counters.mod_log_accepted.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_counters.mod_log_refused.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void auto_probe_main() {
@@ -110,8 +115,8 @@ void auto_probe_main() {
     host.station_hash = station_hash_adapter;
     host.game_state = game_state_adapter;
     host.monotonic_ms = monotonic_ms_adapter;
-    host.emit_line = emit_line;
     if (g_mod_log_ready.load(std::memory_order_acquire)) {
+        host.emit_line = emit_line;
         host.native_watch = g_native_watch != nullptr ? &native_watch_adapter : nullptr;
         emit_missing_optional_export("radio_station_now", g_radio_station_now != nullptr);
         emit_missing_optional_export("game_state", g_game_state != nullptr);

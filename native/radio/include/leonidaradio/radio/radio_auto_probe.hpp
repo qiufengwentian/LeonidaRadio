@@ -84,7 +84,7 @@ struct AutoProbeHost {
     std::uint32_t (*game_state)(std::uint32_t* known, void* context) = nullptr;
     std::uint64_t (*monotonic_ms)(void* context) = nullptr;
     std::size_t (*log_bytes)(void* context) = nullptr;
-    void (*emit_line)(const char* line, std::size_t length, void* context) = nullptr;
+    bool (*emit_line)(const char* line, std::size_t length, void* context) = nullptr;
     void* context = nullptr;
 };
 
@@ -103,6 +103,8 @@ struct AutoProbeCounters {
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> lines{0};
     std::atomic<std::uint64_t> file_bytes{0};
+    std::atomic<std::uint64_t> mod_log_accepted{0};
+    std::atomic<std::uint64_t> mod_log_refused{0};
     std::array<std::atomic<std::uint64_t>, kAutoProbeCandidates.size()> hits{};
 
     AutoProbeCounters() {

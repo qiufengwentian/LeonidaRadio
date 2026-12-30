@@ -102,22 +102,25 @@ std::string format_auto_probe_summary(const AutoProbeCounters& counters,
                        " ms=" + std::to_string(host_monotonic_ms) +
                        " st=" + hex32(status_state) +
                        " kn=" + hex32(status_known) +
-                       " observations=" +
+                       " obs=" +
                        std::to_string(counters.observations.load(std::memory_order_relaxed)) +
-                       " recorded=" +
+                       " rec=" +
                        std::to_string(counters.recorded.load(std::memory_order_relaxed)) +
-                       " dropped=" +
+                       " d=" +
                        std::to_string(counters.dropped.load(std::memory_order_relaxed)) +
-                       " bytes=" +
+                       " b=" +
                        std::to_string(counters.file_bytes.load(std::memory_order_relaxed)) +
-                       " hits=";
+                       " logok=" +
+                       std::to_string(counters.mod_log_accepted.load(std::memory_order_relaxed)) +
+                       " logref=" +
+                       std::to_string(counters.mod_log_refused.load(std::memory_order_relaxed)) +
+                       " h=";
     for (std::size_t index = 0; index < kAutoProbeCandidates.size(); ++index) {
         if (index != 0) {
             text += ",";
         }
         text += std::to_string(counters.hits[index].load(std::memory_order_relaxed));
     }
-    text += " unobs_zero=yes off_infer=no";
     return text;
 }
 
@@ -208,7 +211,12 @@ bool RadioAutoProbe::emit(const std::string& line, bool reserve_for_summary) {
         }
         return false;
     }
-    host_.emit_line(line.data(), line.size(), host_.context);
+    const bool accepted = host_.emit_line(line.data(), line.size(), host_.context);
+    if (accepted) {
+        counters_.mod_log_accepted.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        counters_.mod_log_refused.fetch_add(1, std::memory_order_relaxed);
+    }
     counters_.lines.fetch_add(1, std::memory_order_relaxed);
     counters_.file_bytes.fetch_add(needed, std::memory_order_relaxed);
     return true;

@@ -37,6 +37,7 @@ struct FakeHost {
     std::size_t file_limit = kAutoProbeSessionMaxBytes;
     std::size_t line_limit = kAutoProbeSessionLines;
     bool stop_on_registration = false;
+    bool accept_mod_log = true;
     std::vector<std::string> lines;
     std::vector<std::uint64_t> watched_ids;
     std::vector<AutoProbeWatcherFn> callbacks;
@@ -79,15 +80,16 @@ std::uint64_t fake_now(void* context) {
     return static_cast<FakeHost*>(context)->now_ms;
 }
 
-void fake_emit(const char* line, std::size_t length, void* context) {
+bool fake_emit(const char* line, std::size_t length, void* context) {
     auto* host = static_cast<FakeHost*>(context);
     const std::size_t needed = length + 1;
-    if (host->lines.size() >= host->line_limit ||
+    if (!host->accept_mod_log || host->lines.size() >= host->line_limit ||
         host->written_bytes + needed > host->file_limit) {
-        return;
+        return false;
     }
     host->lines.emplace_back(line, length);
     host->written_bytes += needed;
+    return true;
 }
 
 AutoProbeHost host_api(FakeHost& fake) {
@@ -252,7 +254,7 @@ void test_ready_timeout_starts_bounded_session_and_logs_status() {
     probe.tick();
     expect(has_line(fake, "event=radio_auto_probe_summary reason=periodic"),
            "periodic summary reports cumulative hits");
-    expect(has_line(fake, "hits=1,0,"),
+    expect(has_line(fake, " h=1,0,"),
            "summary includes zero and nonzero candidate hit counts in table order");
     fake.now_ms = 14002;
     probe.tick();
@@ -421,6 +423,45 @@ void test_explicit_stop_drains_queue_and_writes_summary() {
            "repeated stop is idempotent");
 }
 
+void test_summary_exposes_modlog_snapshots_and_preserves_attempt_budget() {
+    FakeHost fake;
+    AutoProbeCounters counters;
+    RadioAutoProbe probe(host_api(fake), roomy_config(), counters);
+    start_active(fake, probe);
+    expect(counters.mod_log_accepted.load() == kAutoProbeCandidates.size() + 1 &&
+               counters.mod_log_refused.load() == 0,
+           "accepted modLog attempts are exposed with the summary snapshot semantics");
+
+    fake.accept_mod_log = false;
+    const std::uint64_t lines_before = counters.lines.load();
+    const std::uint64_t bytes_before = counters.file_bytes.load();
+    const std::uint64_t recorded_before = counters.recorded.load();
+    const std::uint64_t args[1] = {9};
+    const std::uint64_t ret[1] = {1};
+    fake.now_ms = 2050;
+    probe.on_watch(1, candidate(1).id, args, 1, ret, 1);
+    probe.tick();
+    expect(counters.lines.load() == lines_before + 1 &&
+               counters.file_bytes.load() > bytes_before &&
+               counters.recorded.load() == recorded_before + 1 &&
+               counters.mod_log_refused.load() == 1,
+           "host modLog refusal does not change the conservative attempt budget");
+
+    fake.accept_mod_log = true;
+    fake.now_ms = 7001;
+    probe.tick();
+    expect(has_line(fake, "reason=periodic") &&
+               has_line(fake, "logok=13 logref=1") &&
+               counters.mod_log_accepted.load() == 14,
+           "periodic summary snapshots prior modLog results and excludes its own line");
+
+    probe.stop();
+    expect(has_line(fake, "reason=stopped") &&
+               has_line(fake, "logok=14 logref=1") &&
+               counters.mod_log_accepted.load() == 15,
+           "terminal summary snapshots prior modLog results and excludes its own line");
+}
+
 void test_missing_api_degrades_and_watch_failure_is_logged() {
     FakeHost fake;
     AutoProbeCounters counters;
@@ -459,6 +500,10 @@ void test_maximum_legal_lines_fit_the_shared_log_bound() {
            "the maximum legal event line fits the shared 512-byte bound");
 
     AutoProbeCounters counters;
+    counters.mod_log_accepted.store(std::numeric_limits<std::uint64_t>::max(),
+                                    std::memory_order_relaxed);
+    counters.mod_log_refused.store(std::numeric_limits<std::uint64_t>::max(),
+                                   std::memory_order_relaxed);
     for (auto& hit : counters.hits) {
         hit.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_relaxed);
     }
@@ -468,11 +513,13 @@ void test_maximum_legal_lines_fit_the_shared_log_bound() {
                                   std::numeric_limits<std::uint32_t>::max());
     expect(summary.size() <= kAutoProbeMaxLogLineBytes,
            "the compact summary with all hit counts fits the shared 512-byte bound");
+    expect(summary.find(" logok=18446744073709551615 logref=18446744073709551615") !=
+               std::string::npos,
+           "summary exposes the modLog accepted and refused snapshot");
     std::size_t hit_commas = 0;
-    const auto hits_pos = summary.find("hits=");
-    if (hits_pos != std::string::npos && summary.find(' ', hits_pos) != std::string::npos) {
-        const auto hits_end = summary.find(' ', hits_pos);
-        for (std::size_t pos = hits_pos; pos < hits_end; ++pos) {
+    const auto hits_pos = summary.find(" h=");
+    if (hits_pos != std::string::npos) {
+        for (std::size_t pos = hits_pos; pos < summary.size(); ++pos) {
             if (summary[pos] == ',') {
                 ++hit_commas;
             }
@@ -493,6 +540,7 @@ int main() {
     test_concurrent_watches_copy_only_scalars_and_never_exceed_event_budget();
     test_file_limit_reserves_final_summary_and_bounds_total_log_bytes();
     test_explicit_stop_drains_queue_and_writes_summary();
+    test_summary_exposes_modlog_snapshots_and_preserves_attempt_budget();
     test_missing_api_degrades_and_watch_failure_is_logged();
     test_maximum_legal_lines_fit_the_shared_log_bound();
     if (failures != 0) {
