@@ -291,6 +291,15 @@ bool official_v142_opt_in_enabled() {
     return value != nullptr && std::string(value) == "1";
 }
 
+bool copy_fixture_file(const std::filesystem::path& from,
+                       const std::filesystem::path& to) {
+    std::error_code error;
+    std::filesystem::copy_file(
+        from, to, std::filesystem::copy_options::overwrite_existing, error);
+    expect(!error, "fixture file is restored: " + to.string());
+    return !error;
+}
+
 void pump_messages(std::uint32_t milliseconds = 0) {
     const ULONGLONG start = GetTickCount64();
     do {
@@ -654,6 +663,24 @@ void test_directory_association_selection_unlink_and_persistence() {
               *port.snapshot().selected_locale == selected_locale_before);
         CHECK(read_file(second_pack / "radio.sqlite") == radio_hash_before);
 
+        remove_fixture_file(external / "radio.sqlite");
+        port.submit({ResourceRequestKind::refresh, L"", ""});
+        const ResourceSnapshot missing = port.snapshot();
+        const ResourcePackSnapshot* preserved = find_pack(missing, external);
+        CHECK(preserved != nullptr && preserved->selected &&
+              preserved->external_readonly && !preserved->selectable);
+        CHECK(missing.selected_locale.has_value() &&
+              *missing.selected_locale == selected_locale_before);
+        CHECK(missing.task.failed_count == 0);
+        leonidaradio::resources::QueryResult disappeared;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  disappeared) == ManagerError::pack_not_found &&
+              !disappeared.cue.has_value());
+        copy_fixture_file(
+            worktree_root() / "native" / "resources" / "tests" / "fixtures" /
+                "official_demo_native_identity.sqlite",
+            external / "radio.sqlite");
         port.submit({ResourceRequestKind::unlink_external,
                      second_pack.wstring(), "es-419"});
         CHECK(port.snapshot().packs.size() == 1);
@@ -685,6 +712,7 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(reopened.packs.size() == 1);
         const ResourcePackSnapshot* pack = find_pack(reopened, external);
         CHECK(pack != nullptr && pack->selected && pack->external_readonly);
+        CHECK(pack != nullptr && pack->selectable);
         CHECK(reopened.selected_locale.has_value() && *reopened.selected_locale == "es-419");
 
         port.submit({ResourceRequestKind::unlink_external, external.wstring(), ""});

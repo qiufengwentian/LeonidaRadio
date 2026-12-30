@@ -619,6 +619,7 @@ struct LanguageResourceService::Impl {
         } else {
             next.packs.push_back(preserved);
         }
+        next.packs.back().selectable = false;
         next.selected_locale = preserved.locale;
     }
 
@@ -1542,6 +1543,7 @@ struct LanguageResourceService::Impl {
             entry.updated_at = std::wstring(pack.updated_at.begin(), pack.updated_at.end());
             entry.coverage = format_coverage(pack);
             entry.external_readonly = pack.external;
+            entry.selectable = pack.selectable;
             entry.selected = view.selected_path.has_value() &&
                              normalize_absolute_path(pack.path) ==
                                  normalize_absolute_path(*view.selected_path);

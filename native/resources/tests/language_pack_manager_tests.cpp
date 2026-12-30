@@ -266,12 +266,23 @@ void test_associate_select_and_real_query() {
     expect(read_file(external / "radio.sqlite") == radio_before &&
                read_file(external / "pack.json") == manifest_before,
            "external directory remains byte-for-byte read-only");
+
     const std::filesystem::path managed = companion / "resources" / "managed-pack";
     prepare_external_directory(managed);
+    expect(manager.associate_directory(managed) == ManagerError::none,
+           "pack stored under the companion directory is associated");
+    const ManagerSnapshot with_managed = manager.snapshot();
+    const auto managed_pack = std::find_if(
+        with_managed.packs.begin(), with_managed.packs.end(),
+        [&](const auto& pack) { return pack.path == managed; });
+    expect(managed_pack != with_managed.packs.end() &&
+               !managed_pack->external && managed_pack->selectable,
+           "companion-managed pack is distinguished from an external library");
 }
 
 void test_explicit_locale_and_path_queries_are_readonly_and_fail_closed() {
-    const std::filesystem::path companion = test_output() / "explicit-query-companion";
+    const std::filesystem::path companion =
+        test_output() / "explicit-query-same-locale-companion";
     const std::filesystem::path es_pack = test_output() / "explicit-query-es";
     const std::filesystem::path fr_pack = test_output() / "explicit-query-fr";
     const std::filesystem::path jp_pack = test_output() / "explicit-query-jp";
