@@ -907,75 +907,98 @@ bool plugin_tag_is_valid(const std::string& latest) {
 }
 
 struct PluginUpdateWorkerContext {
-    std::shared_ptr<SettingsControl> control;
+    // 声明顺序保证回调捕获先于模块引用销毁，pin 覆盖整个后台调用和收尾。
+    hud::detail::PortModulePin module_pin;
     std::function<SettingsOptions::PluginUpdateResponse(
         const std::atomic<bool>& stop_requested)> fetch;
-    hud::detail::PortModulePin module_pin;
+    std::shared_ptr<SettingsControl> control;
 };
 
 }  // namespace
 
 DWORD WINAPI plugin_update_worker_entry(void* parameter) noexcept {
-    std::unique_ptr<PluginUpdateWorkerContext> context(
-        static_cast<PluginUpdateWorkerContext*>(parameter));
-    if (context == nullptr || context->control == nullptr) {
-        return 0;
-    }
-    std::shared_ptr<SettingsControl> owner = context->control;
-    SettingsControl& control = *owner;
-    SettingsOptions::PluginUpdateResponse response;
-    SettingsDiagnostics::PluginUpdateSnapshot next;
-    try {
-        response = context->fetch(control.plugin_update_stop_requested);
-    } catch (...) {
-        response = {};
-    }
-    // 释放由 worker 持有的 std::function 与模块 pin 之后才结束线程；
-    // 控制块和 loader 引用由 context/owner 维持到函数返回。
-    context->fetch = {};
-    context->module_pin.release_handle();
-    const std::string current_version = control.options.plugin_version;
-    const bool stopped =
-        control.plugin_update_stop_requested.load(std::memory_order_acquire);
+    HMODULE module_to_release = nullptr;
     {
-        std::lock_guard lock(control.mutex);
-        next = control.diagnostics.plugin_update;
-    }
-    if (stopped || control.plugin_update_stop_requested.load(std::memory_order_acquire) ||
-        control.shutting_down || control.resource_stopped) {
-        return 0;
-    }
-    if (!response.transport_ok) {
-        next.state = SettingsDiagnostics::PluginUpdateState::offline;
-    } else if (!response.latest_tag.empty() &&
-               response.latest_tag.size() <= 64 &&
-               plugin_tag_is_newer(
-                   version_tag_of(current_version),
-                   response.latest_tag)) {
-        next.state = SettingsDiagnostics::PluginUpdateState::update_available;
-        next.latest_tag = response.latest_tag;
-        next.download_url = is_web_url(response.releases_url)
-            ? response.releases_url
-            : std::wstring{};
-    } else if (plugin_tag_is_valid(response.latest_tag)) {
-        next.state = SettingsDiagnostics::PluginUpdateState::up_to_date;
-    } else {
-        next.state = SettingsDiagnostics::PluginUpdateState::invalid_response;
-    }
-    bool notify = false;
-    {
-        std::lock_guard lock(control.mutex);
-        next.request_count += 1;
-        if (!control.resource_stopped && !control.shutting_down &&
-            !control.plugin_update_stop_requested.load(std::memory_order_acquire)) {
-            control.diagnostics.plugin_update = next;
-            control.plugin_update_running = false;
-            control.plugin_update_pending = true;
-            notify = true;
+        std::unique_ptr<PluginUpdateWorkerContext> context(
+            static_cast<PluginUpdateWorkerContext*>(parameter));
+        if (context != nullptr && context->control != nullptr) {
+            SettingsControl& control = *context->control;
+            bool notify = false;
+            try {
+                SettingsOptions::PluginUpdateResponse response;
+                try {
+                    response = context->fetch(control.plugin_update_stop_requested);
+                } catch (...) {
+                    response = {};
+                }
+                const std::string current_version = control.options.plugin_version;
+                SettingsDiagnostics::PluginUpdateSnapshot next;
+                {
+                    std::lock_guard lock(control.mutex);
+                    next = control.diagnostics.plugin_update;
+                }
+                if (!response.transport_ok) {
+                    next.state = SettingsDiagnostics::PluginUpdateState::offline;
+                } else if (!response.latest_tag.empty() &&
+                           response.latest_tag.size() <= 64 &&
+                           plugin_tag_is_newer(
+                               version_tag_of(current_version),
+                               response.latest_tag)) {
+                    next.state =
+                        SettingsDiagnostics::PluginUpdateState::update_available;
+                    next.latest_tag = response.latest_tag;
+                    next.download_url = is_web_url(response.releases_url)
+                        ? response.releases_url
+                        : std::wstring{};
+                } else if (plugin_tag_is_valid(response.latest_tag)) {
+                    next.state = SettingsDiagnostics::PluginUpdateState::up_to_date;
+                } else {
+                    next.state =
+                        SettingsDiagnostics::PluginUpdateState::invalid_response;
+                }
+                {
+                    std::lock_guard lock(control.mutex);
+                    control.plugin_update_running = false;
+                    if (control.resource_stopped || control.shutting_down ||
+                        control.plugin_update_stop_requested.load(
+                            std::memory_order_acquire)) {
+                        control.plugin_update_pending = false;
+                    } else {
+                        next.request_count += 1;
+                        control.diagnostics.plugin_update = next;
+                        control.plugin_update_pending = true;
+                        notify = true;
+                    }
+                }
+            } catch (...) {
+                std::lock_guard lock(control.mutex);
+                control.plugin_update_running = false;
+                if (control.resource_stopped || control.shutting_down ||
+                    control.plugin_update_stop_requested.load(
+                        std::memory_order_acquire)) {
+                    control.plugin_update_pending = false;
+                } else {
+                    control.diagnostics.plugin_update.state =
+                        SettingsDiagnostics::PluginUpdateState::offline;
+                    control.diagnostics.plugin_update.latest_tag.clear();
+                    control.diagnostics.plugin_update.download_url.clear();
+                    control.plugin_update_pending = true;
+                    notify = true;
+                }
+            }
+            if (notify) {
+                post_plugin_update(control);
+            }
+        }
+        if (context != nullptr) {
+            module_to_release = context->module_pin.handle;
+            context->module_pin.handle = nullptr;
         }
     }
-    if (notify) {
-        post_plugin_update(control);
+    if (module_to_release != nullptr) {
+        // 这是 GetModuleHandleExW 取得的拥有引用；全部回调、捕获和共享控制
+        // 已在本作用域外销毁，当前线程只通过不返回的 API 释放最后模块引用。
+        FreeLibraryAndExitThread(module_to_release, 0);
     }
     return 0;
 }
@@ -995,74 +1018,143 @@ void stop_plugin_update_worker(SettingsControl& control) noexcept {
     }
 }
 
-bool try_check_plugin_update(SettingsControl& control) noexcept {
-    bool accepted = false;
-    hud::detail::PortModulePin module_pin;
+bool wait_plugin_update_worker(
+    SettingsControl& control,
+    std::uint32_t timeout_ms) noexcept {
+    HANDLE thread = nullptr;
     {
         std::lock_guard lock(control.mutex);
-        if (control.shutting_down || control.resource_stopped) {
-            return false;
+        thread = control.plugin_update_thread;
+    }
+    if (thread == nullptr) {
+        return true;
+    }
+    if (WaitForSingleObject(thread, timeout_ms) != WAIT_OBJECT_0) {
+        return false;
+    }
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.plugin_update_thread == thread) {
+            control.plugin_update_thread = nullptr;
+            CloseHandle(thread);
         }
-        if (!control.options.fetch_plugin_release ||
-            control.options.plugin_version.empty()) {
-            return false;
+    }
+    return true;
+}
+
+bool try_check_plugin_update(SettingsControl& control) noexcept {
+    std::lock_guard lifecycle_lock(control.lifecycle_mutex);
+    for (;;) {
+        HANDLE finishing_thread = nullptr;
+        bool duplicate = false;
+        {
+            std::lock_guard lock(control.mutex);
+            if (control.shutting_down || control.resource_stopped) {
+                return false;
+            }
+            if (!control.options.fetch_plugin_release ||
+                control.options.plugin_version.empty()) {
+                return false;
+            }
+            if (control.plugin_update_thread != nullptr) {
+                if (WaitForSingleObject(control.plugin_update_thread, 0) ==
+                    WAIT_OBJECT_0) {
+                    CloseHandle(control.plugin_update_thread);
+                    control.plugin_update_thread = nullptr;
+                } else if (!control.plugin_update_running) {
+                    finishing_thread = control.plugin_update_thread;
+                }
+            }
+            if (finishing_thread == nullptr && control.plugin_update_running) {
+                control.diagnostics.plugin_update.duplicate_rejected_count += 1;
+                control.plugin_update_pending = true;
+                duplicate = true;
+            }
         }
-        if (control.plugin_update_running) {
-            control.diagnostics.plugin_update.duplicate_rejected_count += 1;
-            control.plugin_update_pending = true;
+        if (duplicate) {
             post_plugin_update(control);
             return false;
         }
-        if (control.options.hold_module_reference) {
-            HMODULE module = nullptr;
-            if (GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    reinterpret_cast<LPCWSTR>(&detail::settings_ui_thread),
-                    &module) == FALSE ||
-                module == nullptr) {
-                return false;
+        if (finishing_thread == nullptr) {
+            break;
+        }
+        (void)WaitForSingleObject(finishing_thread, INFINITE);
+    }
+
+    hud::detail::PortModulePin module_pin;
+    if (control.options.hold_module_reference) {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&plugin_update_worker_entry),
+                &module) == FALSE ||
+            module == nullptr) {
+            return false;
+        }
+        module_pin = hud::detail::PortModulePin(module);
+    }
+
+    std::unique_ptr<PluginUpdateWorkerContext> context;
+    try {
+        context = std::make_unique<PluginUpdateWorkerContext>();
+        context->control = control.shared_from_this();
+        context->fetch = control.options.fetch_plugin_release;
+        context->module_pin = std::move(module_pin);
+    } catch (...) {
+        bool notify = false;
+        {
+            std::lock_guard lock(control.mutex);
+            if (!control.shutting_down && !control.resource_stopped) {
+                control.diagnostics.plugin_update.state =
+                    SettingsDiagnostics::PluginUpdateState::offline;
+                control.plugin_update_pending = true;
+                notify = true;
             }
-            if (!module_pin.retain_from(
-                    hud::detail::PortModulePin(module))) {
-                return false;
-            }
+        }
+        if (notify) {
+            post_plugin_update(control);
+        }
+        return false;
+    }
+
+    bool notify = false;
+    PluginUpdateWorkerContext* raw_context = nullptr;
+    HANDLE thread = nullptr;
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.shutting_down || control.resource_stopped ||
+            control.plugin_update_running ||
+            control.plugin_update_thread != nullptr) {
+            return false;
         }
         control.plugin_update_running = true;
         control.plugin_update_stop_requested.store(false, std::memory_order_release);
         control.diagnostics.plugin_update.state =
             SettingsDiagnostics::PluginUpdateState::checking;
         control.plugin_update_pending = true;
-        accepted = true;
-    }
-    auto context = std::make_unique<PluginUpdateWorkerContext>();
-    context->control = control.shared_from_this();
-    context->fetch = control.options.fetch_plugin_release;
-    context->module_pin = std::move(module_pin);
-    HANDLE thread = nullptr;
-    {
-        std::lock_guard lock(control.mutex);
-        if (control.plugin_update_stop_requested.load(std::memory_order_acquire) ||
-            control.shutting_down || control.resource_stopped) {
-            return false;
-        }
         // 在 mutex 内启动 worker：只有 stop/ shutting_down 能中止提交，
         // 使 stop_requested 与 request_stop 之间不会产生丢失的停止信号。
+        raw_context = context.release();
         thread = CreateThread(
-            nullptr, 0, &plugin_update_worker_entry, context.get(), 0, nullptr);
+            nullptr, 0, &plugin_update_worker_entry, raw_context, 0, nullptr);
+        if (thread != nullptr) {
+            control.plugin_update_thread = thread;
+        } else {
+            context.reset(raw_context);
+            control.plugin_update_running = false;
+            control.diagnostics.plugin_update.state =
+                SettingsDiagnostics::PluginUpdateState::offline;
+            control.plugin_update_pending = true;
+            notify = true;
+        }
     }
     if (thread == nullptr) {
-        std::lock_guard lock(control.mutex);
-        control.plugin_update_running = false;
-        control.diagnostics.plugin_update.state =
-            SettingsDiagnostics::PluginUpdateState::offline;
-        control.plugin_update_pending = true;
-        post_plugin_update(control);
+        if (notify) {
+            post_plugin_update(control);
+        }
         return false;
     }
-    context.release();
-    CloseHandle(thread);
-    return accepted;
+    return true;
 }
 
 void apply_mutation(
@@ -1214,6 +1306,10 @@ using namespace leonidaradio::hud;
 
 detail::SettingsControl::~SettingsControl() {
     resource_observer_lease = {};
+    if (plugin_update_thread != nullptr) {
+        CloseHandle(plugin_update_thread);
+        plugin_update_thread = nullptr;
+    }
     if (ui_thread != nullptr) {
         // 析构只在调用方已经证明 UI 线程退出后发生；安全关闭遗留句柄。
         CloseHandle(ui_thread);
@@ -1869,6 +1965,7 @@ bool SettingsController::wait_until_exited(
         return true;
     }
     std::lock_guard lifecycle_lock(control_->lifecycle_mutex);
+    const ULONGLONG exit_started = GetTickCount64();
     if (!detail::wait_ui_thread(*control_, timeout_ms)) {
         return false;
     }
@@ -1888,7 +1985,15 @@ bool SettingsController::wait_until_exited(
     control_->resource_changed.notify_all();
     detail::stop_plugin_update_worker(*control_);
     released_observer = {};
-    return detail::stop_owned_overlay(owned_overlay);
+    const bool overlay_exited = detail::stop_owned_overlay(owned_overlay);
+    const ULONGLONG elapsed = GetTickCount64() - exit_started;
+    const std::uint32_t remaining_ms =
+        elapsed >= timeout_ms
+            ? 0
+            : timeout_ms - static_cast<std::uint32_t>(elapsed);
+    const bool plugin_exited =
+        detail::wait_plugin_update_worker(*control_, remaining_ms);
+    return overlay_exited && plugin_exited;
 }
 
 }  // namespace leonidaradio::settings
