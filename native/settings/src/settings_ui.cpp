@@ -438,9 +438,14 @@ const wchar_t* hotkey_action_label(UiLanguage language, HotkeyAction action) noe
         : simplified[index];
 }
 
-std::wstring hotkey_binding_text(const HotkeyBinding& binding) {
+std::wstring hotkey_binding_text(
+    const HotkeyBinding& binding,
+    UiLanguage language) {
     if (binding == HotkeyBinding{}) {
-        return L"未绑定";
+        if (language == UiLanguage::english) return L"Unbound";
+        return language == UiLanguage::traditional_chinese
+            ? L"未綁定"
+            : L"未绑定";
     }
     std::wstring result;
     if ((binding.modifiers & MOD_CONTROL) != 0) result += L"Ctrl+";
@@ -488,6 +493,19 @@ std::wstring hotkey_binding_text(const HotkeyBinding& binding) {
         }
     }
     return result;
+}
+
+std::wstring hotkey_unavailable_text(
+    UiLanguage language,
+    HotkeyAction action) {
+    const std::wstring label = hotkey_action_label(language, action);
+    if (language == UiLanguage::english) {
+        return L"Not available yet: " + label;
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        return L"尚未接入「" + label + L"」";
+    }
+    return L"尚未接入“" + label + L"”";
 }
 
 std::wstring hotkey_feedback_text(
@@ -1125,6 +1143,20 @@ bool apply_hotkey_bindings(
                 target[index] == HotkeyBinding{}) {
                 continue;
             }
+            bool released_by_this_transaction = false;
+            for (const auto released_action : kHotkeyActions) {
+                const std::size_t released_index =
+                    static_cast<std::size_t>(released_action);
+                if (target[released_index] != previous[released_index] &&
+                    same_hotkey_combination(
+                        target[index], previous[released_index])) {
+                    released_by_this_transaction = true;
+                    break;
+                }
+            }
+            if (released_by_this_transaction) {
+                continue;
+            }
             if (register_hotkey_boundary(
                     window,
                     static_cast<int>(kHotkeyProbeId),
@@ -1262,6 +1294,49 @@ bool apply_hotkey_reset(SettingsControl& control) noexcept {
     return apply_hotkey_bindings(
         control, defaults.hotkeys, HotkeyAction::toggle_settings);
 }
+
+void set_hotkey_capture_state(
+    SettingsControl& control,
+    HotkeyAction action,
+    bool active) noexcept {
+    const HWND window = control.window.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.shutting_down) {
+            return;
+        }
+        control.hotkey_capture_active = active;
+        if (active) {
+            control.hotkey_capture_action = action;
+            control.diagnostics.hotkey_feedback.clear();
+            control.diagnostics.hotkey_feedback_error = false;
+        }
+        publish_locked(control);
+    }
+    if (window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+void publish_hotkey_unavailable(
+    SettingsControl& control,
+    HotkeyAction action) noexcept {
+    const HWND window = control.window.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.shutting_down) {
+            return;
+        }
+        control.diagnostics.hotkey_feedback = hotkey_unavailable_text(
+            control.state_snapshot.ui_language, action);
+        control.diagnostics.hotkey_feedback_error = true;
+        publish_locked(control);
+    }
+    if (window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
 void fill_round(
     ID2D1HwndRenderTarget* target,
     ID2D1SolidColorBrush* brush,
@@ -2265,11 +2340,13 @@ void paint_window(HWND window) noexcept {
                         : language == UiLanguage::traditional_chinese
                             ? L"請按按鍵..."
                             : L"请按按键...")
-                    : hotkey_binding_text(state.hotkeys[index]);
+                    : hotkey_binding_text(state.hotkeys[index], language);
+                const bool unbound =
+                    state.hotkeys[index] == HotkeyBinding{};
                 draw_ui_centered(ui, *resources.ui_layouts, binding_text.c_str(),
                     12.0, (bind_rect.left + bind_rect.right) / 2.0,
                     bind_rect.top + 20.0,
-                    capturing || binding_text != L"未绑定"
+                    capturing || !unbound
                         ? 0xFF8CE5E8u : 0xFF8B9AA4u);
                 const RECT& clear_rect = d.hotkey_clear_rects[index];
                 fill_round(target, brush, clear_rect, 0x0FFFFFFFu, 0.35, 5.0f);
@@ -2848,17 +2925,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                 if (!control.options.register_hotkey) {
                     return;
                 }
-                std::lock_guard lock(control.mutex);
-                control.hotkey_capture_active = true;
-                control.hotkey_capture_action = action;
-                control.diagnostics.hotkey_capture_active = true;
-                control.diagnostics.hotkey_capture_action = action;
-                control.diagnostics.hotkey_feedback.clear();
-                publish_locked(control);
-                const HWND window = control.window.load(std::memory_order_acquire);
-                if (window != nullptr) {
-                    InvalidateRect(window, nullptr, FALSE);
-                }
+                set_hotkey_capture_state(control, action, true);
                 return;
             }
         }
@@ -2954,6 +3021,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 return 0;
             }
             case WM_KEYDOWN:
+            case WM_SYSKEYDOWN:
             {
                 bool open = false;
                 SettingsPage page = SettingsPage::appearance;
@@ -2969,8 +3037,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 if (!open) return 0;
                 if (capturing) {
                     if (wparam == VK_ESCAPE) {
-                        PostMessageW(window, kMessageHotkeyCapture,
-                            MAKEWPARAM(static_cast<WORD>(capture_action), 1), 0);
+                        set_hotkey_capture_state(
+                            *control, capture_action, false);
                         return 0;
                     }
                     const HotkeyBinding binding = capture_hotkey_binding(
@@ -2978,18 +3046,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     if (binding == HotkeyBinding{}) {
                         return 0;
                     }
-                    PostMessageW(window, kMessageHotkeyCapture,
-                        MAKEWPARAM(static_cast<WORD>(capture_action), 1), 0);
-                    if (!apply_hotkey_binding(*control, capture_action, binding)) {
-                        std::lock_guard lock(control->mutex);
-                        control->diagnostics.hotkey_feedback = hotkey_feedback_text(
-                            control->state_snapshot.ui_language,
-                            capture_action, true, false);
-                        control->diagnostics.hotkey_feedback_error = true;
-                        publish_locked(*control);
-                    }
-                    InvalidateRect(window, nullptr, FALSE);
+                    (void)apply_hotkey_binding(
+                        *control, capture_action, binding);
+                    set_hotkey_capture_state(
+                        *control, capture_action, false);
                     return 0;
+                }
+                if (message == WM_SYSKEYDOWN) {
+                    return DefWindowProcW(window, message, wparam, lparam);
                 }
                 if (wparam == VK_ESCAPE) {
                     request_window_close(control, true);
@@ -3032,6 +3096,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                         control->open = false;
                         control->drag_track = false;
                         control->capture_active = false;
+                        control->hotkey_capture_active = false;
                         control->suppress_focus_loss = false;
                         publish_locked(*control);
                     }
@@ -3090,6 +3155,18 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 (void)apply_hotkey_binding(*control, action, binding);
                 return 0;
             }
+            case kMessageHotkeyCapture:
+            {
+                const HotkeyAction action =
+                    static_cast<HotkeyAction>(LOWORD(wparam));
+                if (HIWORD(wparam) != 0) {
+                    set_hotkey_capture_state(*control, action, false);
+                } else if (control->options.register_hotkey &&
+                           is_hotkey_action(action)) {
+                    set_hotkey_capture_state(*control, action, true);
+                }
+                return 0;
+            }
             case kMessageHotkeyReset:
             {
                 (void)apply_hotkey_reset(*control);
@@ -3138,18 +3215,20 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                         id == kSettingsHotkeyId ||
                         id == hotkey_id_for(HotkeyAction::toggle_settings);
                     bool open = false;
+                    HotkeyAction action = HotkeyAction::toggle_settings;
                     HotkeyBinding binding{};
                     {
                         std::lock_guard lock(control->mutex);
                         open = control->open;
-                        const HotkeyAction action = id == kSettingsHotkeyId
+                        action = id == kSettingsHotkeyId
                             ? HotkeyAction::toggle_settings
                             : static_cast<HotkeyAction>(id - kHotkeyIdBase);
                         binding = control->state_snapshot.hotkeys[
                             static_cast<std::size_t>(action)];
                         const UINT expected_flags =
                             binding.modifiers & ~MOD_NOREPEAT;
-                        if (static_cast<UINT>(LOWORD(lparam)) != expected_flags ||
+                        if (binding == HotkeyBinding{} ||
+                            static_cast<UINT>(LOWORD(lparam)) != expected_flags ||
                             static_cast<UINT>(HIWORD(lparam)) !=
                                 binding.virtual_key) {
                             return 0;
@@ -3160,6 +3239,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                             request_window_close(control, true);
                         } else {
                             request_window_open(control);
+                        }
+                    } else {
+                        bool dispatched = false;
+                        const auto& dispatch = control->options.dispatch_hotkey;
+                        if (dispatch) {
+                            try {
+                                dispatched = dispatch(action);
+                            } catch (...) {
+                                dispatched = false;
+                            }
+                        }
+                        if (!dispatched) {
+                            publish_hotkey_unavailable(*control, action);
                         }
                     }
                 }
@@ -3176,6 +3268,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 control->focused = false;
                 control->drag_track = false;
                 control->capture_active = false;
+                control->hotkey_capture_active = false;
                 publish_locked(*control);
                 if (GetCapture() == window) {
                     ReleaseCapture();
@@ -3519,6 +3612,7 @@ void request_window_open(SettingsControl* control) noexcept {
         control->open = true;
         control->focused = false;
         control->page = SettingsPage::appearance;
+        control->hotkey_capture_active = false;
         control->diagnostics.focused_control = "nav.0";
         layout_rects(*control);
         control->preview_channel = PreviewChannel::lyrics;
@@ -3571,6 +3665,7 @@ void request_window_close(SettingsControl* control, bool hidden) noexcept {
         control->focused = false;
         control->drag_track = false;
         control->capture_active = false;
+        control->hotkey_capture_active = false;
         control->page = SettingsPage::appearance;
         if (suppression_applied) {
             control->suppress_focus_loss = previous_suppress_focus_loss;

@@ -294,22 +294,39 @@ UINT detail::hotkey_id_for(HotkeyAction action) noexcept {
 
 HotkeyBinding detail::capture_hotkey_binding(WPARAM wparam, LPARAM lparam) noexcept {
     const UINT key = static_cast<UINT>(wparam);
-    const UINT os_flags = static_cast<UINT>(HIWORD(lparam)) & 0xFFu;
     if (key < 0x01 || key > 0xFE) {
         return {};
     }
+    switch (key) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+        case VK_LWIN:
+        case VK_RWIN:
+            return {};
+        default:
+            break;
+    }
     UINT modifiers = MOD_NOREPEAT;
-    if ((os_flags & MOD_ALT) != 0 || (GetKeyState(VK_MENU) & 0x8000) != 0) {
+    constexpr LPARAM kAltContextBit = static_cast<LPARAM>(1) << 29;
+    if ((lparam & kAltContextBit) != 0 ||
+        (GetKeyState(VK_MENU) & 0x8000) != 0) {
         modifiers |= MOD_ALT;
     }
-    if ((os_flags & MOD_CONTROL) != 0 ||
-        (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
         modifiers |= MOD_CONTROL;
     }
-    if ((os_flags & MOD_SHIFT) != 0 || (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
         modifiers |= MOD_SHIFT;
     }
-    if ((os_flags & MOD_WIN) != 0) {
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0 ||
+        (GetKeyState(VK_RWIN) & 0x8000) != 0) {
         modifiers |= MOD_WIN;
     }
     return HotkeyBinding{modifiers, key};
@@ -421,6 +438,8 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.page = control.page;
     diag.focused = control.focused;
     diag.capture_active = control.capture_active;
+    diag.hotkey_capture_active = control.hotkey_capture_active;
+    diag.hotkey_capture_action = control.hotkey_capture_action;
     diag.state = control.state_snapshot;
     diag.resources = control.resource_snapshot_value;
     diag.resource_guidance_deferred = control.resource_guidance_deferred;

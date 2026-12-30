@@ -327,6 +327,9 @@ struct SettingsOptions {
     std::wstring adapter_name;
     bool allow_warp_fallback = true;
     bool register_hotkey = true;
+    // 非设置动作的通用派发边界，在设置窗口线程调用；
+    // 返回 false 或缺省时窗口显示本地化不可用反馈。
+    std::function<bool(HotkeyAction)> dispatch_hotkey;
     bool hold_module_reference = false;
     void (*exit_observer)(void*) noexcept = nullptr;
     void* exit_observer_context = nullptr;

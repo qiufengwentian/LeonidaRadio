@@ -83,6 +83,7 @@ if(BUILD_TESTING)
         persistence
         hotkey
         hotkey-rebind
+        hotkey-capture-ui
         captions
         port
         language

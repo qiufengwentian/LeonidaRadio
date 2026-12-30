@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -609,6 +610,42 @@ public:
         return false;
     }
 
+    // 受控边界按 RegisterHotKey 文档模拟按住按键：
+    // MOD_NOREPEAT 只产生一次 WM_HOTKEY，否则每个重复事件各产生一次。
+    std::size_t hold_registered_key(
+        HWND window,
+        int id,
+        UINT virtual_key,
+        std::size_t repeat_events) const noexcept {
+        UINT modifiers = 0;
+        {
+            std::lock_guard lock(mutex_);
+            bool found = false;
+            for (std::size_t index = 0; index < count_; ++index) {
+                const Entry& entry = entries_[index];
+                if (entry.window == window && entry.id == id &&
+                    entry.virtual_key == virtual_key) {
+                    modifiers = entry.modifiers;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return 0;
+            }
+        }
+        const std::size_t deliveries =
+            (modifiers & MOD_NOREPEAT) != 0 ? 1 : repeat_events;
+        const LPARAM lparam =
+            MAKELPARAM(modifiers & ~MOD_NOREPEAT, virtual_key);
+        for (std::size_t index = 0; index < deliveries; ++index) {
+            if (PostMessageW(window, WM_HOTKEY, id, lparam) == FALSE) {
+                return index;
+            }
+        }
+        return deliveries;
+    }
+
 private:
     struct Entry {
         HWND window = nullptr;
@@ -759,6 +796,18 @@ void click_client(HWND window, POINT point) {
     PostMessageW(window, WM_MOUSEMOVE, 0, lparam);
     PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, lparam);
     PostMessageW(window, WM_LBUTTONUP, 0, lparam);
+}
+
+std::size_t count_text_occurrences(
+    const std::wstring& text,
+    const std::wstring& needle) {
+    std::size_t count = 0;
+    std::size_t offset = 0;
+    while ((offset = text.find(needle, offset)) != std::wstring::npos) {
+        ++count;
+        offset += needle.size();
+    }
+    return count;
 }
 
 void test_defaults_and_spacing_endpoints() {
@@ -1439,6 +1488,43 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
             default_settings_binding.virtual_key));
     }
 
+    // 另一动作暂持默认组合时，恢复默认必须识别该内部占用并在同一事务内释放。
+    CHECK(controller->clear_hotkey(HotkeyAction::toggle_settings));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                HotkeyBinding{};
+    }));
+    CHECK(controller->set_hotkey(
+        HotkeyAction::toggle_lyrics, default_settings_binding));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_lyrics)] ==
+                default_settings_binding;
+    }));
+    CHECK(controller->reset_hotkeys());
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.state.hotkeys == defaults.hotkeys &&
+            !current.hotkey_feedback_error;
+    }));
+    if (controlled_registration != nullptr && own_settings_window() != nullptr) {
+        CHECK(controlled_registration->has_registration(
+            own_settings_window(),
+            static_cast<int>(detail::hotkey_id_for(
+                HotkeyAction::toggle_settings)),
+            default_settings_binding.modifiers,
+            default_settings_binding.virtual_key));
+        CHECK(!controlled_registration->has_registration(
+            own_settings_window(),
+            static_cast<int>(detail::hotkey_id_for(
+                HotkeyAction::toggle_lyrics)),
+            default_settings_binding.modifiers,
+            default_settings_binding.virtual_key));
+    }
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.hotkeys == defaults.hotkeys);
+
     CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
     CHECK(wait_until(2000, [&]() {
         return controller->diagnostics().state.hotkeys[
@@ -1522,6 +1608,381 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
         pump_messages(60);
     }
 }
+
+void test_hotkey_capture_ui_and_unavailable_feedback() {
+    HostWindow host;
+    CHECK(host.create(80, 60, 1280, 800));
+    if (host.hwnd == nullptr || !bring_to_foreground_best_effort(host.hwnd)) {
+        report_environment_skip("hotkey-capture-ui", host.hwnd);
+        environment_unsupported = true;
+        return;
+    }
+    pump_messages(80);
+
+    ControlledHotkeyRegistration controlled_registration;
+    hotkey_registration_controlled = true;
+    std::array<std::atomic<int>, 7> dispatch_counts{};
+    std::atomic<bool> dispatch_available{true};
+    SettingsOptions options;
+    options.config_path = test_config(L"hotkey-capture-ui");
+    options.font_path = font_path();
+    options.owner_window = host.hwnd;
+    options.dispatch_hotkey = [&](HotkeyAction action) {
+        const std::size_t index = static_cast<std::size_t>(action);
+        if (index < dispatch_counts.size()) {
+            dispatch_counts[index].fetch_add(1, std::memory_order_relaxed);
+        }
+        return dispatch_available.load(std::memory_order_acquire);
+    };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    CHECK(controller != nullptr);
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(3000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.running && current.hotkey_registered;
+    }));
+    CHECK(controller->set_open(true));
+    CHECK(wait_until(3000, [&]() {
+        const HWND window = own_settings_window();
+        return controller->diagnostics().open && window != nullptr &&
+            window_has_real_foreground_and_focus(window);
+    }));
+    CHECK(controller->select_page(SettingsPage::hotkeys));
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.page == SettingsPage::hotkeys &&
+            current.hotkey_bind_rects[0].right >
+                current.hotkey_bind_rects[0].left;
+    }));
+
+    const auto force_hotkey_page_paint = [&](
+        UiLanguage language,
+        const wchar_t* nav) {
+        SettingsDiagnostics current;
+        return wait_until(2500, [&]() {
+            const HWND window = own_settings_window();
+            if (window != nullptr) {
+                InvalidateRect(window, nullptr, FALSE);
+                UpdateWindow(window);
+            }
+            current = controller->diagnostics();
+            return current.page == SettingsPage::hotkeys &&
+                current.state.ui_language == language &&
+                current.visible_ui_text.find(nav) != std::wstring::npos;
+        });
+    };
+
+    // 六个空绑定在三种界面语言下都必须显示当地文案，不能把简中当颜色哨兵。
+    CHECK(controller->set_ui_language(UiLanguage::simplify_chinese));
+    CHECK(force_hotkey_page_paint(UiLanguage::simplify_chinese, L"快捷键"));
+    CHECK(count_text_occurrences(
+        controller->diagnostics().visible_ui_text, L"未绑定") == 6);
+    CHECK(controller->set_ui_language(UiLanguage::traditional_chinese));
+    CHECK(force_hotkey_page_paint(UiLanguage::traditional_chinese, L"快速鍵"));
+    CHECK(count_text_occurrences(
+        controller->diagnostics().visible_ui_text, L"未綁定") == 6);
+    CHECK(controller->diagnostics().visible_ui_text.find(L"未绑定") ==
+          std::wstring::npos);
+    CHECK(controller->set_ui_language(UiLanguage::english));
+    CHECK(force_hotkey_page_paint(UiLanguage::english, L"Hotkeys"));
+    CHECK(count_text_occurrences(
+        controller->diagnostics().visible_ui_text, L"Unbound") == 6);
+    CHECK(controller->diagnostics().visible_ui_text.find(L"未绑定") ==
+          std::wstring::npos);
+
+    const auto begin_capture_by_click = [&](HotkeyAction action) {
+        const HWND window = own_settings_window();
+        const SettingsDiagnostics current = controller->diagnostics();
+        const std::size_t index = static_cast<std::size_t>(action);
+        if (window == nullptr ||
+            current.hotkey_bind_rects[index].right <=
+                current.hotkey_bind_rects[index].left) {
+            return false;
+        }
+        const RECT& rect = current.hotkey_bind_rects[index];
+        click_client(window, {
+            (rect.left + rect.right) / 2,
+            (rect.top + rect.bottom) / 2,
+        });
+        return wait_until(1500, [&]() {
+            const SettingsDiagnostics state = controller->diagnostics();
+            return state.hotkey_capture_active &&
+                state.hotkey_capture_action == action;
+        });
+    };
+
+    // 使用真实的 AttachThreadInput/GetKeyboardState/SetKeyboardState，
+    // 向设置窗口同步投递带官方扫描码与 context bit 的键盘消息。
+    const auto send_capture_key = [&](
+        WORD virtual_key,
+        std::initializer_list<WORD> modifiers,
+        bool syskey) {
+        const HWND window = own_settings_window();
+        if (window == nullptr) {
+            return false;
+        }
+        const DWORD target_thread =
+            GetWindowThreadProcessId(window, nullptr);
+        const DWORD test_thread = GetCurrentThreadId();
+        const bool attached = target_thread == test_thread ||
+            AttachThreadInput(test_thread, target_thread, TRUE) != FALSE;
+        if (!attached) {
+            return false;
+        }
+        std::array<BYTE, 256> original{};
+        const bool original_read =
+            GetKeyboardState(original.data()) != FALSE;
+        std::array<BYTE, 256> pressed = original;
+        for (const WORD modifier : modifiers) {
+            if (modifier == VK_CONTROL) {
+                pressed[VK_CONTROL] = 0x80;
+                pressed[VK_LCONTROL] = 0x80;
+            } else if (modifier == VK_SHIFT) {
+                pressed[VK_SHIFT] = 0x80;
+                pressed[VK_LSHIFT] = 0x80;
+            } else if (modifier == VK_MENU) {
+                pressed[VK_MENU] = 0x80;
+                pressed[VK_LMENU] = 0x80;
+            } else {
+                pressed[modifier] = 0x80;
+            }
+        }
+        pressed[virtual_key] = 0x80;
+        bool sent = original_read &&
+            SetKeyboardState(pressed.data()) != FALSE;
+        if (sent) {
+            const UINT scan_code =
+                MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC);
+            LPARAM lparam =
+                1 | (static_cast<LPARAM>(scan_code) << 16);
+            if (syskey) {
+                lparam |= static_cast<LPARAM>(1) << 29;
+            }
+            (void)SendMessageW(
+                window,
+                syskey ? WM_SYSKEYDOWN : WM_KEYDOWN,
+                virtual_key,
+                lparam);
+        }
+        if (original_read) {
+            (void)SetKeyboardState(original.data());
+        }
+        if (target_thread != test_thread) {
+            (void)AttachThreadInput(test_thread, target_thread, FALSE);
+        }
+        return sent;
+    };
+
+    // 修饰键自身不能提交；它保持录入态，等待后续主键。
+    CHECK(begin_capture_by_click(HotkeyAction::toggle_lyrics));
+    CHECK(send_capture_key(VK_CONTROL, {VK_CONTROL}, false));
+    {
+        const SettingsDiagnostics current = controller->diagnostics();
+        CHECK(current.hotkey_capture_active);
+        CHECK(current.state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_lyrics)] ==
+                HotkeyBinding{});
+    }
+
+    // Alt 组合通常通过 WM_SYSKEYDOWN 到达，context bit 必须进入解析。
+    const HotkeyBinding alt_f2{MOD_ALT | MOD_NOREPEAT, VK_F2};
+    CHECK(begin_capture_by_click(HotkeyAction::toggle_lyrics));
+    CHECK(send_capture_key(VK_F2, {VK_MENU}, true));
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_lyrics)] ==
+                alt_f2 &&
+            !current.hotkey_capture_active;
+    }));
+
+    // 扫描码 0x0A 本身不是修饰位，Ctrl+9 不得被录成 Ctrl+Win+9。
+    const HotkeyBinding ctrl_9{MOD_CONTROL | MOD_NOREPEAT, '9'};
+    CHECK(MapVirtualKeyW('9', MAPVK_VK_TO_VSC) != 0);
+    CHECK(begin_capture_by_click(HotkeyAction::toggle_layout_edit));
+    CHECK(send_capture_key('9', {VK_CONTROL}, false));
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_layout_edit)] ==
+                ctrl_9 &&
+            !current.hotkey_capture_active;
+    }));
+
+    // Win 修饰必须来自真实键状态，不能继续借用扫描码低位。
+    const HotkeyBinding win_8{MOD_WIN | MOD_NOREPEAT, '8'};
+    CHECK(begin_capture_by_click(
+        HotkeyAction::toggle_pedestrian_captions));
+    CHECK(send_capture_key('8', {VK_LWIN}, false));
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.state.hotkeys[static_cast<std::size_t>(
+                   HotkeyAction::toggle_pedestrian_captions)] == win_8 &&
+            !current.hotkey_capture_active;
+    }));
+
+    // 无修饰普通键会被扫描码误判成成功绑定；修正后必须拒绝并保留原值。
+    CHECK(begin_capture_by_click(HotkeyAction::toggle_hud_visibility));
+    CHECK(send_capture_key('A', {}, false));
+    CHECK(wait_until(1500, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return !current.hotkey_capture_active &&
+            current.hotkey_feedback_error;
+    }));
+    CHECK(controller->diagnostics().state.hotkeys[static_cast<std::size_t>(
+        HotkeyAction::toggle_hud_visibility)] == HotkeyBinding{});
+
+    // Esc 与公开 cancel API 都退出录入态而保留窗口。
+    CHECK(begin_capture_by_click(HotkeyAction::switch_profile));
+    CHECK(send_capture_key(VK_ESCAPE, {}, false));
+    CHECK(wait_until(1500, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return !current.hotkey_capture_active && current.open;
+    }));
+    CHECK(begin_capture_by_click(HotkeyAction::toggle_hud_visibility));
+    CHECK(controller->cancel_hotkey_capture());
+    CHECK(wait_until(1500, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return !current.hotkey_capture_active && current.open;
+    }));
+
+    // 公开 begin API 必须真正进入指定动作的录入态。
+    CHECK(controller->begin_hotkey_capture(
+        HotkeyAction::toggle_pedestrian_captions));
+    CHECK(wait_until(1500, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.hotkey_capture_active &&
+            current.hotkey_capture_action ==
+                HotkeyAction::toggle_pedestrian_captions;
+    }));
+    CHECK(controller->cancel_hotkey_capture());
+    CHECK(wait_until(1500, [&]() {
+        return !controller->diagnostics().hotkey_capture_active;
+    }));
+
+    // 真实失焦关闭后，重开不得继承录入态。
+    CHECK(controller->begin_hotkey_capture(HotkeyAction::switch_profile));
+    CHECK(wait_until(1500, [&]() {
+        return controller->diagnostics().hotkey_capture_active;
+    }));
+    const HWND active_settings_window = own_settings_window();
+    CHECK(active_settings_window != nullptr);
+    CHECK(bring_to_foreground(host.hwnd));
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return !current.open && !current.hotkey_capture_active;
+    }));
+    CHECK(active_settings_window == nullptr ||
+          IsWindowVisible(active_settings_window) == FALSE);
+    CHECK(controller->set_open(true));
+    CHECK(wait_until(3000, [&]() {
+        const HWND window = own_settings_window();
+        return controller->diagnostics().open && window != nullptr &&
+            window_has_real_foreground_and_focus(window);
+    }));
+    CHECK(controller->select_page(SettingsPage::hotkeys));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().page == SettingsPage::hotkeys &&
+            controller->diagnostics().hotkey_bind_rects[0].right >
+                controller->diagnostics().hotkey_bind_rects[0].left;
+    }));
+    CHECK(!controller->diagnostics().hotkey_capture_active);
+
+    // 受控注册边界回放按住重复输入：MOD_NOREPEAT 只投递一次，
+    // 通用派发计数只落在目标动作。
+    const HotkeyBinding repeat_binding{
+        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, '8'};
+    const std::size_t repeat_target =
+        static_cast<std::size_t>(HotkeyAction::toggle_tactical_board);
+    CHECK(controller->set_hotkey(
+        HotkeyAction::toggle_tactical_board, repeat_binding));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[repeat_target] ==
+            repeat_binding;
+    }));
+    const HWND repeat_window = own_settings_window();
+    CHECK(repeat_window != nullptr);
+    if (repeat_window != nullptr) {
+        CHECK(controlled_registration.hold_registered_key(
+            repeat_window,
+            static_cast<int>(detail::hotkey_id_for(
+                HotkeyAction::toggle_tactical_board)),
+            repeat_binding.virtual_key,
+            8) == 1);
+    }
+    CHECK(wait_until(2000, [&]() {
+        return dispatch_counts[repeat_target].load(
+            std::memory_order_relaxed) == 1;
+    }));
+    Sleep(120);
+    int total_dispatches = 0;
+    for (const auto& count : dispatch_counts) {
+        total_dispatches += count.load(std::memory_order_relaxed);
+    }
+    CHECK(dispatch_counts[repeat_target].load(
+        std::memory_order_relaxed) == 1);
+    CHECK(total_dispatches == 1);
+    CHECK(controller->diagnostics().open);
+
+    // 未接入的动作不能静默无效果；热键触发后显示三语本地化的不可用说明。
+    dispatch_available.store(false, std::memory_order_release);
+    const HotkeyBinding unavailable_binding{
+        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, '7'};
+    CHECK(controller->set_hotkey(
+        HotkeyAction::toggle_lyrics, unavailable_binding));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_lyrics)] ==
+                unavailable_binding;
+    }));
+    struct UnavailableCase {
+        UiLanguage language;
+        const wchar_t* nav;
+        const wchar_t* expected;
+    };
+    constexpr std::array<UnavailableCase, 3> unavailable_cases{{
+        {UiLanguage::simplify_chinese, L"快捷键", L"尚未接入“歌词开关”"},
+        {UiLanguage::traditional_chinese, L"快速鍵", L"尚未接入「歌詞開關」"},
+        {UiLanguage::english, L"Hotkeys", L"Not available yet: Toggle lyrics"},
+    }};
+    for (const UnavailableCase& item : unavailable_cases) {
+        CHECK(controller->set_ui_language(item.language));
+        CHECK(force_hotkey_page_paint(item.language, item.nav));
+        const HWND visible_settings_window = own_settings_window();
+        CHECK(visible_settings_window != nullptr);
+        if (visible_settings_window != nullptr) {
+            PostMessageW(
+                visible_settings_window,
+                WM_HOTKEY,
+                static_cast<WPARAM>(detail::hotkey_id_for(
+                    HotkeyAction::toggle_lyrics)),
+                MAKELPARAM(
+                    unavailable_binding.modifiers & ~MOD_NOREPEAT,
+                    unavailable_binding.virtual_key));
+        }
+        CHECK(wait_until(1800, [&]() {
+            const HWND window = own_settings_window();
+            if (window != nullptr) {
+                InvalidateRect(window, nullptr, FALSE);
+                UpdateWindow(window);
+            }
+            const SettingsDiagnostics current = controller->diagnostics();
+            return current.hotkey_feedback.find(item.expected) !=
+                       std::wstring::npos &&
+                current.visible_ui_text.find(item.expected) !=
+                    std::wstring::npos;
+        }));
+    }
+
+    (void)controller->cancel_hotkey_capture();
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(80);
+}
+
 void test_caption_mode_and_order_drive_hud_and_preview() {
     HostWindow host;
     CHECK(host.create(100, 70, 1280, 800));
@@ -3605,6 +4066,8 @@ int main(int argc, char** argv) {
     else if (only == "persistence") test_persistence_and_recovery_contract();
     else if (only == "hotkey") test_hotkey_controls_live_hud_autosave_and_restart();
     else if (only == "hotkey-rebind") test_hotkey_rebind_conflict_unbind_and_restart();
+    else if (only == "hotkey-capture-ui")
+        test_hotkey_capture_ui_and_unavailable_feedback();
     else if (only == "captions") test_caption_mode_and_order_drive_hud_and_preview();
     else if (only == "port") test_external_hud_port_applies_settings_without_owning_overlay();
     else if (only == "language") test_ui_language_does_not_change_caption_preview();
@@ -3635,6 +4098,7 @@ int main(int argc, char** argv) {
         test_defaults_and_spacing_endpoints();
         test_persistence_and_recovery_contract();
         test_hotkey_controls_live_hud_autosave_and_restart();
+        test_hotkey_capture_ui_and_unavailable_feedback();
         test_caption_mode_and_order_drive_hud_and_preview();
         test_external_hud_port_applies_settings_without_owning_overlay();
         test_ui_language_does_not_change_caption_preview();
