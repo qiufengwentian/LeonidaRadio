@@ -10,7 +10,8 @@ param(
     [string]$CTest = '',
     [string]$Ninja = '',
     [string]$VCVars = '',
-    [string]$Chcp = 'C:\Windows\System32\chcp.com'
+    [string]$Chcp = 'C:\Windows\System32\chcp.com',
+    [string]$ViceHookSdk = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -254,6 +255,38 @@ function Assert-CacheSource {
     $actualFull = [IO.Path]::GetFullPath($actual).TrimEnd('\', '/')
     if (-not [string]::Equals($expectedFull, $actualFull, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Existing cache source mismatch: CMAKE_HOME_DIRECTORY='$actualFull', SourceDir='$expectedFull'. Use a fresh BuildDir for this source."
+    }
+}
+
+function Get-ViceHookSdk {
+    param([string]$SourceFull, [string]$ExplicitSdk = '')
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitSdk)) {
+        $candidates = @([IO.Path]::GetFullPath($ExplicitSdk))
+    } else {
+        foreach ($root in @($SourceFull, (Split-Path -Parent $SourceFull), (Split-Path -Parent (Split-Path -Parent $SourceFull)))) {
+            foreach ($version in @('v0.37.0', 'v0.33.0')) {
+                $candidates += (Join-Path $root (".tmp/vicehook-$version/SDK"))
+            }
+        }
+    }
+    $sdk = $candidates | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_ 'inc/main.h') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_ 'lib/ViceHook.lib') -PathType Leaf)
+    } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($sdk)) {
+        throw "ViceHook SDK not found at: $($candidates -join ', '). Provide an existing developer SDK under the source tree or pass -ViceHookSdk."
+    }
+    return $sdk
+}
+
+function Assert-CacheSdk {
+    param([string]$CachePath, [string]$ExpectedSdk)
+    $actual = Get-CacheValue -CachePath $CachePath -Name 'LEONIDARADIO_VICEHOOK_SDK'
+    $expectedFull = [IO.Path]::GetFullPath($ExpectedSdk).Replace('\', '/').TrimEnd('/')
+    $actualFull = if ([string]::IsNullOrWhiteSpace($actual)) { '' } else { [IO.Path]::GetFullPath($actual).Replace('\', '/').TrimEnd('/') }
+    if (-not [string]::Equals($expectedFull, $actualFull, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Existing cache ViceHook SDK mismatch: LEONIDARADIO_VICEHOOK_SDK='$actual', -ViceHookSdk='$ExpectedSdk'. Reconfigure with -ViceHookSdk='$actualFull' or use a fresh BuildDir."
     }
 }
 
@@ -780,6 +813,9 @@ try {
     $needConfigure = -not (Test-Path -LiteralPath $cachePath -PathType Leaf)
     if (-not $needConfigure) {
         Assert-CacheSource -CachePath $cachePath -ExpectedSource $sourceFull
+        if (-not [string]::IsNullOrWhiteSpace($ViceHookSdk)) {
+            Assert-CacheSdk -CachePath $cachePath -ExpectedSdk $ViceHookSdk
+        }
     }
     $probeDir = Join-Path $runDir 'compiler-probe'
     New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
@@ -894,18 +930,7 @@ try {
         $configureCmd = Join-Path $runDir 'configure.cmd'
         $debugFlags = '/Z7 /Ob0 /Od /RTC1'
         $releaseFlags = '/Z7 /O2 /Ob2 /DNDEBUG'
-        $sdkCandidates = @(
-            (Join-Path $sourceFull '.tmp/vicehook-v0.33.0/SDK'),
-            (Join-Path (Split-Path -Parent $sourceFull) '.tmp/vicehook-v0.33.0/SDK'),
-            (Join-Path (Split-Path -Parent (Split-Path -Parent $sourceFull)) '.tmp/vicehook-v0.33.0/SDK')
-        )
-        $sdk = $sdkCandidates | Where-Object {
-            (Test-Path -LiteralPath (Join-Path $_ 'inc/main.h') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $_ 'lib/ViceHook.lib') -PathType Leaf)
-        } | Select-Object -First 1
-        if ([string]::IsNullOrWhiteSpace($sdk)) {
-            throw "ViceHook SDK not found at: $($sdkCandidates -join ', '). Provide an existing developer SDK under the source tree."
-        }
+        $sdk = Get-ViceHookSdk -SourceFull $sourceFull -ExplicitSdk $ViceHookSdk
         $configureArgs = @(
             '-S', $sourceFull, '-B', $BuildDir, '-G', 'Ninja',
             "-DCMAKE_MAKE_PROGRAM=$Ninja", "-DCMAKE_BUILD_TYPE=$Config",
