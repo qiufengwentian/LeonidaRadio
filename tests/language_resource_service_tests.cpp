@@ -587,6 +587,8 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(associated.availability == ResourceServiceAvailability::ready);
         CHECK(associated.packs.size() == 1);
         const ResourcePackSnapshot* pack = find_pack(associated, external);
+        const std::wstring external_snapshot_path =
+            pack != nullptr ? pack->path : std::wstring{};
         CHECK(pack != nullptr);
         if (pack != nullptr) {
             CHECK(pack->locale == "es-419");
@@ -617,13 +619,11 @@ void test_directory_association_selection_unlink_and_persistence() {
         const std::filesystem::path second_pack = fixture_directory("directory-explicit");
         port.submit({ResourceRequestKind::select_directory,
                      second_pack.wstring(), "es-419"});
-        CHECK(port.snapshot().packs.size() == 2);
-        const ResourcePackSnapshot* initially_selected = find_pack(
-            port.snapshot(), second_pack);
+        const ResourceSnapshot second_snapshot = port.snapshot();
+        CHECK(second_snapshot.packs.size() == 2);
+        const ResourcePackSnapshot* initially_selected = find_pack(second_snapshot, second_pack);
         CHECK(initially_selected != nullptr && initially_selected->selected &&
               initially_selected->selectable);
-        const std::wstring selected_path_before =
-            initially_selected != nullptr ? initially_selected->path : std::wstring{};
         const std::string state_before = read_file(companion / "language_pack_state.json");
         const std::string selected_locale_before =
             *port.snapshot().selected_locale;
@@ -676,7 +676,7 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(selected_a_pack != nullptr && selected_a_pack->selected &&
               selected_a_pack->selectable);
         CHECK(selected_a_pack != nullptr &&
-              selected_a_pack->path == selected_path_before);
+              selected_a_pack->path == external_snapshot_path);
         const ResourcePackSnapshot* selectable_b = find_pack(selected_a, second_pack);
         CHECK(selectable_b != nullptr && !selectable_b->selected &&
               selectable_b->selectable);
@@ -687,11 +687,36 @@ void test_directory_association_selection_unlink_and_persistence() {
         std::filesystem::remove(external / "radio.sqlite", remove_error);
         expect(!remove_error, "selected external resource disappears");
         port.submit({ResourceRequestKind::refresh, L"", ""});
+        const ResourceSnapshot partial = port.snapshot();
+        const ResourcePackSnapshot* partial_pack = find_pack(partial, external);
+        CHECK(partial_pack != nullptr && partial_pack->selected &&
+              partial_pack->selectable && partial_pack->external_readonly);
+        CHECK(partial_pack != nullptr &&
+              partial_pack->path == external_snapshot_path);
+        CHECK(partial.selected_locale.has_value() &&
+              *partial.selected_locale == selected_locale_before);
+        CHECK(read_file(companion / "language_pack_state.json") ==
+              state_before_disappearance);
+        const ResourcePackSnapshot* partial_selectable_b =
+            find_pack(partial, second_pack);
+        CHECK(partial_selectable_b != nullptr &&
+              !partial_selectable_b->selected &&
+              partial_selectable_b->selectable);
+        leonidaradio::resources::QueryResult partial_missing_radio;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01",
+                  "demo_radio_01_c001", partial_missing_radio) ==
+              ManagerError::pack_incomplete &&
+              !partial_missing_radio.ok());
+
+        write_file(external / "pack.json", "not-json");
+        port.submit({ResourceRequestKind::refresh, L"", ""});
         const ResourceSnapshot missing = port.snapshot();
         const ResourcePackSnapshot* preserved = find_pack(missing, external);
         CHECK(preserved != nullptr && preserved->selected &&
               preserved->external_readonly && !preserved->selectable);
-        CHECK(preserved != nullptr && preserved->path == selected_path_before);
+        CHECK(preserved != nullptr &&
+              preserved->path == external_snapshot_path);
         CHECK(missing.selected_locale.has_value() &&
               *missing.selected_locale == selected_locale_before);
         CHECK(read_file(companion / "language_pack_state.json") ==
@@ -709,6 +734,8 @@ void test_directory_association_selection_unlink_and_persistence() {
             worktree_root() / "native" / "resources" / "tests" / "fixtures" /
                 "official_demo_native_identity.sqlite",
             external / "radio.sqlite");
+        copy_fixture_file(second_pack / "pack.json",
+                          external / "pack.json");
         port.submit({ResourceRequestKind::unlink_external,
                      second_pack.wstring(), "es-419"});
         CHECK(port.snapshot().packs.size() == 1);

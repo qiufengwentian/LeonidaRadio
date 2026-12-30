@@ -60,6 +60,7 @@ public:
     [[nodiscard]] ManagerError unassociate_directory(const std::filesystem::path& directory);
     [[nodiscard]] ManagerError select_pack(const std::filesystem::path& directory);
     [[nodiscard]] ManagerError remove_managed_pack(const std::filesystem::path& directory);
+    [[nodiscard]] ManagerError refresh();
     [[nodiscard]] ManagerError query_at_time(
         const std::string& resource_id,
         const std::string& audio_id,

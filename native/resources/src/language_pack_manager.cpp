@@ -1072,6 +1072,10 @@ ManagerError LanguagePackManager::remove_managed_pack(const std::filesystem::pat
     return impl_->remove_managed(canonical_key(directory));
 }
 
+ManagerError LanguagePackManager::refresh() {
+    return impl_->with_latest_state([] { return ManagerError::none; });
+}
+
 ManagerError LanguagePackManager::query_at_time(
     const std::string& resource_id,
     const std::string& audio_id,

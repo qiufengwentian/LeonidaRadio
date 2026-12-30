@@ -1720,6 +1720,10 @@ struct LanguageResourceService::Impl {
                 if (is_stopped()) {
                     return stopped_during_operation();
                 }
+                const resources::ManagerError refreshed = manager->refresh();
+                if (refreshed != resources::ManagerError::none) {
+                    return {false, {}, manager_error_detail(refreshed)};
+                }
                 return {true, L"已刷新语言包列表", {}};
             }
             case ResourceRequestKind::select_directory: {
