@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -82,6 +83,7 @@ using namespace leonidaradio::settings;
 int failures = 0;
 bool environment_unsupported = false;
 bool hotkey_injected = false;
+bool hotkey_registration_controlled = false;
 
 void check(bool condition, const char* expression, int line) {
     if (!condition) {
@@ -548,6 +550,157 @@ HotkeyProbeResult probe_hotkey_registration(HWND window) noexcept {
     return HotkeyProbeResult{registered, error};
 }
 
+class ControlledHotkeyRegistration {
+public:
+    ControlledHotkeyRegistration() noexcept {
+        boundary_.context = this;
+        boundary_.register_hotkey = &ControlledHotkeyRegistration::register_callback;
+        boundary_.unregister_hotkey = &ControlledHotkeyRegistration::unregister_callback;
+        detail::set_hotkey_registration_boundary(&boundary_);
+    }
+
+    ~ControlledHotkeyRegistration() noexcept {
+        detail::set_hotkey_registration_boundary(nullptr);
+    }
+
+    void occupy(
+        HWND window,
+        int id,
+        UINT modifiers,
+        UINT virtual_key) noexcept {
+        std::lock_guard lock(mutex_);
+        add_entry(window, id, modifiers, virtual_key);
+    }
+
+    void release(HWND window, int id) noexcept {
+        std::lock_guard lock(mutex_);
+        remove_entries(window, id);
+    }
+
+    [[nodiscard]] bool has_registration(
+        HWND window,
+        int id,
+        UINT modifiers,
+        UINT virtual_key) const noexcept {
+        std::lock_guard lock(mutex_);
+        for (std::size_t index = 0; index < count_; ++index) {
+            const Entry& entry = entries_[index];
+            if (entry.window == window && entry.id == id &&
+                entry.modifiers == modifiers &&
+                entry.virtual_key == virtual_key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct Entry {
+        HWND window = nullptr;
+        int id = 0;
+        UINT modifiers = 0;
+        UINT virtual_key = 0;
+    };
+
+    static BOOL register_callback(
+        void* context,
+        HWND window,
+        int id,
+        UINT modifiers,
+        UINT virtual_key) noexcept {
+        return static_cast<ControlledHotkeyRegistration*>(context)
+            ->register_impl(window, id, modifiers, virtual_key);
+    }
+
+    static BOOL unregister_callback(
+        void* context,
+        HWND window,
+        int id) noexcept {
+        return static_cast<ControlledHotkeyRegistration*>(context)
+            ->unregister_impl(window, id);
+    }
+
+    static bool same_combination(UINT left_modifiers, const Entry& entry) noexcept {
+        return (left_modifiers & ~MOD_NOREPEAT) ==
+                   (entry.modifiers & ~MOD_NOREPEAT);
+    }
+
+    BOOL register_impl(
+        HWND window,
+        int id,
+        UINT modifiers,
+        UINT virtual_key) noexcept {
+        std::lock_guard lock(mutex_);
+        constexpr UINT kAllowedModifiers =
+            MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT;
+        if (id < 0 || id > 0xBFFF || virtual_key < 0x01 || virtual_key > 0xFE ||
+            (modifiers & ~kAllowedModifiers) != 0u) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        for (std::size_t index = 0; index < count_; ++index) {
+            const Entry& entry = entries_[index];
+            if (entry.virtual_key == virtual_key &&
+                same_combination(modifiers, entry) &&
+                (entry.window != window || entry.id != id)) {
+                SetLastError(ERROR_HOTKEY_ALREADY_REGISTERED);
+                return FALSE;
+            }
+        }
+        if (!add_entry(window, id, modifiers, virtual_key)) {
+            SetLastError(ERROR_OUTOFMEMORY);
+            return FALSE;
+        }
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+
+    BOOL unregister_impl(HWND window, int id) noexcept {
+        std::lock_guard lock(mutex_);
+        if (!remove_entries(window, id)) {
+            SetLastError(ERROR_NOT_FOUND);
+            return FALSE;
+        }
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+
+    bool add_entry(
+        HWND window,
+        int id,
+        UINT modifiers,
+        UINT virtual_key) noexcept {
+        if (count_ >= entries_.size()) {
+            return false;
+        }
+        entries_[count_++] = Entry{window, id, modifiers, virtual_key};
+        return true;
+    }
+
+    bool remove_entries(HWND window, int id) noexcept {
+        std::size_t destination = 0;
+        bool removed = false;
+        for (std::size_t source = 0; source < count_; ++source) {
+            if (entries_[source].window == window &&
+                entries_[source].id == id) {
+                removed = true;
+                continue;
+            }
+            if (destination != source) {
+                entries_[destination] = entries_[source];
+            }
+            ++destination;
+        }
+        count_ = destination;
+        return removed;
+    }
+
+    mutable std::mutex mutex_;
+    std::array<Entry, 64> entries_{};
+    std::size_t count_ = 0;
+    detail::HotkeyRegistrationBoundary boundary_{};
+};
+
 std::filesystem::path test_config(const std::wstring& name) {
     const char* output = std::getenv("LEONIDARADIO_TEST_OUTPUT_DIR");
     const std::filesystem::path root =
@@ -606,6 +759,14 @@ void test_defaults_and_spacing_endpoints() {
     CHECK(defaults.police_caption_mode == CaptionMode::translation);
     CHECK(!defaults.lyrics_mode_explicit);
     CHECK(valid(defaults));
+    SettingsState without_no_repeat = defaults;
+    without_no_repeat.hotkeys[
+        static_cast<std::size_t>(HotkeyAction::toggle_settings)] =
+        HotkeyBinding{MOD_CONTROL | MOD_ALT, '9'};
+    CHECK(valid(without_no_repeat));
+    CHECK((sanitize(without_no_repeat).hotkeys[
+               static_cast<std::size_t>(HotkeyAction::toggle_settings)]
+               .modifiers & MOD_NOREPEAT) != 0u);
 
     SettingsState bad;
     bad.schema_version = 9;
@@ -670,6 +831,18 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
         }
     } else {
         CHECK(hotkey_probe.available);
+    }
+    if (!initial.hotkey_registered) {
+        const HotkeyBinding configured = initial.state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)];
+        CHECK(controller->set_hotkey(
+            HotkeyAction::toggle_settings, configured));
+        CHECK(wait_until(2000, [&]() {
+            const SettingsDiagnostics current = controller->diagnostics();
+            return !current.hotkey_registered &&
+                current.hotkey_feedback_error &&
+                !current.hotkey_feedback.empty();
+        }));
     }
     CHECK(!initial.open);
     CHECK(initial.hud_start_error == leonidaradio::hud::OverlayError::none);
@@ -887,6 +1060,18 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
     options.font_path = font_path();
     options.owner_window = host.hwnd;
     const HotkeyProbeResult probe = probe_hotkey_registration(host.hwnd);
+    std::unique_ptr<ControlledHotkeyRegistration> controlled_registration;
+    if (!probe.available &&
+        (probe.error == ERROR_ACCESS_DENIED ||
+         probe.error == ERROR_HOTKEY_ALREADY_REGISTERED)) {
+        controlled_registration = std::make_unique<ControlledHotkeyRegistration>();
+        hotkey_registration_controlled = true;
+        std::fprintf(
+            stderr,
+            "RegisterHotKey unavailable in this desktop session (error=%lu); "
+            "using the controlled Win32 registration boundary.\n",
+            static_cast<unsigned long>(probe.error));
+    }
     std::unique_ptr<SettingsController> controller;
     CHECK(SettingsController::start(options, controller));
     CHECK(controller != nullptr);
@@ -894,8 +1079,13 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
         return;
     }
     CHECK(wait_until(3000, [&]() { return controller->diagnostics().running; }));
+    CHECK(wait_until(3000, [&]() {
+        return controller->diagnostics().hotkey_registered;
+    }));
     const SettingsDiagnostics initial = controller->diagnostics();
-    if (!initial.hotkey_registered) {
+    if (controlled_registration != nullptr) {
+        CHECK(initial.hotkey_registered);
+    } else if (!initial.hotkey_registered) {
         CHECK(!probe.available);
         CHECK(probe.error == ERROR_ACCESS_DENIED ||
               probe.error == ERROR_HOTKEY_ALREADY_REGISTERED);
@@ -907,7 +1097,7 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
         const SettingsDiagnostics current = controller->diagnostics();
         const HotkeyBinding binding = current.state.hotkeys[
             static_cast<std::size_t>(HotkeyAction::toggle_settings)];
-        if (current.hotkey_registered) {
+        if (current.hotkey_registered && !hotkey_registration_controlled) {
             send_key(static_cast<WORD>(binding.virtual_key),
                 (binding.modifiers & MOD_CONTROL) != 0,
                 (binding.modifiers & MOD_ALT) != 0);
@@ -946,7 +1136,10 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
         return rebound.state.hotkeys[
             static_cast<std::size_t>(HotkeyAction::toggle_settings)] == ctrl_alt_9;
     }));
-    CHECK(read_utf8(config).find("\"virtual_key\": 57") != std::string::npos);
+    SettingsState persisted;
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.hotkeys[
+        static_cast<std::size_t>(HotkeyAction::toggle_settings)] == ctrl_alt_9);
 
     const HotkeyBinding ctrl_alt_8{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '8'};
     CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
@@ -954,67 +1147,146 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
         return controller->diagnostics().state.hotkeys[
             static_cast<std::size_t>(HotkeyAction::toggle_settings)] == ctrl_alt_8;
     }));
+    const HWND active_settings_window = own_settings_window();
+    CHECK(active_settings_window != nullptr);
+    PostMessageW(active_settings_window, WM_HOTKEY,
+        static_cast<WPARAM>(detail::hotkey_id_for(
+            HotkeyAction::toggle_settings)),
+        MAKELPARAM(ctrl_alt_9.modifiers & ~MOD_NOREPEAT,
+            ctrl_alt_9.virtual_key));
+    pump_messages(120);
+    CHECK(controller->diagnostics().open);
+    if (controlled_registration != nullptr &&
+        active_settings_window != nullptr) {
+        CHECK(controlled_registration->has_registration(
+            active_settings_window,
+            static_cast<int>(detail::hotkey_id_for(
+                HotkeyAction::toggle_settings)),
+            ctrl_alt_8.modifiers,
+            ctrl_alt_8.virtual_key));
+    }
     // 同动作重复键由 Register/Unregister 显式替换，不保留旧组合。
     const std::string before_duplicate = read_utf8(config);
     CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
     pump_messages(120);
     CHECK(read_utf8(config) == before_duplicate);
 
+    const HotkeyBinding ctrl_alt_6{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '6'};
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_lyrics, ctrl_alt_6));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_lyrics)] ==
+                ctrl_alt_6;
+    }));
+    SettingsState before_cross_action_conflict;
+    CHECK(load_settings_file(config, before_cross_action_conflict) ==
+          LoadStatus::loaded);
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_6));
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.state.hotkeys[
+                   static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                   ctrl_alt_8 &&
+               current.state.hotkeys[static_cast<std::size_t>(
+                   HotkeyAction::toggle_lyrics)] == ctrl_alt_6 &&
+               current.hotkey_feedback_error &&
+               !current.hotkey_feedback.empty();
+    }));
+    SettingsState after_cross_action_conflict;
+    CHECK(load_settings_file(config, after_cross_action_conflict) ==
+          LoadStatus::loaded);
+    CHECK(after_cross_action_conflict.hotkeys ==
+          before_cross_action_conflict.hotkeys);
+    if (own_settings_window() != nullptr) {
+        PostMessageW(
+            own_settings_window(),
+            WM_HOTKEY,
+            static_cast<WPARAM>(detail::hotkey_id_for(HotkeyAction::toggle_lyrics)),
+            MAKELPARAM(
+                ctrl_alt_6.modifiers & ~MOD_NOREPEAT,
+                ctrl_alt_6.virtual_key));
+        pump_messages(120);
+        CHECK(controller->diagnostics().open);
+    }
+    trigger_settings_hotkey();
+    CHECK(wait_until(3000, [&]() {
+        return !controller->diagnostics().open &&
+            IsWindowVisible(own_settings_window()) == FALSE;
+    }));
+    trigger_settings_hotkey();
+    CHECK(wait_until(3000, [&]() {
+        return controller->diagnostics().open &&
+            window_has_real_foreground_and_focus(own_settings_window());
+    }));
+    CHECK(controller->select_page(SettingsPage::hotkeys));
+
     // 与外部占用组合冲突时拒绝新键，旧绑定仍保持可用。
     HWND occupied_window = nullptr;
     bool occupied_ready = false;
-    HANDLE occupied_thread = CreateThread(nullptr, 0, +[](void*) -> DWORD {
-        WNDCLASSEXW cls{};
-        cls.cbSize = sizeof(cls);
-        cls.lpfnWndProc = [](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
-            if (message == WM_DESTROY) {
-                PostQuitMessage(0);
-                return 0;
+    HANDLE occupied_thread = nullptr;
+    const HWND occupied_owner =
+        reinterpret_cast<HWND>(static_cast<std::intptr_t>(0x4C99));
+    const HotkeyBinding occupied{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7'};
+    if (controlled_registration != nullptr) {
+        controlled_registration->occupy(
+            occupied_owner, 0x4C99, occupied.modifiers, occupied.virtual_key);
+        occupied_ready = true;
+    } else {
+        occupied_thread = CreateThread(nullptr, 0, +[](void*) -> DWORD {
+            WNDCLASSEXW cls{};
+            cls.cbSize = sizeof(cls);
+            cls.lpfnWndProc = [](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+                if (message == WM_DESTROY) {
+                    PostQuitMessage(0);
+                    return 0;
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            };
+            cls.hInstance = GetModuleHandleW(nullptr);
+            cls.lpszClassName = L"LeonidaRadioHotkeyOccupier";
+            if (RegisterClassExW(&cls) == 0 &&
+                GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                return 1;
             }
-            return DefWindowProcW(window, message, wparam, lparam);
-        };
-        cls.hInstance = GetModuleHandleW(nullptr);
-        cls.lpszClassName = L"LeonidaRadioHotkeyOccupier";
-        if (RegisterClassExW(&cls) == 0 &&
-            GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            return 1;
-        }
-        const HWND window = CreateWindowExW(0, cls.lpszClassName,
-            L"Hotkey Occupier", WS_POPUP, 0, 0, 10, 10,
-            nullptr, nullptr, cls.hInstance, nullptr);
-        if (window == nullptr) {
-            return 2;
-        }
-        (void)RegisterHotKey(window, 0x4C99,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7');
-        MSG message{};
-        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-            DispatchMessageW(&message);
-        }
-        (void)UnregisterHotKey(window, 0x4C99);
-        DestroyWindow(window);
-        return 0;
-    }, nullptr, 0, nullptr);
-    if (occupied_thread != nullptr) {
-        for (int attempt = 0; attempt < 60; ++attempt) {
-            pump_messages(20);
-            occupied_window = FindWindowW(L"LeonidaRadioHotkeyOccupier",
-                L"Hotkey Occupier");
-            if (occupied_window != nullptr &&
-                RegisterHotKey(occupied_window, 0x4C9A,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7') == FALSE &&
-                GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED) {
-                occupied_ready = true;
-                break;
+            const HWND window = CreateWindowExW(0, cls.lpszClassName,
+                L"Hotkey Occupier", WS_POPUP, 0, 0, 10, 10,
+                nullptr, nullptr, cls.hInstance, nullptr);
+            if (window == nullptr) {
+                return 2;
             }
-            if (occupied_window != nullptr) {
-                (void)UnregisterHotKey(occupied_window, 0x4C9A);
+            (void)RegisterHotKey(window, 0x4C99,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7');
+            MSG message{};
+            while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                DispatchMessageW(&message);
             }
-            Sleep(20);
+            (void)UnregisterHotKey(window, 0x4C99);
+            DestroyWindow(window);
+            return 0;
+        }, nullptr, 0, nullptr);
+        if (occupied_thread != nullptr) {
+            for (int attempt = 0; attempt < 60; ++attempt) {
+                pump_messages(20);
+                occupied_window = FindWindowW(L"LeonidaRadioHotkeyOccupier",
+                    L"Hotkey Occupier");
+                if (occupied_window != nullptr &&
+                    RegisterHotKey(occupied_window, 0x4C9A,
+                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7') == FALSE &&
+                    GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED) {
+                    occupied_ready = true;
+                    break;
+                }
+                if (occupied_window != nullptr) {
+                    (void)UnregisterHotKey(occupied_window, 0x4C9A);
+                }
+                Sleep(20);
+            }
         }
     }
+    if (controlled_registration != nullptr) {
+        CHECK(occupied_ready);
+    }
     const std::string before_conflict = read_utf8(config);
-    const HotkeyBinding occupied{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7'};
     if (occupied_ready) {
         CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, occupied));
         CHECK(wait_until(2000, [&]() {
@@ -1043,13 +1315,67 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
                 window_has_real_foreground_and_focus(own_settings_window());
         }));
         CHECK(controller->select_page(SettingsPage::hotkeys));
+        if (controlled_registration != nullptr &&
+            own_settings_window() != nullptr) {
+            CHECK(controlled_registration->has_registration(
+                own_settings_window(),
+                static_cast<int>(detail::hotkey_id_for(
+                    HotkeyAction::toggle_settings)),
+                ctrl_alt_8.modifiers,
+                ctrl_alt_8.virtual_key));
+        }
     }
-    if (occupied_window != nullptr) {
+    if (controlled_registration != nullptr) {
+        controlled_registration->release(occupied_owner, 0x4C99);
+    } else if (occupied_window != nullptr) {
         (void)PostMessageW(occupied_window, WM_CLOSE, 0, 0);
     }
-    if (occupied_thread != nullptr) {
+    if (!controlled_registration && occupied_thread != nullptr) {
         CHECK(WaitForSingleObject(occupied_thread, 3000) == WAIT_OBJECT_0);
         (void)CloseHandle(occupied_thread);
+    }
+
+    if (controlled_registration != nullptr) {
+        // 恢复默认也属于注册事务：默认组合被占用时，旧绑定和配置必须保持。
+        CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
+        CHECK(wait_until(2000, [&]() {
+            const SettingsDiagnostics current = controller->diagnostics();
+            return current.state.hotkeys[
+                       static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                       ctrl_alt_8 &&
+                   !current.hotkey_feedback_error;
+        }));
+        const HWND default_owner =
+            reinterpret_cast<HWND>(static_cast<std::intptr_t>(0x4C9A));
+        controlled_registration->occupy(
+            default_owner,
+            0x4C9A,
+            default_settings_binding.modifiers,
+            default_settings_binding.virtual_key);
+        SettingsState before_reset_conflict;
+        CHECK(load_settings_file(config, before_reset_conflict) == LoadStatus::loaded);
+        CHECK(controller->reset_hotkeys());
+        CHECK(wait_until(2000, [&]() {
+            const SettingsDiagnostics current = controller->diagnostics();
+            return current.state.hotkeys[
+                       static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                       ctrl_alt_8 &&
+                   current.hotkey_registered &&
+                   current.hotkey_feedback_error &&
+                   !current.hotkey_feedback.empty();
+        }));
+        SettingsState after_reset_conflict;
+        CHECK(load_settings_file(config, after_reset_conflict) == LoadStatus::loaded);
+        CHECK(after_reset_conflict.hotkeys == before_reset_conflict.hotkeys);
+        if (own_settings_window() != nullptr) {
+            CHECK(controlled_registration->has_registration(
+                own_settings_window(),
+                static_cast<int>(detail::hotkey_id_for(
+                    HotkeyAction::toggle_settings)),
+                ctrl_alt_8.modifiers,
+                ctrl_alt_8.virtual_key));
+        }
+        controlled_registration->release(default_owner, 0x4C9A);
     }
 
     // 解绑后发送旧排队消息不会切换设置窗口。
@@ -1074,7 +1400,95 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
         return controller->diagnostics().state.hotkeys ==
                defaults.hotkeys;
     }));
-    CHECK(read_utf8(config).find("\"virtual_key\": 48") != std::string::npos);
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.hotkeys == defaults.hotkeys);
+
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_9));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                ctrl_alt_9;
+    }));
+    CHECK(controller->reset_page(SettingsPage::hotkeys));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys == defaults.hotkeys;
+    }));
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.hotkeys == defaults.hotkeys);
+    if (controlled_registration != nullptr && own_settings_window() != nullptr) {
+        CHECK(controlled_registration->has_registration(
+            own_settings_window(),
+            static_cast<int>(detail::hotkey_id_for(
+                HotkeyAction::toggle_settings)),
+            default_settings_binding.modifiers,
+            default_settings_binding.virtual_key));
+    }
+
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                ctrl_alt_8;
+    }));
+    CHECK(controller->set_han_spacing(-25));
+    CHECK(wait_until(1500, [&]() {
+        return controller->diagnostics().state.han_spacing_percent == -25;
+    }));
+    const HWND reset_default_owner =
+        reinterpret_cast<HWND>(static_cast<std::intptr_t>(0x4C9B));
+    if (controlled_registration != nullptr) {
+        controlled_registration->occupy(
+            reset_default_owner,
+            0x4C9B,
+            default_settings_binding.modifiers,
+            default_settings_binding.virtual_key);
+    }
+    CHECK(controller->reset_all());
+    if (controlled_registration != nullptr) {
+        CHECK(wait_until(2000, [&]() {
+            const SettingsDiagnostics current = controller->diagnostics();
+            return current.state.han_spacing_percent == -40 &&
+                current.state.hotkeys[
+                    static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                    ctrl_alt_8 &&
+                current.hotkey_registered &&
+                current.hotkey_feedback_error &&
+                !current.hotkey_feedback.empty();
+        }));
+        SettingsState after_reset_all_conflict;
+        CHECK(load_settings_file(config, after_reset_all_conflict) ==
+              LoadStatus::loaded);
+        CHECK(after_reset_all_conflict.han_spacing_percent == -40);
+        CHECK(after_reset_all_conflict.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+            ctrl_alt_8);
+        if (own_settings_window() != nullptr) {
+            CHECK(controlled_registration->has_registration(
+                own_settings_window(),
+                static_cast<int>(detail::hotkey_id_for(
+                    HotkeyAction::toggle_settings)),
+                ctrl_alt_8.modifiers,
+                ctrl_alt_8.virtual_key));
+        }
+        controlled_registration->release(reset_default_owner, 0x4C9B);
+        CHECK(controller->reset_all());
+    }
+    CHECK(wait_until(2000, [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        return current.state.han_spacing_percent == -40 &&
+            current.state.hotkeys == defaults.hotkeys &&
+            !current.hotkey_feedback_error;
+    }));
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.hotkeys == defaults.hotkeys);
+    if (controlled_registration != nullptr && own_settings_window() != nullptr) {
+        CHECK(controlled_registration->has_registration(
+            own_settings_window(),
+            static_cast<int>(detail::hotkey_id_for(
+                HotkeyAction::toggle_settings)),
+            default_settings_binding.modifiers,
+            default_settings_binding.virtual_key));
+    }
     controller->request_stop();
     CHECK(controller->wait_until_exited(4000));
     pump_messages(100);
@@ -2754,6 +3168,11 @@ int main(int argc, char** argv) {
     }
     if (hotkey_injected) {
         std::fprintf(stderr, "Hotkey input path used WM_HOTKEY injection because RegisterHotKey was unavailable.\n");
+    }
+    if (hotkey_registration_controlled) {
+        std::fprintf(
+            stderr,
+            "Hotkey registration path used the controlled Win32 boundary because RegisterHotKey was unavailable.\n");
     }
     std::puts("Settings runtime tests passed.");
     return 0;

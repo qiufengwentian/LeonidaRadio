@@ -43,6 +43,9 @@ using namespace leonidaradio::hud;
 
 namespace {
 
+std::atomic<const HotkeyRegistrationBoundary*> g_hotkey_registration_boundary{
+    nullptr};
+
 constexpr char kRequiredGlyphs[] =
     "海岸公路畅通，在旧餐馆旁会合。"
     "把车窗摇下来吧，让海风陪你走完这一段。"
@@ -310,6 +313,35 @@ HotkeyBinding detail::capture_hotkey_binding(WPARAM wparam, LPARAM lparam) noexc
     return HotkeyBinding{modifiers, key};
 }
 
+void detail::set_hotkey_registration_boundary(
+    const HotkeyRegistrationBoundary* boundary) noexcept {
+    g_hotkey_registration_boundary.store(
+        boundary, std::memory_order_release);
+}
+
+BOOL detail::register_hotkey_boundary(
+    HWND window,
+    int id,
+    UINT modifiers,
+    UINT virtual_key) noexcept {
+    const HotkeyRegistrationBoundary* boundary =
+        g_hotkey_registration_boundary.load(std::memory_order_acquire);
+    if (boundary != nullptr && boundary->register_hotkey != nullptr) {
+        return boundary->register_hotkey(
+            boundary->context, window, id, modifiers, virtual_key);
+    }
+    return RegisterHotKey(window, id, modifiers, virtual_key);
+}
+
+BOOL detail::unregister_hotkey_boundary(HWND window, int id) noexcept {
+    const HotkeyRegistrationBoundary* boundary =
+        g_hotkey_registration_boundary.load(std::memory_order_acquire);
+    if (boundary != nullptr && boundary->unregister_hotkey != nullptr) {
+        return boundary->unregister_hotkey(boundary->context, window, id);
+    }
+    return UnregisterHotKey(window, id);
+}
+
 void detail::sync_hotkey_registrations(SettingsControl& control) noexcept {
     const HWND window = control.window.load(std::memory_order_acquire);
     if (window == nullptr || !control.options.register_hotkey) {
@@ -319,11 +351,11 @@ void detail::sync_hotkey_registrations(SettingsControl& control) noexcept {
         const UINT id = hotkey_id_for(action);
         const HotkeyBinding binding =
             control.state_snapshot.hotkeys[static_cast<std::size_t>(action)];
-        (void)UnregisterHotKey(window, id);
+        (void)unregister_hotkey_boundary(window, id);
         if (binding == HotkeyBinding{}) {
             continue;
         }
-        const bool registered = RegisterHotKey(
+        const bool registered = register_hotkey_boundary(
             window, id, binding.modifiers, binding.virtual_key) != FALSE;
         if (action == HotkeyAction::toggle_settings) {
             control.diagnostics.hotkey_registered = registered;
@@ -919,6 +951,23 @@ void select_page(SettingsControl& control, SettingsPage page) noexcept {
 }
 
 bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept {
+    if (page == SettingsPage::hotkeys) {
+        const HWND window = control.window.load(std::memory_order_acquire);
+        if (window == nullptr) {
+            return false;
+        }
+        {
+            std::lock_guard lock(control.mutex);
+            if (control.shutting_down) {
+                return false;
+            }
+        }
+        if (PostMessageW(window, kMessageHotkeyReset, 0, 0) == FALSE) {
+            return false;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
     bool succeeded = false;
     try {
         std::lock_guard lock(control.mutex);
@@ -965,6 +1014,7 @@ void reset_page_state(SettingsControl& control, SettingsPage page) noexcept {
 bool try_reset_all_state(SettingsControl& control) noexcept {
     bool succeeded = false;
     try {
+        const HWND window = control.window.load(std::memory_order_acquire);
         std::lock_guard lock(control.mutex);
         if (control.shutting_down) {
             return false;
@@ -977,8 +1027,18 @@ bool try_reset_all_state(SettingsControl& control) noexcept {
         defaults.subtitle_language_manual = false;
         defaults.subtitle_language.clear();
         defaults.channel_languages = {};
+        if (window != nullptr) {
+            defaults.hotkeys = control.state_snapshot.hotkeys;
+        }
         apply_state_locked(control, defaults, true);
-        succeeded = true;
+        if (window == nullptr) {
+            succeeded = true;
+        } else if (PostMessageW(window, kMessageHotkeyReset, 0, 0) != FALSE) {
+            succeeded = true;
+        } else {
+            control.diagnostics.last_error = "hotkey reset dispatch failed";
+            publish_locked(control);
+        }
     } catch (...) {
         std::lock_guard lock(control.mutex);
         control.diagnostics.last_error = "settings reset failed";

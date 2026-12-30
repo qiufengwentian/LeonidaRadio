@@ -88,10 +88,12 @@ HotkeyBinding default_hotkey_impl(HotkeyAction action) noexcept {
 bool valid_hotkey_binding_impl(const HotkeyBinding& binding) noexcept {
     constexpr UINT kAllowedModifiers =
         MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT;
+    if (binding.virtual_key == 0) {
+        return binding.modifiers == 0u;
+    }
     return (binding.modifiers & ~kAllowedModifiers) == 0u &&
         (binding.modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)) != 0 &&
-        (binding.virtual_key == 0 ||
-         (binding.virtual_key >= 0x01 && binding.virtual_key <= 0xFE));
+        binding.virtual_key >= 0x01 && binding.virtual_key <= 0xFE;
 }
 
 std::string_view tag(CaptionMode value) noexcept {
@@ -823,6 +825,8 @@ SettingsState sanitize(SettingsState state) noexcept {
         const std::size_t index = hotkey_index(action);
         if (!valid_hotkey_binding_impl(state.hotkeys[index])) {
             state.hotkeys[index] = defaults.hotkeys[index];
+        } else if (state.hotkeys[index] != HotkeyBinding{}) {
+            state.hotkeys[index].modifiers |= MOD_NOREPEAT;
         }
     }
     return state;

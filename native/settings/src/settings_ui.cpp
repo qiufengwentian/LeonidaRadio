@@ -1024,89 +1024,243 @@ bool ensure_device(UiResources& ui, HWND window) noexcept {
     return SUCCEEDED(ui.target->CreateSolidColorBrush(to_color(0xFFFFFFFFu), ui.brush.GetAddressOf()));
 }
 
-bool apply_hotkey_binding(
+constexpr UINT kHotkeyProbeId = 0x4C53;
+
+HotkeyBinding normalize_hotkey_binding(HotkeyBinding binding) noexcept {
+    if (binding != HotkeyBinding{}) {
+        binding.modifiers |= MOD_NOREPEAT;
+    }
+    return binding;
+}
+
+bool same_hotkey_combination(
+    const HotkeyBinding& left,
+    const HotkeyBinding& right) noexcept {
+    return left != HotkeyBinding{} &&
+        right != HotkeyBinding{} &&
+        left.virtual_key == right.virtual_key &&
+        (left.modifiers & ~MOD_NOREPEAT) ==
+            (right.modifiers & ~MOD_NOREPEAT);
+}
+
+void publish_hotkey_failure(
     SettingsControl& control,
-    HotkeyAction action,
-    const HotkeyBinding& binding) {
-    const std::size_t index = static_cast<std::size_t>(action);
-    const HWND window = control.window.load(std::memory_order_acquire);
-    const bool try_register = control.options.register_hotkey &&
-        window != nullptr &&
-        binding != HotkeyBinding{};
+    const HWND window,
+    HotkeyAction action) noexcept {
     {
-        std::lock_guard lock(control.mutex);
-        for (const auto other : kHotkeyActions) {
-            if (other != action &&
-                binding != HotkeyBinding{} &&
-                control.state_snapshot.hotkeys[
-                    static_cast<std::size_t>(other)] == binding) {
-                control.diagnostics.hotkey_feedback = hotkey_feedback_text(
-                    control.state_snapshot.ui_language, action, true, false);
-                control.diagnostics.hotkey_feedback_error = true;
-                publish_locked(control);
-                InvalidateRect(window, nullptr, FALSE);
-                return false;
-            }
-        }
-    }
-    UINT previous_modifiers = 0;
-    UINT previous_virtual_key = 0;
-    if (try_register &&
-        UnregisterHotKey(window, hotkey_id_for(action)) != FALSE) {
-        const HotkeyBinding previous =
-            control.state_snapshot.hotkeys[index];
-        previous_modifiers = previous.modifiers;
-        previous_virtual_key = previous.virtual_key;
-    }
-    if (try_register &&
-        RegisterHotKey(window, hotkey_id_for(action),
-            binding.modifiers, binding.virtual_key) == FALSE) {
-        if (previous_virtual_key != 0) {
-            (void)RegisterHotKey(window, hotkey_id_for(action),
-                previous_modifiers, previous_virtual_key);
-        }
         std::lock_guard lock(control.mutex);
         control.diagnostics.hotkey_feedback = hotkey_feedback_text(
             control.state_snapshot.ui_language, action, true, false);
         control.diagnostics.hotkey_feedback_error = true;
         publish_locked(control);
+    }
+    if (window != nullptr) {
         InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+bool apply_hotkey_bindings(
+    SettingsControl& control,
+    const std::array<HotkeyBinding, 7>& requested,
+    HotkeyAction feedback_action) noexcept {
+    std::array<HotkeyBinding, 7> target{};
+    for (std::size_t index = 0; index < target.size(); ++index) {
+        target[index] = normalize_hotkey_binding(requested[index]);
+    }
+    SettingsState validation = default_settings();
+    validation.hotkeys = target;
+    bool duplicate = false;
+    for (std::size_t left = 0; left < target.size(); ++left) {
+        for (std::size_t right = left + 1; right < target.size(); ++right) {
+            if (same_hotkey_combination(target[left], target[right])) {
+                duplicate = true;
+            }
+        }
+    }
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (!valid(validation) || duplicate) {
+        publish_hotkey_failure(control, window, feedback_action);
         return false;
     }
+
+    std::array<HotkeyBinding, 7> previous{};
+    bool previously_registered = false;
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.shutting_down) {
+            return false;
+        }
+        previous = control.state_snapshot.hotkeys;
+        previously_registered = control.diagnostics.hotkey_registered;
+    }
+    bool changed = false;
+    for (std::size_t index = 0; index < target.size(); ++index) {
+        changed = changed || target[index] != previous[index];
+    }
+    const bool manage_registration =
+        control.options.register_hotkey && window != nullptr;
+    const std::size_t toggle_index = static_cast<std::size_t>(
+        HotkeyAction::toggle_settings);
+    bool re_registered_toggle = false;
+    if (manage_registration && !changed &&
+        previous[toggle_index] != HotkeyBinding{} &&
+        !previously_registered) {
+        (void)unregister_hotkey_boundary(
+            window, static_cast<int>(hotkey_id_for(HotkeyAction::toggle_settings)));
+        if (register_hotkey_boundary(
+                window,
+                static_cast<int>(hotkey_id_for(HotkeyAction::toggle_settings)),
+                target[toggle_index].modifiers,
+                target[toggle_index].virtual_key) == FALSE) {
+            publish_hotkey_failure(
+                control, window, HotkeyAction::toggle_settings);
+            return false;
+        }
+        re_registered_toggle = true;
+    }
+    if (manage_registration) {
+        for (const auto action : kHotkeyActions) {
+            const std::size_t index = static_cast<std::size_t>(action);
+            if (target[index] == previous[index] ||
+                target[index] == HotkeyBinding{}) {
+                continue;
+            }
+            if (register_hotkey_boundary(
+                    window,
+                    static_cast<int>(kHotkeyProbeId),
+                    target[index].modifiers,
+                    target[index].virtual_key) == FALSE) {
+                publish_hotkey_failure(control, window, feedback_action);
+                return false;
+            }
+            (void)unregister_hotkey_boundary(
+                window, static_cast<int>(kHotkeyProbeId));
+        }
+
+        for (const auto action : kHotkeyActions) {
+            const std::size_t index = static_cast<std::size_t>(action);
+            if (target[index] != previous[index]) {
+                (void)unregister_hotkey_boundary(
+                    window, static_cast<int>(hotkey_id_for(action)));
+            }
+        }
+        bool registered = true;
+        for (const auto action : kHotkeyActions) {
+            const std::size_t index = static_cast<std::size_t>(action);
+            if (target[index] == previous[index] ||
+                target[index] == HotkeyBinding{}) {
+                continue;
+            }
+            if (register_hotkey_boundary(
+                    window,
+                    static_cast<int>(hotkey_id_for(action)),
+                    target[index].modifiers,
+                    target[index].virtual_key) == FALSE) {
+                registered = false;
+                break;
+            }
+        }
+        if (!registered) {
+            for (const auto action : kHotkeyActions) {
+                const std::size_t index = static_cast<std::size_t>(action);
+                if (target[index] != previous[index]) {
+                    (void)unregister_hotkey_boundary(
+                        window, static_cast<int>(hotkey_id_for(action)));
+                }
+            }
+            bool restored = true;
+            for (const auto action : kHotkeyActions) {
+                const std::size_t index = static_cast<std::size_t>(action);
+                if (target[index] == previous[index] ||
+                    previous[index] == HotkeyBinding{}) {
+                    continue;
+                }
+                if (register_hotkey_boundary(
+                        window,
+                        static_cast<int>(hotkey_id_for(action)),
+                        previous[index].modifiers,
+                        previous[index].virtual_key) == FALSE) {
+                    restored = false;
+                }
+            }
+            {
+                std::lock_guard lock(control.mutex);
+                control.diagnostics.hotkey_registered =
+                    previous[static_cast<std::size_t>(
+                        HotkeyAction::toggle_settings)] != HotkeyBinding{} &&
+                    restored;
+                if (!restored) {
+                    control.diagnostics.last_error =
+                        "hotkey registration rollback failed";
+                }
+                control.diagnostics.hotkey_feedback = hotkey_feedback_text(
+                    control.state_snapshot.ui_language,
+                    feedback_action,
+                    true,
+                    false);
+                control.diagnostics.hotkey_feedback_error = true;
+                publish_locked(control);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return false;
+        }
+    }
+
     {
         std::lock_guard lock(control.mutex);
         SettingsState& state = control.state_snapshot;
-        state.hotkeys[index] = binding;
-        if (action == HotkeyAction::toggle_settings) {
-            control.diagnostics.hotkey_registered =
-                !control.options.register_hotkey || binding == HotkeyBinding{} ||
-                try_register;
+        state.hotkeys = target;
+        if (changed) {
+            control.diagnostics.state_revision += 1;
         }
-        control.diagnostics.state_revision += 1;
+        if (!manage_registration) {
+            control.diagnostics.hotkey_registered = false;
+        } else if (target[toggle_index] != previous[toggle_index] ||
+                   re_registered_toggle) {
+            control.diagnostics.hotkey_registered =
+                target[toggle_index] != HotkeyBinding{};
+        }
         control.diagnostics.hotkey_feedback = hotkey_feedback_text(
-            state.ui_language, action, false,
-            binding != HotkeyBinding{});
+            state.ui_language,
+            feedback_action,
+            false,
+            target[static_cast<std::size_t>(feedback_action)] !=
+                HotkeyBinding{});
         control.diagnostics.hotkey_feedback_error = false;
         publish_locked(control);
         if (window != nullptr) {
-            for (const auto other : kHotkeyActions) {
-                if (other == action) {
-                    continue;
-                }
-                const UINT id = hotkey_id_for(other);
-                (void)UnregisterHotKey(window, id);
-                const HotkeyBinding other_binding =
-                    state.hotkeys[static_cast<std::size_t>(other)];
-                if (other_binding != HotkeyBinding{}) {
-                    (void)RegisterHotKey(window, id,
-                        other_binding.modifiers, other_binding.virtual_key);
-                }
-            }
             (void)save_settings_file(control.options.config_path, state);
-            InvalidateRect(window, nullptr, FALSE);
         }
     }
+    if (window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
     return true;
+}
+
+bool apply_hotkey_binding(
+    SettingsControl& control,
+    HotkeyAction action,
+    const HotkeyBinding& binding) noexcept {
+    if (!is_hotkey_action(action)) {
+        return false;
+    }
+    std::array<HotkeyBinding, 7> requested{};
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.shutting_down) {
+            return false;
+        }
+        requested = control.state_snapshot.hotkeys;
+    }
+    requested[static_cast<std::size_t>(action)] = binding;
+    return apply_hotkey_bindings(control, requested, action);
+}
+
+bool apply_hotkey_reset(SettingsControl& control) noexcept {
+    const SettingsState defaults = default_settings();
+    return apply_hotkey_bindings(
+        control, defaults.hotkeys, HotkeyAction::toggle_settings);
 }
 void fill_round(
     ID2D1HwndRenderTarget* target,
@@ -2493,24 +2647,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         }
     } else if (d.page == SettingsPage::hotkeys) {
         if (hit(d.hotkey_reset_rect, x, y)) {
-            std::lock_guard lock(control.mutex);
-            control.state_snapshot.hotkeys = {};
-            for (const auto action : kHotkeyActions) {
-                control.state_snapshot.hotkeys[static_cast<std::size_t>(action)] =
-                    default_hotkey(action);
-            }
-            control.diagnostics.state_revision += 1;
-            control.diagnostics.hotkey_feedback = hotkey_feedback_text(
-                control.state_snapshot.ui_language,
-                HotkeyAction::toggle_settings, false, true);
-            publish_locked(control);
-            const HWND window = control.window.load(std::memory_order_acquire);
-            if (window != nullptr) {
-                PostMessageW(window, kMessageHotkeySync, 0, 0);
-                (void)save_settings_file(
-                    control.options.config_path, control.state_snapshot);
-                InvalidateRect(window, nullptr, FALSE);
-            }
+            (void)apply_hotkey_reset(control);
             return;
         }
         for (const auto action : kHotkeyActions) {
@@ -2748,7 +2885,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             case kMessageStop:
                 if (control->options.register_hotkey) {
                     for (const auto action : kHotkeyActions) {
-                        (void)UnregisterHotKey(window, hotkey_id_for(action));
+                        (void)unregister_hotkey_boundary(
+                            window, hotkey_id_for(action));
                     }
                 }
                 request_window_close(control, false);
@@ -2767,27 +2905,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             case kMessageHotkeyReset:
             {
-                std::lock_guard lock(control->mutex);
-                control->state_snapshot.hotkeys = {};
-                for (const auto action : kHotkeyActions) {
-                    control->state_snapshot.hotkeys[
-                        static_cast<std::size_t>(action)] =
-                        default_hotkey(action);
-                }
-                control->diagnostics.state_revision += 1;
-                control->diagnostics.hotkey_feedback.clear();
-                control->diagnostics.hotkey_feedback_error = false;
-                publish_locked(*control);
-                const HWND target =
-                    control->window.load(std::memory_order_acquire);
-                if (target != nullptr) {
-                    PostMessageW(target, kMessageHotkeySync, 0, 0);
-                    (void)save_settings_file(
-                        control->options.config_path, control->state_snapshot);
-                    InvalidateRect(target, nullptr, FALSE);
-                }
+                (void)apply_hotkey_reset(*control);
                 return 0;
-    }
+            }
             case kMessageHotkeySync:
                 if (control->options.register_hotkey) {
                     sync_hotkey_registrations(*control);

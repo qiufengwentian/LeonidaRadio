@@ -86,6 +86,17 @@ struct SettingsUiThreadStart {
     HMODULE module = nullptr;
 };
 
+using HotkeyRegisterFunction =
+    BOOL (*)(void* context, HWND window, int id, UINT modifiers, UINT virtual_key) noexcept;
+using HotkeyUnregisterFunction =
+    BOOL (*)(void* context, HWND window, int id) noexcept;
+
+struct HotkeyRegistrationBoundary {
+    void* context = nullptr;
+    HotkeyRegisterFunction register_hotkey = nullptr;
+    HotkeyUnregisterFunction unregister_hotkey = nullptr;
+};
+
 constexpr UINT kSettingsHotkeyId = 0x4C52;
 constexpr UINT kHotkeyIdBase = 0x4C60;
 constexpr UINT kHotkeyActionCount = 7;
@@ -109,6 +120,11 @@ constexpr UINT kMessageResourceUpdate = WM_APP + 0x513;
 [[nodiscard]] UINT hotkey_id_for(HotkeyAction action) noexcept;
 [[nodiscard]] bool is_hotkey_action(HotkeyAction action) noexcept;
 [[nodiscard]] HotkeyBinding capture_hotkey_binding(WPARAM wparam, LPARAM lparam) noexcept;
+void set_hotkey_registration_boundary(
+    const HotkeyRegistrationBoundary* boundary) noexcept;
+[[nodiscard]] BOOL register_hotkey_boundary(
+    HWND window, int id, UINT modifiers, UINT virtual_key) noexcept;
+[[nodiscard]] BOOL unregister_hotkey_boundary(HWND window, int id) noexcept;
 [[nodiscard]] bool has_external_hud(const SettingsControl& control) noexcept;
 [[nodiscard]] leonidaradio::hud::HudScene make_hud_scene(
     const SettingsState& state,
