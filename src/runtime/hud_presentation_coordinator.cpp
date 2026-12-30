@@ -35,31 +35,17 @@ bool is_english_subtitle_locale(std::string_view locale) noexcept {
            (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
 }
 
-std::string effective_subtitle_locale(
-    const settings::ResourceSnapshot& snapshot,
-    const std::string& system_preferred) noexcept {
-    if (snapshot.selected_locale.has_value() &&
-        !snapshot.selected_locale->empty()) {
-        return *snapshot.selected_locale;
-    }
-    if (!snapshot.preferred_locale.empty()) {
-        return snapshot.preferred_locale;
-    }
-    return system_preferred;
-}
-
 }  // namespace
 
 std::vector<std::string> installed_caption_locales(
-    const settings::ResourceSnapshot& resources,
-    const std::string& system_preferred) {
+    const settings::ResourceSnapshot& resources) {
     std::vector<std::string> locales;
     if (resources.availability !=
         settings::ResourceServiceAvailability::ready) {
         return locales;
     }
     for (const settings::ResourcePackSnapshot& pack : resources.packs) {
-        if (pack.locale.empty() ||
+        if (!pack.selectable || pack.locale.empty() ||
             std::find(locales.begin(), locales.end(), pack.locale) !=
                 locales.end()) {
             continue;
@@ -73,16 +59,14 @@ std::string auto_global_caption_locale(
     const settings::ResourceSnapshot& resources,
     const std::string& system_preferred) {
     const std::vector<std::string> installed =
-        installed_caption_locales(resources, system_preferred);
+        installed_caption_locales(resources);
     if (installed.empty()) {
         return {};
     }
-    const std::string preferred =
-        effective_subtitle_locale(resources, system_preferred);
-    if (!preferred.empty() &&
-        std::find(installed.begin(), installed.end(), preferred) !=
+    if (!system_preferred.empty() &&
+        std::find(installed.begin(), installed.end(), system_preferred) !=
         installed.end()) {
-        return preferred;
+        return system_preferred;
     }
     for (const std::string& locale : installed) {
         if (is_english_subtitle_locale(locale)) {
@@ -136,6 +120,7 @@ timeline::TimelineDisplayPolicy display_policy_for(
                 : state.lyrics_mode;
             break;
         case timeline::TimelineCaptionChannel::bottom_caption:
+        case timeline::TimelineCaptionChannel::pedestrian:
         default:
             mode = state.bottom_caption_mode;
             break;
@@ -373,19 +358,6 @@ std::string preferred_locale_from_system() noexcept {
 bool is_english_subtitle_locale(std::string_view locale) noexcept {
     return locale.rfind("en", 0) == 0 &&
            (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
-}
-
-std::string effective_subtitle_locale(
-    const settings::ResourceSnapshot& snapshot,
-    const std::string& system_preferred) noexcept {
-    if (snapshot.selected_locale.has_value() &&
-        !snapshot.selected_locale->empty()) {
-        return *snapshot.selected_locale;
-    }
-    if (!snapshot.preferred_locale.empty()) {
-        return snapshot.preferred_locale;
-    }
-    return system_preferred;
 }
 
 namespace {
@@ -1248,9 +1220,8 @@ struct HudPresentationCoordinator::Impl {
                 shared_controller->resource_snapshot();
             {
                 std::lock_guard lock(mutex);
-                effective_subtitle_locale = ::leonidaradio::runtime::
-                    effective_subtitle_locale(
-                        resources, system_subtitle_preferred);
+                effective_subtitle_locale = auto_global_caption_locale(
+                    resources, system_subtitle_preferred);
             }
             bool selected = false;
             for (const auto& pack : resources.packs) {

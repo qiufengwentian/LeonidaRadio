@@ -20,10 +20,12 @@ namespace leonidaradio::runtime {
     std::wstring_view locale_name) noexcept;
 // 字幕语言自动选择的系统偏好；取不到时返回空字符串。
 [[nodiscard]] std::string preferred_locale_from_system() noexcept;
-// 已安装且可供当前服务只读查询的语言包 locale 集合。
+// 当前快照中已安装且可供服务只读查询的语言包 locale 集合。
+// ResourceSnapshot::preferred_locale 是该服务观察到的系统偏好元数据；
+// selected_locale 是资源中心当前选中的包。自动字幕策略只读取显式传入的
+// system_preferred，不把上述任一资源选择字段当作字幕语言覆盖。
 [[nodiscard]] std::vector<std::string> installed_caption_locales(
-    const settings::ResourceSnapshot& resources,
-    const std::string& system_preferred);
+    const settings::ResourceSnapshot& resources);
 // 自动全局字幕语言的已安装解析：先精确命中系统首选，未命中时仅在
 // 已安装 en/en-* 包存在时回退英语；否则返回空串供调用方 fail-closed。
 [[nodiscard]] std::string auto_global_caption_locale(

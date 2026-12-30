@@ -1820,67 +1820,120 @@ void test_channel_language_resolution() {
     using leonidaradio::settings::SettingsState;
     using leonidaradio::timeline::TimelineCaptionChannel;
 
-    CHECK(static_cast<std::uint8_t>(TimelineCaptionChannel::bottom_caption) ==
-          static_cast<std::uint8_t>(CaptionChannel::radio));
-    CHECK(static_cast<std::uint8_t>(TimelineCaptionChannel::radio) ==
-          static_cast<std::uint8_t>(CaptionChannel::radio));
-    CHECK(static_cast<std::uint8_t>(TimelineCaptionChannel::police) ==
-          static_cast<std::uint8_t>(TimelineCaptionChannel::police));
-    CHECK(static_cast<std::uint8_t>(TimelineCaptionChannel::lyrics) ==
-          static_cast<std::uint8_t>(TimelineCaptionChannel::lyrics));
-    CHECK(static_cast<std::uint8_t>(TimelineCaptionChannel::pedestrian) ==
-          static_cast<std::uint8_t>(TimelineCaptionChannel::lyrics));
-
     SettingsState state = leonidaradio::settings::default_settings();
     ResourceSnapshot resources;
+    resources.availability = leonidaradio::settings::ResourceServiceAvailability::ready;
+    resources.packs.push_back(
+        {"zh-Hans", "1.4.2", L"pack-zh", 0, L"", L"", false, false, true});
+    resources.packs.push_back(
+        {"ru", "1.4.2", L"pack-ru", 0, L"", L"", false, false, true});
+    resources.packs.push_back(
+        {"en", "1.4.2", L"pack-en", 0, L"", L"", false, false, true});
     resources.selected_locale = "zh-Hans";
     resources.preferred_locale = "ru";
+
+    state.channel_languages[static_cast<std::size_t>(CaptionChannel::radio)] =
+        "zh-Hans";
     state.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)] =
         "en";
+    state.channel_languages[static_cast<std::size_t>(CaptionChannel::pedestrian)] =
+        "ru";
+    state.channel_languages[static_cast<std::size_t>(CaptionChannel::police)] =
+        "ko";
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::lyrics, resources, "ko") == "en");
-    CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::police, resources, "ko") ==
+              state, TimelineCaptionChannel::bottom_caption, resources, "ru") ==
           "zh-Hans");
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::pedestrian, resources, "ko") ==
-          "en");
+              state, TimelineCaptionChannel::radio, resources, "ru") ==
+          "zh-Hans");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::lyrics, resources, "ru") == "en");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::pedestrian, resources, "ru") ==
+          "ru");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::police, resources, "ru") == "ko");
 
+    state.ui_language = leonidaradio::settings::UiLanguage::english;
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::lyrics, resources, "ru") == "en");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::pedestrian, resources, "ru") ==
+          "ru");
+
+    state.channel_languages = {};
     state.subtitle_language_manual = true;
     state.subtitle_language = "ru";
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::police, resources, "ko") == "ru");
+              state, TimelineCaptionChannel::bottom_caption, resources, "en") ==
+          "ru");
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::lyrics, resources, "ko") == "en");
+              state, TimelineCaptionChannel::lyrics, resources, "en") == "ru");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::pedestrian, resources, "en") ==
+          "ru");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::police, resources, "en") == "ru");
 
-    state.channel_languages[static_cast<std::size_t>(
-        CaptionChannel::pedestrian)] = "ko";
+    state.channel_languages[static_cast<std::size_t>(CaptionChannel::police)] =
+        "zh-Hans";
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::lyrics, resources, "zh-Hans") ==
-          "en");
-    state.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)] =
-        "ko";
+              state, TimelineCaptionChannel::police, resources, "en") ==
+          "zh-Hans");
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::pedestrian, resources, "zh-Hans") ==
-          "ko");
-    CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::lyrics, resources, "zh-Hans") ==
-          "ko");
-    state.channel_languages[static_cast<std::size_t>(
-        CaptionChannel::pedestrian)]
-        .clear();
-    state.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)]
-        .clear();
-    state.ui_language = leonidaradio::settings::UiLanguage::english;
+              state, TimelineCaptionChannel::pedestrian, resources, "en") ==
+          "ru");
+
+    state.channel_languages = {};
     state.subtitle_language_manual = false;
     state.subtitle_language.clear();
-    resources.selected_locale.reset();
-    CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::pedestrian, resources, "ko") ==
+    resources.preferred_locale = "ru";
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "ru") ==
           "ru");
     CHECK(effective_caption_locale(
-              state, TimelineCaptionChannel::police, resources, "ko") ==
+              state, TimelineCaptionChannel::bottom_caption, resources, "ru") ==
           "ru");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::lyrics, resources, "ru") == "ru");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::pedestrian, resources, "ru") ==
+          "ru");
+    CHECK(effective_caption_locale(
+              state, TimelineCaptionChannel::police, resources, "ru") == "ru");
+
+    resources.selected_locale = "zh-Hans";
+    resources.preferred_locale = "ko";
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "ko") ==
+          "en");
+    resources.packs.clear();
+    resources.packs.push_back(
+        {"ru", "1.4.2", L"pack-ru", 0, L"", L"", false, false, true});
+    resources.packs.push_back(
+        {"es-419", "1.4.2", L"pack-es", 0, L"", L"", false, false, false});
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "es-419")
+              .empty());
+    resources.packs.push_back(
+        {"en", "1.4.2", L"pack-en", 0, L"", L"", false, false, false});
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "es-419")
+              .empty());
+    resources.packs.push_back(
+        {"en", "1.4.2", L"pack-en-selectable", 0, L"", L"", false, false, true});
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "es-419") ==
+          "en");
+    CHECK(leonidaradio::runtime::installed_caption_locales(resources)
+              .size() == 2);
+
+    resources.availability =
+        leonidaradio::settings::ResourceServiceAvailability::failed;
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "ko") ==
+          "");
+    resources.availability =
+        leonidaradio::settings::ResourceServiceAvailability::ready;
+    resources.packs.clear();
+    resources.packs.push_back(
+        {"zh-Hans", "1.4.2", L"pack-zh", 0, L"", L"", false, false, true});
+    CHECK(leonidaradio::runtime::auto_global_caption_locale(resources, "ru")
+              .empty());
 }
 
 void test_start_failure_cleanup(const std::string& dll_argument) {
