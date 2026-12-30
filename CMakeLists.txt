@@ -125,7 +125,10 @@ if(BUILD_TESTING)
   target_compile_options(leonidaradio_plugin_release_source_tests PRIVATE /W4 /WX /utf-8)
   add_test(NAME LeonidaRadio.PluginReleaseSource
     COMMAND leonidaradio_plugin_release_source_tests)
-  set_tests_properties(LeonidaRadio.PluginReleaseSource PROPERTIES TIMEOUT 30)
+  set_tests_properties(LeonidaRadio.PluginReleaseSource PROPERTIES
+    ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR};LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/plugin-release-source-output"
+    RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
+    TIMEOUT 30)
 
   add_library(fake_vicehook SHARED
     tests/fake_vicehook.cpp)
