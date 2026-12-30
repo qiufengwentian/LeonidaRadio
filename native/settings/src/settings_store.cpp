@@ -32,6 +32,9 @@ constexpr std::string_view kStartupCheckTrue = "true";
 constexpr std::string_view kStartupCheckFalse = "false";
 constexpr std::string_view kUiLanguageAuto = "auto";
 constexpr std::string_view kUiLanguageManual = "manual";
+constexpr std::string_view kSubtitleLanguageMode = "subtitle_language_mode";
+constexpr std::string_view kSubtitleLanguage = "subtitle_language";
+constexpr std::string_view kChannelLanguages = "channel_languages";
 
 std::string_view tag(UiLanguage value) noexcept {
     switch (value) {
@@ -43,6 +46,16 @@ std::string_view tag(UiLanguage value) noexcept {
             return kUiEnglish;
     }
     return kUiSimplify;
+}
+
+std::string_view channel_key(CaptionChannel channel) noexcept {
+    switch (channel) {
+        case CaptionChannel::radio: return "radio";
+        case CaptionChannel::lyrics: return "lyrics";
+        case CaptionChannel::pedestrian: return "pedestrian";
+        case CaptionChannel::police: return "police";
+    }
+    return "radio";
 }
 
 std::string_view tag(CaptionMode value) noexcept {
@@ -146,12 +159,25 @@ bool parse_json_bool(std::string_view input, std::size_t& position, bool& out) n
 
 std::string serialize(const SettingsState& state) {
     std::string text;
-    text.reserve(240);
+    text.reserve(360);
     text += "{\n";
     text += "  \"schema_version\": " + std::to_string(state.schema_version) + ",\n";
     text += "  \"ui_language\": \"" + std::string(tag(state.ui_language)) + "\",\n";
     text += "  \"ui_language_mode\": \"" +
         std::string(state.ui_language_manual ? kUiLanguageManual : kUiLanguageAuto) + "\",\n";
+    text += "  \"subtitle_language_mode\": \"" +
+        std::string(state.subtitle_language_manual ? kUiLanguageManual : kUiLanguageAuto) + "\",\n";
+    text += "  \"subtitle_language\": \"" + state.subtitle_language + "\",\n";
+    text += "  \"channel_languages\": {\n";
+    for (const auto channel : kCaptionChannels) {
+        text += "    \"" + std::string(channel_key(channel)) + "\": \"" +
+            state.channel_languages[static_cast<std::size_t>(channel)] + "\"";
+        if (channel != kCaptionChannels.back()) {
+            text.push_back(',');
+        }
+        text.push_back('\n');
+    }
+    text += "  },\n";
     text += "  \"han_spacing_percent\": " + std::to_string(state.han_spacing_percent) + ",\n";
     text += "  \"lyrics_mode\": \"" + std::string(tag(state.lyrics_mode)) + "\",\n";
     text += "  \"bottom_caption_mode\": \"" + std::string(tag(state.bottom_caption_mode)) + "\",\n";
@@ -177,6 +203,9 @@ public:
         has_legacy_ui_language_ = false;
         has_lyrics_mode_ = false;
         has_lyrics_mode_explicit_ = false;
+        has_subtitle_language_mode_ = false;
+        has_subtitle_language_ = false;
+        has_channel_languages_ = false;
         skip_space();
         if (!consume('{')) {
             return false;
@@ -204,6 +233,10 @@ public:
                 if (!assign_string(key, value, raw)) {
                     return false;
                 }
+            } else if (key == kChannelLanguages) {
+                if (!parse_channel_languages(raw)) {
+                    return false;
+                }
             } else if (key == "startup_update_check" || key == "lyrics_mode_explicit") {
                 bool value = false;
                 if (!parse_json_bool(input_, position_, value) ||
@@ -223,6 +256,52 @@ public:
             if (consume('}')) {
                 return finish() && resolve_ui_language_intent(raw) &&
                     resolve_lyrics_mode_intent(raw);
+            }
+            if (!consume(',')) {
+                return false;
+            }
+            skip_space();
+        }
+    }
+
+    bool parse_channel_languages(SettingsState& raw) noexcept {
+        if (!consume('{')) {
+            return false;
+        }
+        skip_space();
+        if (consume('}')) {
+            has_channel_languages_ = true;
+            return true;
+        }
+        for (;;) {
+            std::string key;
+            std::string value;
+            if (!parse_string(key)) {
+                return false;
+            }
+            skip_space();
+            if (!consume(':')) {
+                return false;
+            }
+            skip_space();
+            if (!parse_string(value)) {
+                return false;
+            }
+            bool matched = false;
+            for (const auto channel : kCaptionChannels) {
+                if (key == channel_key(channel)) {
+                    raw.channel_languages[static_cast<std::size_t>(channel)] = value;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                return false;
+            }
+            skip_space();
+            if (consume('}')) {
+                has_channel_languages_ = true;
+                return true;
             }
             if (!consume(',')) {
                 return false;
@@ -349,6 +428,12 @@ private:
         } else if (key == "lyrics_mode_explicit") {
             raw.lyrics_mode_explicit = value == kStartupCheckTrue;
             has_lyrics_mode_explicit_ = true;
+        } else if (key == kSubtitleLanguageMode) {
+            raw.subtitle_language_manual = value == kUiLanguageManual;
+            has_subtitle_language_mode_ = true;
+        } else if (key == kSubtitleLanguage) {
+            raw.subtitle_language = value;
+            has_subtitle_language_ = true;
         }
         return true;
     }
@@ -393,6 +478,16 @@ private:
         if (!has_ui_language_mode_ && has_legacy_ui_language_) {
             raw.ui_language_manual = true;
         }
+        if (!has_subtitle_language_mode_ && has_subtitle_language_ &&
+            !raw.subtitle_language.empty()) {
+            raw.subtitle_language_manual = true;
+        }
+        if (!raw.subtitle_language_manual) {
+            raw.subtitle_language.clear();
+        }
+        if (!has_channel_languages_) {
+            raw.channel_languages = {};
+        }
         return true;
     }
 
@@ -410,6 +505,9 @@ private:
     bool has_legacy_ui_language_ = false;
     bool has_lyrics_mode_ = false;
     bool has_lyrics_mode_explicit_ = false;
+    bool has_subtitle_language_mode_ = false;
+    bool has_subtitle_language_ = false;
+    bool has_channel_languages_ = false;
 };
 
 bool read_file(const std::filesystem::path& path, std::string& text) {
@@ -487,6 +585,9 @@ SettingsState default_settings() noexcept {
     state.schema_version = 1;
     state.ui_language = UiLanguage::simplify_chinese;
     state.ui_language_manual = false;
+    state.subtitle_language_manual = false;
+    state.subtitle_language.clear();
+    state.channel_languages = {};
     state.han_spacing_percent = -40;
     state.lyrics_mode = CaptionMode::bilingual;
     state.bottom_caption_mode = CaptionMode::translation;
@@ -501,6 +602,7 @@ bool valid(const SettingsState& state) noexcept {
     return state.schema_version == 1 &&
         state.ui_language >= UiLanguage::simplify_chinese &&
         state.ui_language <= UiLanguage::english &&
+        (!state.subtitle_language_manual || !state.subtitle_language.empty()) &&
         state.han_spacing_percent >= -50 &&
         state.han_spacing_percent <= 0 &&
         state.lyrics_mode >= CaptionMode::bilingual &&
@@ -522,6 +624,10 @@ SettingsState sanitize(SettingsState state) noexcept {
     if (state.ui_language < UiLanguage::simplify_chinese ||
         state.ui_language > UiLanguage::english) {
         state.ui_language = defaults.ui_language;
+    }
+    if (!state.subtitle_language_manual || state.subtitle_language.empty()) {
+        state.subtitle_language_manual = false;
+        state.subtitle_language.clear();
     }
     if (state.lyrics_mode < CaptionMode::bilingual ||
         state.lyrics_mode > CaptionMode::translation) {
