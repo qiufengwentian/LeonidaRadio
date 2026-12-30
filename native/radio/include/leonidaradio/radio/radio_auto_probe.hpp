@@ -50,6 +50,12 @@ inline constexpr std::size_t kAutoProbeMaxEventsPerTick = 32;
 inline constexpr std::uint64_t kAutoProbeNativeTrackHash = 0x82C12348BE8EF532ull;
 inline constexpr std::uint64_t kAutoProbeNativePlayTime = 0xC5B48E0FBDE625BFull;
 inline constexpr std::uint64_t kAutoProbeNativeDuration = 0xBD161DCEA2827A85ull;
+inline constexpr std::uint64_t kAutoProbeNativePlayerPedId = 0x6471F11FF69D8A77ull;
+inline constexpr std::uint64_t kAutoProbeNativeVehiclePedIsUsing = 0xE5D157829F6B52FEull;
+inline constexpr std::size_t kAutoProbeEntityCells = 2;
+inline constexpr std::size_t kAutoProbeEntityMaxArgCells = 3;
+inline constexpr std::size_t kAutoProbeEntityMaxRetCells = 2;
+inline constexpr std::uint64_t kAutoProbeVehicleWatchStaleMs = 5000;
 
 struct AutoProbeCandidate {
     std::uint64_t id = 0;
@@ -78,7 +84,7 @@ struct AutoProbeWatchEvent {
     std::uint64_t host_monotonic_ms = 0;
     std::array<std::uint64_t, kAutoProbeMaxArgCells> args{};
     int argc = 0;
-    std::array<std::uint64_t, 1> ret{};
+    std::array<std::uint64_t, kAutoProbeEntityMaxRetCells> ret{};
     int retc = 0;
     bool watcher_fired = false;
 };
@@ -123,6 +129,40 @@ struct AutoProbeCounters {
     }
 };
 
+struct AutoProbeEntityCandidate {
+    std::uint64_t id = 0;
+    const char* name = "";
+    int known_arg_cells = 0;
+    int known_return_cells = 0;
+};
+
+inline constexpr std::array<AutoProbeEntityCandidate, 1> kAutoProbeEntityCandidates{{
+    {kAutoProbeNativeVehiclePedIsUsing, "GET_VEHICLE_PED_IS_USING", 3, 2},
+}};
+
+struct AutoProbePlayerPedSample {
+    bool valid = false;
+    std::uint64_t host_monotonic_ms = 0;
+    std::array<std::uint64_t, kAutoProbeEntityCells> cells{};
+    const char* status = "unknown";
+};
+
+struct AutoProbeVehicleWatchSample {
+    bool valid = false;
+    std::uint64_t host_monotonic_ms = 0;
+    std::array<std::uint64_t, kAutoProbeEntityCells> ped{};
+    std::array<std::uint64_t, kAutoProbeEntityCells> vehicle{};
+    std::uint64_t boolean_arg = 0;
+    const char* status = "unknown";
+};
+
+struct AutoProbeRadioTargetSample {
+    bool valid = false;
+    std::uint64_t host_monotonic_ms = 0;
+    std::array<std::uint64_t, kAutoProbeEntityCells> entity{};
+    const char* status = "unknown";
+};
+
 [[nodiscard]] std::string format_auto_probe_ready(const AutoProbeConfig& config);
 [[nodiscard]] std::string format_auto_probe_active_query(std::uint64_t host_monotonic_ms,
                                                          std::uint32_t status_state,
@@ -148,6 +188,15 @@ struct AutoProbeCounters {
                                                   std::uint32_t station_hash,
                                                   std::uint32_t game_state,
                                                   std::uint32_t game_state_known);
+[[nodiscard]] std::string format_auto_probe_entity_registration(
+    std::size_t index, const AutoProbeEntityCandidate& candidate, bool registered);
+[[nodiscard]] std::string format_auto_probe_entity_watch(const AutoProbeWatchEvent& event,
+                                                         std::uint64_t seq);
+[[nodiscard]] std::string format_auto_probe_entity_compare(
+    const AutoProbePlayerPedSample& ped_sample,
+    const AutoProbeVehicleWatchSample& vehicle_sample,
+    const AutoProbeRadioTargetSample& radio_sample,
+    std::uint64_t now);
 
 class RadioAutoProbe {
 public:
@@ -167,7 +216,8 @@ private:
     struct GetterCacheEntry {
         bool valid = false;
         std::uint64_t id = 0;
-        std::uint64_t ret = 0;
+        std::array<std::uint64_t, kAutoProbeEntityMaxRetCells> ret{};
+        int retc = 0;
         std::array<std::uint64_t, kAutoProbeMaxArgCells> args{};
         int argc = 0;
     };
@@ -177,7 +227,10 @@ private:
     bool emit(const std::string& line, bool reserve_for_summary);
     bool is_duplicate_getter(const AutoProbeWatchEvent& event);
     bool flush_events(std::uint64_t now);
+    void consume_entity_samples(const AutoProbeWatchEvent& event, std::uint64_t now);
     void emit_active_query(std::uint64_t now);
+    void query_player_ped(std::uint64_t now);
+    void emit_entity_compare(std::uint64_t now);
     void discard_pending();
     void finish(std::uint32_t reason_code, std::uint64_t now);
 
@@ -194,6 +247,9 @@ private:
     std::uint32_t last_known_ = 0;
     std::uint32_t finish_reason_code_ = 0;
     bool event_budget_exhausted_ = false;
+    AutoProbePlayerPedSample player_ped_sample_;
+    AutoProbeVehicleWatchSample vehicle_sample_;
+    AutoProbeRadioTargetSample radio_sample_;
     std::atomic_flag queue_lock_ = ATOMIC_FLAG_INIT;
     std::array<AutoProbeWatchEvent, kAutoProbeQueueCapacity> queue_{};
     std::size_t queue_head_ = 0;

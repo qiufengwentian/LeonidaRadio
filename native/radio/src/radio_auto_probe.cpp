@@ -13,6 +13,7 @@ namespace {
 
 constexpr std::size_t kActiveQueryCount = 3;
 constexpr std::size_t kActiveQueryMaxLineBytes = 512;
+constexpr std::size_t kEntityCompareMaxLineBytes = 512;
 
 constexpr std::size_t kFirstGetterCandidateIndex = 5;
 
@@ -84,7 +85,8 @@ void on_watch_shared(std::uint64_t id, const std::uint64_t* args, int argc,
     g_watcher_borrows.fetch_add(1, std::memory_order_acq_rel);
     RadioAutoProbe* probe = g_active_probe.load(std::memory_order_acquire);
     if (probe != nullptr) {
-        for (std::size_t index = 0; index < kAutoProbeCandidates.size(); ++index) {
+        std::size_t index = 0;
+        for (; index < kAutoProbeCandidates.size(); ++index) {
             if (kAutoProbeCandidates[index].id == id) {
                 const int retc =
                     kAutoProbeCandidates[index].known_return_cells > 0 && ret != nullptr ? 1 : 0;
@@ -92,8 +94,21 @@ void on_watch_shared(std::uint64_t id, const std::uint64_t* args, int argc,
                 break;
             }
         }
+        if (index == kAutoProbeCandidates.size() && id == kAutoProbeNativeVehiclePedIsUsing) {
+            probe->on_watch(kAutoProbeCandidates.size(), id, args, argc, ret,
+                            ret != nullptr ? 2 : 0);
+        }
     }
     g_watcher_borrows.fetch_sub(1, std::memory_order_release);
+}
+
+bool is_nonzero_entity(const std::array<std::uint64_t, kAutoProbeEntityCells>& cells) noexcept {
+    return cells[0] != 0 || cells[1] != 0;
+}
+
+bool same_entity(const std::array<std::uint64_t, kAutoProbeEntityCells>& left,
+                 const std::array<std::uint64_t, kAutoProbeEntityCells>& right) noexcept {
+    return is_nonzero_entity(left) && left == right;
 }
 
 }  // namespace
@@ -217,6 +232,124 @@ std::string format_auto_probe_event(const AutoProbeWatchEvent& event,
     return text;
 }
 
+std::string format_auto_probe_entity_registration(std::size_t index,
+                                                  const AutoProbeEntityCandidate& candidate,
+                                                  bool registered) {
+    return "event=radio_auto_probe_entity_watch_registration index=" +
+           std::to_string(index) + " name=" + candidate.name +
+           " native_id=" + hex64(candidate.id) +
+           " known_arg_cells=" + std::to_string(candidate.known_arg_cells) +
+           " known_return_cells=" + std::to_string(candidate.known_return_cells) +
+           " registered=" + (registered ? "yes" : "no");
+}
+
+std::string format_auto_probe_entity_watch(const AutoProbeWatchEvent& event,
+                                           std::uint64_t seq) {
+    std::string text = "event=radio_auto_probe_entity_watch seq=" + std::to_string(seq) +
+                       " host_monotonic_ms=" + std::to_string(event.host_monotonic_ms) +
+                       " name=GET_VEHICLE_PED_IS_USING native_id=" +
+                       hex64(kAutoProbeNativeVehiclePedIsUsing);
+    const int arg_count =
+        std::min(event.argc, static_cast<int>(kAutoProbeEntityMaxArgCells));
+    for (int index = 0; index < arg_count; ++index) {
+        text += " arg" + std::to_string(index) + "=" +
+                std::to_string(event.args[static_cast<std::size_t>(index)]);
+    }
+    text += " argc=" + std::to_string(event.argc);
+    const int ret_count =
+        std::min(event.retc, static_cast<int>(kAutoProbeEntityMaxRetCells));
+    for (int index = 0; index < ret_count; ++index) {
+        text += " ret" + std::to_string(index) + "=" +
+                std::to_string(event.ret[static_cast<std::size_t>(index)]);
+    }
+    text += " retc=" + std::to_string(event.retc) +
+            " passive_native_watch=yes candidate_raw_only=yes pointer_deref=no";
+    return text;
+}
+
+std::string format_auto_probe_entity_compare(const AutoProbePlayerPedSample& ped_sample,
+                                             const AutoProbeVehicleWatchSample& vehicle_sample,
+                                             const AutoProbeRadioTargetSample& radio_sample,
+                                             std::uint64_t now) {
+    const bool ped_time_valid = ped_sample.valid && ped_sample.host_monotonic_ms <= now;
+    const std::uint64_t ped_age =
+        ped_time_valid ? now - ped_sample.host_monotonic_ms : 0;
+    const bool ped_fresh =
+        ped_time_valid && ped_age <= kAutoProbeVehicleWatchStaleMs;
+    const char* ped_status = ped_sample.status;
+    if (ped_sample.valid) {
+        ped_status = !ped_time_valid
+                         ? "invalid_monotonic"
+                         : (ped_fresh ? "ok" : "stale");
+    }
+
+    const bool vehicle_time_valid =
+        vehicle_sample.valid && vehicle_sample.host_monotonic_ms <= now;
+    const std::uint64_t vehicle_age =
+        vehicle_time_valid ? now - vehicle_sample.host_monotonic_ms : 0;
+    const bool vehicle_fresh =
+        vehicle_time_valid && vehicle_age <= kAutoProbeVehicleWatchStaleMs;
+    const char* vehicle_status = vehicle_sample.status;
+    if (vehicle_sample.valid) {
+        vehicle_status = !vehicle_time_valid
+                             ? "invalid_monotonic"
+                             : (vehicle_fresh ? "ok" : "stale");
+    }
+
+    const bool radio_time_valid =
+        radio_sample.valid && radio_sample.host_monotonic_ms <= now;
+    const std::uint64_t radio_age =
+        radio_time_valid ? now - radio_sample.host_monotonic_ms : 0;
+    const bool radio_fresh =
+        radio_time_valid && radio_age <= kAutoProbeVehicleWatchStaleMs;
+    const char* radio_status = radio_sample.status;
+    if (radio_sample.valid) {
+        radio_status = !radio_time_valid
+                           ? "invalid_monotonic"
+                           : (radio_fresh ? "ok" : "stale");
+    }
+
+    const char* ped_vehicle_relation =
+        !vehicle_fresh || !ped_fresh
+            ? "unknown"
+            : (same_entity(ped_sample.cells, vehicle_sample.ped) ? "yes" : "no");
+    const char* vehicle_radio_relation =
+        !vehicle_fresh || !radio_fresh
+            ? "unknown"
+            : (same_entity(vehicle_sample.vehicle, radio_sample.entity) ? "yes" : "no");
+
+    std::string text = "event=radio_auto_probe_entity_compare ms=" + hex64(now) +
+                       " stale_ms=" + std::to_string(kAutoProbeVehicleWatchStaleMs) +
+                       " ped_status=" + ped_status;
+    if (ped_fresh) {
+        text += " ped_a=" + hex64(ped_sample.cells[0]) +
+                " ped_b=" + hex64(ped_sample.cells[1]);
+    }
+    text += " vehicle_status=" + std::string(vehicle_status);
+    if (vehicle_time_valid) {
+        text += " vehicle_age_ms=" + std::to_string(vehicle_age);
+    }
+    if (vehicle_fresh) {
+        text += " vped_a=" + hex64(vehicle_sample.ped[0]) +
+                " vped_b=" + hex64(vehicle_sample.ped[1]) +
+                " vbool=" + std::to_string(vehicle_sample.boolean_arg) +
+                " vret_a=" + hex64(vehicle_sample.vehicle[0]) +
+                " vret_b=" + hex64(vehicle_sample.vehicle[1]);
+    }
+    text += " radio_status=" + std::string(radio_status);
+    if (radio_time_valid) {
+        text += " radio_age_ms=" + std::to_string(radio_age);
+    }
+    if (radio_fresh) {
+        text += " radio_a=" + hex64(radio_sample.entity[0]) +
+                " radio_b=" + hex64(radio_sample.entity[1]);
+    }
+    text += " vped_eq_ped=" + std::string(ped_vehicle_relation) +
+            " vret_eq_radio=" + std::string(vehicle_radio_relation) +
+            " candidate_only=yes trusted_entity_binding=no audibility=unverified";
+    return text;
+}
+
 RadioAutoProbe::RadioAutoProbe(AutoProbeHost host, AutoProbeConfig config,
                                AutoProbeCounters& counters)
     : host_(host), config_(config), counters_(counters) {}
@@ -288,9 +421,13 @@ bool RadioAutoProbe::is_duplicate_getter(const AutoProbeWatchEvent& event) {
             break;
         }
     }
-    if (candidate_index < kFirstGetterCandidateIndex ||
-        candidate_index >= kAutoProbeCandidates.size() ||
-        event.retc <= 0) {
+    const bool original_getter = candidate_index >= kFirstGetterCandidateIndex &&
+                                 candidate_index < kAutoProbeCandidates.size() &&
+                                 event.retc > 0;
+    const bool entity_getter = candidate_index == kAutoProbeCandidates.size() &&
+                               event.id == kAutoProbeNativeVehiclePedIsUsing &&
+                               event.argc == 3 && event.retc == 2;
+    if (!original_getter && !entity_getter) {
         return false;
     }
 
@@ -299,8 +436,9 @@ bool RadioAutoProbe::is_duplicate_getter(const AutoProbeWatchEvent& event) {
             entry.args != event.args) {
             continue;
         }
-        const bool duplicate = entry.ret == event.ret[0];
-        entry.ret = event.ret[0];
+        const bool duplicate = entry.retc == event.retc && entry.ret == event.ret;
+        entry.ret = event.ret;
+        entry.retc = event.retc;
         return duplicate;
     }
 
@@ -308,7 +446,8 @@ bool RadioAutoProbe::is_duplicate_getter(const AutoProbeWatchEvent& event) {
     getter_cache_next_ = (getter_cache_next_ + 1) % kGetterCacheCapacity;
     entry.valid = true;
     entry.id = event.id;
-    entry.ret = event.ret[0];
+    entry.ret = event.ret;
+    entry.retc = event.retc;
     entry.args = event.args;
     entry.argc = event.argc;
     return false;
@@ -317,13 +456,17 @@ bool RadioAutoProbe::is_duplicate_getter(const AutoProbeWatchEvent& event) {
 void RadioAutoProbe::on_watch(std::size_t index, std::uint64_t id,
                               const std::uint64_t* args, int argc,
                               const std::uint64_t* ret, int retc) {
+    const bool entity_candidate =
+        index == kAutoProbeCandidates.size() && id == kAutoProbeNativeVehiclePedIsUsing;
     if (!active_.load(std::memory_order_acquire) ||
-        index >= kAutoProbeCandidates.size() ||
-        kAutoProbeCandidates[index].id != id) {
+        (!entity_candidate &&
+         (index >= kAutoProbeCandidates.size() || kAutoProbeCandidates[index].id != id))) {
         return;
     }
-    counters_.observations.fetch_add(1, std::memory_order_relaxed);
-    counters_.hits[index].fetch_add(1, std::memory_order_relaxed);
+    if (!entity_candidate) {
+        counters_.observations.fetch_add(1, std::memory_order_relaxed);
+        counters_.hits[index].fetch_add(1, std::memory_order_relaxed);
+    }
     if (queue_lock_.test_and_set(std::memory_order_acquire)) {
         counters_.dropped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -338,19 +481,28 @@ void RadioAutoProbe::on_watch(std::size_t index, std::uint64_t id,
     event.host_monotonic_ms = host_.monotonic_ms != nullptr
                                   ? host_.monotonic_ms(host_.context)
                                   : 0;
-    event.argc = argc < 0 ? 0 : argc;
-    event.retc = retc < 0 ? 0 : retc;
-    const int arg_count = std::min(event.argc, static_cast<int>(kAutoProbeMaxArgCells));
+    event.argc = args == nullptr || argc < 0 ? 0 : argc;
+    const std::size_t max_arg_cells =
+        entity_candidate ? kAutoProbeEntityMaxArgCells : kAutoProbeMaxArgCells;
+    const int arg_count =
+        std::min(event.argc, static_cast<int>(max_arg_cells));
     if (args != nullptr) {
         for (int arg_index = 0; arg_index < arg_count; ++arg_index) {
             event.args[static_cast<std::size_t>(arg_index)] =
                 args[static_cast<std::size_t>(arg_index)];
         }
     }
-    if (kAutoProbeCandidates[index].known_return_cells > 0 && ret != nullptr &&
-        event.retc > 0) {
-        event.ret[0] = ret[0];
-        event.retc = 1;
+    const int known_return_cells =
+        entity_candidate ? static_cast<int>(kAutoProbeEntityMaxRetCells)
+                         : kAutoProbeCandidates[index].known_return_cells;
+    if (ret != nullptr && known_return_cells > 0 && retc > 0) {
+        event.retc = std::min(retc, known_return_cells);
+        const int ret_count =
+            std::min(event.retc, static_cast<int>(kAutoProbeEntityMaxRetCells));
+        for (int ret_index = 0; ret_index < ret_count; ++ret_index) {
+            event.ret[static_cast<std::size_t>(ret_index)] =
+                ret[static_cast<std::size_t>(ret_index)];
+        }
     } else {
         event.retc = 0;
     }
@@ -360,7 +512,53 @@ void RadioAutoProbe::on_watch(std::size_t index, std::uint64_t id,
     queue_lock_.clear(std::memory_order_release);
 }
 
-bool RadioAutoProbe::flush_events(std::uint64_t) {
+void RadioAutoProbe::consume_entity_samples(const AutoProbeWatchEvent& event,
+                                            std::uint64_t now) {
+    if (event.id == kAutoProbeNativeVehiclePedIsUsing) {
+        AutoProbeVehicleWatchSample sample;
+        if (event.host_monotonic_ms < active_started_ms_ ||
+            event.host_monotonic_ms > now) {
+            sample.status = "invalid_monotonic";
+        } else if (event.argc != 3 || event.retc != 2) {
+            sample.status = "incomplete";
+        } else {
+            sample.ped = {event.args[0], event.args[1]};
+            sample.vehicle = {event.ret[0], event.ret[1]};
+            sample.boolean_arg = event.args[2];
+            if (!is_nonzero_entity(sample.ped) ||
+                !is_nonzero_entity(sample.vehicle)) {
+                sample.status = "zero_entity";
+            } else {
+                sample.valid = true;
+                sample.status = "ok";
+                sample.host_monotonic_ms = event.host_monotonic_ms;
+            }
+        }
+        vehicle_sample_ = sample;
+    }
+    if (event.id == kAutoProbeCandidates[6].id ||
+        event.id == kAutoProbeCandidates[11].id) {
+        AutoProbeRadioTargetSample sample;
+        if (event.host_monotonic_ms < active_started_ms_ ||
+            event.host_monotonic_ms > now) {
+            sample.status = "invalid_monotonic";
+        } else if (event.argc < 2) {
+            sample.status = "incomplete";
+        } else {
+            sample.entity = {event.args[0], event.args[1]};
+            if (!is_nonzero_entity(sample.entity)) {
+                sample.status = "zero_entity";
+            } else {
+                sample.valid = true;
+                sample.status = "ok";
+                sample.host_monotonic_ms = event.host_monotonic_ms;
+            }
+        }
+        radio_sample_ = sample;
+    }
+}
+
+bool RadioAutoProbe::flush_events(std::uint64_t now) {
     std::array<AutoProbeWatchEvent, kAutoProbeMaxEventsPerTick> batch{};
     std::size_t batch_size = 0;
     if (queue_lock_.test_and_set(std::memory_order_acquire)) {
@@ -379,14 +577,19 @@ bool RadioAutoProbe::flush_events(std::uint64_t) {
                                       ? host_.station_hash(host_.context)
                                       : 0;
     for (std::size_t index = 0; index < batch_size; ++index) {
-        if (is_duplicate_getter(batch[index])) {
+        const AutoProbeWatchEvent& event = batch[index];
+        consume_entity_samples(event, now);
+        if (is_duplicate_getter(event)) {
             counters_.dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         const std::uint64_t seq =
             counters_.recorded.load(std::memory_order_relaxed) + 1;
-        if (emit(format_auto_probe_event(batch[index], seq, station, last_state_, last_known_),
-                 false)) {
+        const std::string line =
+            event.id == kAutoProbeNativeVehiclePedIsUsing
+                ? format_auto_probe_entity_watch(event, seq)
+                : format_auto_probe_event(event, seq, station, last_state_, last_known_);
+        if (emit(line, false)) {
             counters_.recorded.fetch_add(1, std::memory_order_relaxed);
         } else {
             counters_.dropped.fetch_add(1, std::memory_order_relaxed);
@@ -481,6 +684,58 @@ void RadioAutoProbe::emit_active_query(std::uint64_t now) {
     emit(line, false);
 }
 
+void RadioAutoProbe::query_player_ped(std::uint64_t now) {
+    AutoProbePlayerPedSample sample;
+    sample.host_monotonic_ms = now;
+    sample.status = "native_api_missing";
+    const bool native_api_ready = host_.native_init != nullptr &&
+                                  host_.native_push64 != nullptr &&
+                                  host_.native_call != nullptr;
+    if (!native_api_ready) {
+        player_ped_sample_ = sample;
+        return;
+    }
+    if (host_.native_exists == nullptr) {
+        sample.status = "native_exists_missing";
+        player_ped_sample_ = sample;
+        return;
+    }
+    if ((last_state_ & last_known_ & kAutoProbeKnownBlocking) != 0) {
+        sample.status = "state_blocked";
+        player_ped_sample_ = sample;
+        return;
+    }
+    if (!host_.native_exists(kAutoProbeNativePlayerPedId, host_.context)) {
+        sample.status = "native_missing";
+        player_ped_sample_ = sample;
+        return;
+    }
+    host_.native_init(kAutoProbeNativePlayerPedId);
+    const std::uint64_t* returned = host_.native_call();
+    if (returned == nullptr) {
+        sample.status = "native_call_null";
+        player_ped_sample_ = sample;
+        return;
+    }
+    sample.cells = {returned[0], returned[1]};
+    if (!is_nonzero_entity(sample.cells)) {
+        sample.status = "zero_entity";
+        player_ped_sample_ = sample;
+        return;
+    }
+    sample.valid = true;
+    sample.status = "ok";
+    player_ped_sample_ = sample;
+}
+
+void RadioAutoProbe::emit_entity_compare(std::uint64_t now) {
+    const std::string line =
+        format_auto_probe_entity_compare(player_ped_sample_, vehicle_sample_, radio_sample_, now);
+    if (line.size() <= kEntityCompareMaxLineBytes) {
+        emit(line, false);
+    }
+}
+
 void RadioAutoProbe::finish(std::uint32_t reason_code, std::uint64_t now) {
     if (phase_ == Phase::kStopped) {
         return;
@@ -529,6 +784,9 @@ void RadioAutoProbe::tick() {
         active_started_ms_ = now;
         total_started_ms_ = now;
         last_status_ms_ = now;
+        player_ped_sample_ = {};
+        vehicle_sample_ = {};
+        radio_sample_ = {};
         active_.store(true, std::memory_order_release);
         emit(format_auto_probe_ready(config_), false);
         if (!ready) {
@@ -560,6 +818,19 @@ void RadioAutoProbe::tick() {
                      false);
             }
         }
+        for (std::size_t index = 0; index < kAutoProbeEntityCandidates.size(); ++index) {
+            const auto& candidate = kAutoProbeEntityCandidates[index];
+            const bool exists = host_.native_exists == nullptr ||
+                                host_.native_exists(candidate.id, host_.context);
+            const bool registered = exists && watch_native(candidate.id, &on_watch_shared);
+            emit(format_auto_probe_entity_registration(index, candidate, registered), false);
+            if (!registered) {
+                emit("event=radio_auto_probe_degraded degraded=watch_registration_failed"
+                     " name=" + std::string(candidate.name) +
+                     " native_id=" + hex64(candidate.id),
+                     false);
+            }
+        }
         return;
     }
 
@@ -582,9 +853,11 @@ void RadioAutoProbe::tick() {
         now - last_status_ms_ >= config_.status_interval_ms) {
         last_status_ms_ = now;
         emit_active_query(now);
+        query_player_ped(now);
         emit(format_auto_probe_summary(counters_, now, 0,
                                        last_state_, last_known_),
              false);
+        emit_entity_compare(now);
     }
     if (counters_.file_bytes.load(std::memory_order_relaxed) >= event_byte_limit() ||
         counters_.lines.load(std::memory_order_relaxed) >= event_line_limit()) {
