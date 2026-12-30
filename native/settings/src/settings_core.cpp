@@ -1373,6 +1373,34 @@ bool SettingsController::set_ui_language(UiLanguage language) noexcept {
         true);
 }
 
+namespace {
+
+// 新选择只允许当前 ready 资源快照里已装可选的语言：
+// 失联占位（selectable=false）与未安装语言一律拒绝。
+bool locale_selectable(
+    const ResourceSnapshot& snapshot,
+    const std::string& locale) noexcept {
+    if (snapshot.availability != ResourceServiceAvailability::ready) {
+        return false;
+    }
+    for (const auto& pack : snapshot.packs) {
+        if (pack.selectable && pack.locale == locale) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 读取控制器当前持有的资源快照：写入与读取都在同一把锁下。
+bool current_locale_selectable(
+    const detail::SettingsControl& control,
+    const std::string& locale) {
+    std::lock_guard lock(control.mutex);
+    return locale_selectable(control.resource_snapshot_value, locale);
+}
+
+}  // namespace
+
 bool SettingsController::set_global_subtitle_language(
     const std::string& locale) noexcept {
     if (control_ == nullptr || locale.empty() || locale.size() > 64) {
@@ -1387,6 +1415,9 @@ bool SettingsController::set_global_subtitle_language(
         if (!allowed) {
             return false;
         }
+    }
+    if (!current_locale_selectable(*control_, locale)) {
+        return false;
     }
     return detail::try_apply_mutation(
         *control_,
@@ -1432,6 +1463,9 @@ bool SettingsController::set_channel_language(
         if (!allowed) {
             return false;
         }
+    }
+    if (!current_locale_selectable(*control_, locale)) {
+        return false;
     }
     return detail::try_apply_mutation(
         *control_,

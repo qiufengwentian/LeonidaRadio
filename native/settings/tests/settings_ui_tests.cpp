@@ -968,6 +968,11 @@ void test_captions_page_restore_keeps_language_settings() {
         return;
     }
     CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    // 资源快照就绪后才允许交互选择字幕语言。
+    CHECK(wait_until(2500, [&]() {
+        return controller->resource_snapshot().availability ==
+            ResourceServiceAvailability::ready;
+    }));
     const HWND window = own_settings_window();
     CHECK(window != nullptr);
     open_settings_window(*controller);
