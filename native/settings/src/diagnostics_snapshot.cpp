@@ -20,7 +20,7 @@ RuntimeDiagnosticsSnapshot empty_runtime_diagnostics() noexcept {
         snapshot.process_cpu = unavailable("process_cpu_not_sampled");
         snapshot.host_private_bytes = unavailable("private_usage_not_sampled");
         snapshot.game_thread_extra_ms = unavailable("game_thread_extra_not_measurable");
-        snapshot.render_extra_ms = unavailable("hud_draw_not_sampled");
+        snapshot.hud_render_time = unavailable("hud_draw_not_sampled");
         snapshot.gpu_extra_ms = unavailable("gpu_extra_not_measurable");
         snapshot.frame_rate_loss_percent = unavailable("frame_rate_loss_not_measurable");
         snapshot.query_latency_ms = unavailable("resource_query_no_samples");

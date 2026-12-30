@@ -1651,8 +1651,20 @@ void SettingsController::publish_runtime_diagnostics(
         return;
     }
     try {
-        std::lock_guard lock(control_->mutex);
-        control_->diagnostics.runtime_diagnostics = std::move(snapshot);
+        bool redraw = false;
+        {
+            std::lock_guard lock(control_->mutex);
+            control_->diagnostics.runtime_diagnostics = std::move(snapshot);
+            redraw = control_->open &&
+                control_->page == SettingsPage::diagnostics;
+        }
+        if (redraw) {
+            const HWND window =
+                control_->window.load(std::memory_order_acquire);
+            if (window != nullptr) {
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
     } catch (...) {
     }
 }

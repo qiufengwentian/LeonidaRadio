@@ -35,7 +35,7 @@ struct RuntimeDiagnosticsSnapshot {
     DiagnosticValue process_cpu;
     DiagnosticValue host_private_bytes;
     DiagnosticValue game_thread_extra_ms;
-    DiagnosticValue render_extra_ms;
+    DiagnosticValue hud_render_time;
     DiagnosticValue gpu_extra_ms;
     DiagnosticValue frame_rate_loss_percent;
     DiagnosticValue query_latency_ms;

@@ -32,9 +32,12 @@ struct DiagnosticsUiText {
     std::wstring_view available;
     std::wstring_view no_samples;
     std::wstring_view unmeasurable;
+    std::wstring_view unavailable;
+    std::wstring_view unknown;
+    std::wstring_view failed;
     std::wstring_view plugin_unavailable;
     std::array<std::wstring_view, 4> channel_names;
-    std::array<std::wstring_view, 15> reasons;
+    std::array<std::wstring_view, 23> reasons;
 };
 
 [[nodiscard]] DiagnosticsUiText diagnostics_ui_text(UiLanguage language) noexcept;

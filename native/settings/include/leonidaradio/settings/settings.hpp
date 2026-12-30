@@ -169,7 +169,7 @@ struct SettingsDiagnostics {
     PluginUpdateSnapshot plugin_update;
     // 最近一次生产绘制实际写出的界面文案，供可见语言切换回归核对。
     std::wstring visible_ui_text;
-    RuntimeDiagnosticsSnapshot runtime_diagnostics;
+    RuntimeDiagnosticsSnapshot runtime_diagnostics = empty_runtime_diagnostics();
     HudApplyStatus hud_apply_status = HudApplyStatus::not_configured;
     ResourceSnapshot resources;
     // 资源缺失引导：visible 表示资源页正在展示引导卡片；

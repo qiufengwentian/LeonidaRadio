@@ -1181,7 +1181,7 @@ void record_resource_page_ink(
 namespace {
 
 constexpr std::array<std::string_view, 4> kChannelNames{{
-    "radio", "lyrics", "pedestrian", "police"}};
+    "car_radio", "songs", "pedestrians", "police_radio"}};
 
 std::wstring diagnostic_reason(
     const DiagnosticsUiText& text,
@@ -1216,6 +1216,24 @@ std::wstring diagnostic_line(
     return line;
 }
 
+std::wstring localized_state(
+    const DiagnosticsUiText& text,
+    std::string_view state) {
+    if (state == "available") {
+        return std::wstring(text.available);
+    }
+    if (state == "unavailable") {
+        return std::wstring(text.unavailable);
+    }
+    if (state == "unknown") {
+        return std::wstring(text.unknown);
+    }
+    if (state == "failed") {
+        return std::wstring(text.failed);
+    }
+    return to_wide(std::string(state));
+}
+
 void paint_diagnostics_page(
     UiResources& ui,
     const SettingsDiagnostics& d) {
@@ -1223,22 +1241,44 @@ void paint_diagnostics_page(
     const RuntimeDiagnosticsSnapshot& runtime = d.runtime_diagnostics;
     const double x = kContentX + 16.0;
     const double width = kContentWidth - 32.0;
-    double y = kPanelY + 158.0;
-    const double line_pitch = 20.0;
+    const double column_gap = 14.0;
+    const double column_width = (width - column_gap) / 2.0;
+    const double line_pitch = 18.0;
+    double y = kPanelY + 178.0;
     const auto section = [&](std::wstring_view title) {
         draw_ui_text(ui, *ui.ui_layouts, std::wstring(title).c_str(),
             10.0, x, y, 0xFF8CE5E8u);
         y += 17.0;
     };
-    const auto row = [&](std::wstring_view label, const DiagnosticValue& value) {
-        const std::wstring line = diagnostic_line(text, label, value);
-        const double size = 9.5;
+    const auto row_at = [&](std::wstring_view label,
+                            const DiagnosticValue& value,
+                            double left,
+                            double baseline,
+                            double available_width) -> double {
+        std::wstring primary(label);
+        primary += L"  ";
+        if (value.availability == DiagnosticAvailability::available) {
+            primary += value.text;
+        } else {
+            primary += value.availability ==
+                    DiagnosticAvailability::no_samples
+                ? text.no_samples
+                : text.unmeasurable;
+        }
+        const double size = 8.2;
         draw_ui_text(ui, *ui.ui_layouts,
-            fit_text(*ui.ui_layouts, line, size, width).c_str(),
-            size, x, y,
+            fit_text(*ui.ui_layouts, primary, size, available_width).c_str(),
+            size, left, baseline,
             value.availability == DiagnosticAvailability::available
                 ? 0xFFE1E8EDu : 0xFF98A8B1u);
-        y += line_pitch;
+        if (value.reason.empty()) {
+            return baseline + 14.0;
+        }
+        const std::wstring detail = diagnostic_reason(text, value.reason);
+        draw_ui_text(ui, *ui.ui_layouts,
+            fit_text(*ui.ui_layouts, detail, 7.6, available_width).c_str(),
+            7.6, left + 10.0, baseline + 12.0, 0xFF82939Du);
+        return baseline + 24.0;
     };
     const auto plain = [&](const std::wstring& line) {
         const double size = 9.0;
@@ -1247,49 +1287,57 @@ void paint_diagnostics_page(
             size, x, y, 0xFF98A8B1u);
         y += 17.0;
     };
-    const auto status = [&](std::wstring_view label,
-                            DiagnosticAvailability availability) {
-        if (availability == DiagnosticAvailability::available) {
-            return;
-        }
-        plain(std::wstring(label) + L"  " +
-            (availability == DiagnosticAvailability::no_samples
-                ? std::wstring(text.no_samples)
-                : std::wstring(text.unmeasurable)));
-    };
 
     section(text.environment_heading);
-    plain(std::wstring(text.plugin_label) + L"  " + runtime.plugin_version);
-    row(text.game_label, runtime.game_version);
-    row(text.hook_label, runtime.hook_version);
-    row(text.layer_label, runtime.layer);
-    y += 4.0;
+    plain(std::wstring(text.plugin_label) + L"  " +
+        (runtime.plugin_version.empty()
+            ? std::wstring(text.plugin_unavailable)
+            : runtime.plugin_version));
+    row_at(text.game_label, runtime.game_version, x, y, width);
+    y += line_pitch;
+    row_at(text.hook_label, runtime.hook_version, x, y, width);
+    y += line_pitch;
+    row_at(text.layer_label, runtime.layer, x, y, width);
+    y += line_pitch + 4.0;
 
     section(text.performance_heading);
-    row(text.process_cpu_label, runtime.process_cpu);
-    row(text.host_private_memory_label, runtime.host_private_bytes);
-    status(text.game_thread_extra_label,
-        runtime.game_thread_extra_ms.availability);
-    status(text.hud_render_label, runtime.render_extra_ms.availability);
-    status(text.gpu_extra_label, runtime.gpu_extra_ms.availability);
-    status(text.frame_rate_loss_label,
-        runtime.frame_rate_loss_percent.availability);
-    row(text.query_latency_label, runtime.query_latency_ms);
-    row(text.hit_rate_label, runtime.query_hit_rate);
-    row(text.font_cache_entries_label, runtime.font_cache_entries);
-    status(text.font_cache_bytes_label, runtime.font_cache_bytes.availability);
-    status(text.sync_error_label, runtime.sync_error_ms.availability);
-    status(text.plugin_cpu_label, runtime.plugin_cpu.availability);
-    y += 4.0;
+    const double right_x = x + column_width + column_gap;
+    double left_y = y;
+    double right_y = y;
+    left_y = row_at(text.process_cpu_label, runtime.process_cpu,
+        x, left_y, column_width);
+    right_y = row_at(text.host_private_memory_label, runtime.host_private_bytes,
+        right_x, right_y, column_width);
+    left_y = row_at(text.game_thread_extra_label, runtime.game_thread_extra_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.hud_render_label, runtime.hud_render_time,
+        right_x, right_y, column_width);
+    left_y = row_at(text.gpu_extra_label, runtime.gpu_extra_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.frame_rate_loss_label, runtime.frame_rate_loss_percent,
+        right_x, right_y, column_width);
+    left_y = row_at(text.query_latency_label, runtime.query_latency_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.hit_rate_label, runtime.query_hit_rate,
+        right_x, right_y, column_width);
+    left_y = row_at(text.font_cache_entries_label, runtime.font_cache_entries,
+        x, left_y, column_width);
+    right_y = row_at(text.font_cache_bytes_label, runtime.font_cache_bytes,
+        right_x, right_y, column_width);
+    left_y = row_at(text.sync_error_label, runtime.sync_error_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.plugin_cpu_label, runtime.plugin_cpu,
+        right_x, right_y, column_width);
+    y = std::max(left_y, right_y) + 2.0;
 
     section(text.resources_heading);
     const ResourceSnapshot& resources = runtime.resources;
     std::wstring resource_line =
         resources.availability == ResourceServiceAvailability::ready
-            ? L"ready"
+            ? std::wstring(text.available)
             : resources.availability == ResourceServiceAvailability::failed
-                ? L"failed"
-                : L"unavailable";
+                ? std::wstring(text.failed)
+                : std::wstring(text.unavailable);
     resource_line += L"  ·  " + std::to_wstring(resources.packs.size()) +
         (resources.selected_locale.has_value()
             ? L"  ·  " + to_wide(*resources.selected_locale)
@@ -1301,6 +1349,7 @@ void paint_diagnostics_page(
     y += 4.0;
 
     section(text.channels_heading);
+    const double channels_top = y;
     for (std::size_t index = 0; index < 4; ++index) {
         std::wstring channel_line =
             std::wstring(text.channel_names[index]) + L"  ";
@@ -1314,12 +1363,19 @@ void paint_diagnostics_page(
         if (found == nullptr || found->state.empty()) {
             channel_line += text.unmeasurable;
         } else {
-            channel_line += to_wide(found->state);
+            channel_line += localized_state(text, found->state);
             if (!found->reason.empty()) {
-                channel_line += L": " + to_wide(found->reason);
+                channel_line += L": " + diagnostic_reason(text, found->reason);
             }
         }
-        plain(fit_text(*ui.ui_layouts, channel_line, 9.0, width));
+        const double baseline =
+            channels_top + static_cast<double>(index) * line_pitch;
+        const double size = 8.8;
+        draw_ui_text(ui, *ui.ui_layouts,
+            fit_text(*ui.ui_layouts, channel_line, size, width).c_str(),
+            size, x, baseline,
+            found != nullptr && found->state == "available"
+                ? 0xFFE1E8EDu : 0xFF98A8B1u);
     }
 }
 
@@ -2953,7 +3009,6 @@ void layout_rects(SettingsControl& control) noexcept {
     d.preview_chinese_font_size = 21.0;
     d.preview_english_font_size = 10.0;
     d.preview_meta_font_size = 9.0;
-    d.runtime_diagnostics = empty_runtime_diagnostics();
 }
 
 bool create_settings_window(SettingsControl& control) {

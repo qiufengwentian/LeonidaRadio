@@ -2126,6 +2126,20 @@ void test_locale_caption_query_switch() {
     CHECK(ru_direct.ok() &&
           ru_direct.cue->cue_id == "demo_radio_01_c001" &&
           ru_direct.cue->translated_text == "RU-CURRENT-01");
+    leonidaradio::resources::QueryResult missing_cue;
+    CHECK(guard.coordinator->query_by_cue_id_by_locale(
+              "zh-Hans", "radio", "fictional_demo_radio_01",
+              "missing_cue", missing_cue) == ManagerError::none);
+    CHECK(!missing_cue.ok());
+    const leonidaradio::runtime::QueryDiagnostics query_diagnostics =
+        guard.coordinator->query_diagnostics();
+    CHECK(query_diagnostics.query_count == 3);
+    CHECK(query_diagnostics.hit_count == 2);
+    CHECK(query_diagnostics.last_latency_ms >= 0.0);
+    CHECK(query_diagnostics.average_latency_ms >= 0.0);
+    CHECK(
+        query_diagnostics.max_latency_ms >=
+        query_diagnostics.average_latency_ms);
 
     leonidaradio::settings::SettingsState state =
         leonidaradio::settings::default_settings();
@@ -2186,6 +2200,10 @@ void test_locale_caption_query_switch() {
     query_route(
         TimelineCaptionChannel::pedestrian, "zh-Hans",
         "ZH-CURRENT-01");
+    const leonidaradio::runtime::QueryDiagnostics routed_diagnostics =
+        guard.coordinator->query_diagnostics();
+    CHECK(routed_diagnostics.query_count == 7);
+    CHECK(routed_diagnostics.hit_count == 6);
     auto delegate_query = query.query_at_seconds_for_policy;
     query.query_at_seconds_for_policy =
         [gate, delegate_query = std::move(delegate_query)](

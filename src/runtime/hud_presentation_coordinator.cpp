@@ -603,6 +603,11 @@ struct HudPresentationCoordinator::Impl {
     };
     std::vector<TimelinePolicyBinding> timeline_policy_bindings;
     std::uint64_t timeline_policy_sequence = 0;
+    mutable std::uint64_t query_count = 0;
+    mutable std::uint64_t query_hit_count = 0;
+    mutable double query_total_latency_ms = 0.0;
+    mutable double query_last_latency_ms = 0.0;
+    mutable double query_max_latency_ms = 0.0;
 
     ~Impl() noexcept {
         const HANDLE stop_handle = stop_event.exchange(nullptr, std::memory_order_acq_rel);
@@ -618,6 +623,23 @@ struct HudPresentationCoordinator::Impl {
 
     void retain() noexcept {
         references.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void record_query(
+        const std::chrono::steady_clock::time_point& started_at,
+        bool hit) const noexcept {
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started_at).count();
+        std::lock_guard lock(mutex);
+        ++query_count;
+        if (hit) {
+            ++query_hit_count;
+        }
+        query_total_latency_ms += elapsed_ms;
+        query_last_latency_ms = elapsed_ms;
+        query_max_latency_ms =
+            std::max(query_max_latency_ms, elapsed_ms);
     }
 
     void release() noexcept {
@@ -1175,6 +1197,7 @@ struct HudPresentationCoordinator::Impl {
                 result.error = resources::ResourceError::query_failed;
                 return result;
             }
+            const auto query_started = std::chrono::steady_clock::now();
             const resources::ManagerError error =
                 service->query_at_time_by_locale(
                     locale, resource_id, audio_id, position_seconds,
@@ -1184,6 +1207,7 @@ struct HudPresentationCoordinator::Impl {
                 result.cue.reset();
                 result.error = resources::ResourceError::query_failed;
             }
+            record_query(query_started, result.ok());
             return result;
         } catch (...) {
             result = {};
@@ -1704,6 +1728,11 @@ bool HudPresentationCoordinator::start(
             impl->log_context = log_context;
             impl->overlay = std::move(owned_overlay);
             impl->diagnostics = CoordinatorDiagnostics{};
+            impl->query_count = 0;
+            impl->query_hit_count = 0;
+            impl->query_total_latency_ms = 0.0;
+            impl->query_last_latency_ms = 0.0;
+            impl->query_max_latency_ms = 0.0;
             impl->diagnostics.running = true;
             impl->diagnostics.font_path = font;
             impl->current_scene = {};
@@ -1926,6 +1955,11 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->log_context = log_context;
             impl->overlay = std::move(owned_overlay);
             impl->diagnostics = CoordinatorDiagnostics{};
+            impl->query_count = 0;
+            impl->query_hit_count = 0;
+            impl->query_total_latency_ms = 0.0;
+            impl->query_last_latency_ms = 0.0;
+            impl->query_max_latency_ms = 0.0;
             impl->diagnostics.running = true;
             impl->diagnostics.font_path = font;
             impl->current_scene = {};
@@ -2158,8 +2192,12 @@ resources::ManagerError HudPresentationCoordinator::query_selected_at_time(
         if (service == nullptr) {
             return resources::ManagerError::invalid_state;
         }
-        return service->query_selected_at_time(
-            resource_id, audio_id, position_seconds, result);
+        const auto query_started = std::chrono::steady_clock::now();
+        const resources::ManagerError error =
+            service->query_selected_at_time(
+                resource_id, audio_id, position_seconds, result);
+        impl_->record_query(query_started, result.ok());
+        return error;
     } catch (...) {
         result = {};
         return resources::ManagerError::query_failed;
@@ -2190,8 +2228,12 @@ resources::ManagerError HudPresentationCoordinator::query_at_time_by_locale(
         if (service == nullptr) {
             return resources::ManagerError::invalid_state;
         }
-        return service->query_at_time_by_locale(
-            locale, resource_id, audio_id, position_seconds, result);
+        const auto query_started = std::chrono::steady_clock::now();
+        const resources::ManagerError error =
+            service->query_at_time_by_locale(
+                locale, resource_id, audio_id, position_seconds, result);
+        impl_->record_query(query_started, result.ok());
+        return error;
     } catch (...) {
         result = {};
         return resources::ManagerError::query_failed;
@@ -2222,8 +2264,12 @@ resources::ManagerError HudPresentationCoordinator::query_by_cue_id_by_locale(
         if (service == nullptr) {
             return resources::ManagerError::invalid_state;
         }
-        return service->query_by_cue_id_by_locale(
-            locale, resource_id, audio_id, cue_id, result);
+        const auto query_started = std::chrono::steady_clock::now();
+        const resources::ManagerError error =
+            service->query_by_cue_id_by_locale(
+                locale, resource_id, audio_id, cue_id, result);
+        impl_->record_query(query_started, result.ok());
+        return error;
     } catch (...) {
         result = {};
         return resources::ManagerError::query_failed;
@@ -2254,8 +2300,12 @@ resources::ManagerError HudPresentationCoordinator::query_at_time_by_path(
         if (service == nullptr) {
             return resources::ManagerError::invalid_state;
         }
-        return service->query_at_time_by_path(
-            path, resource_id, audio_id, position_seconds, result);
+        const auto query_started = std::chrono::steady_clock::now();
+        const resources::ManagerError error =
+            service->query_at_time_by_path(
+                path, resource_id, audio_id, position_seconds, result);
+        impl_->record_query(query_started, result.ok());
+        return error;
     } catch (...) {
         result = {};
         return resources::ManagerError::query_failed;
@@ -2286,8 +2336,12 @@ resources::ManagerError HudPresentationCoordinator::query_by_cue_id_by_path(
         if (service == nullptr) {
             return resources::ManagerError::invalid_state;
         }
-        return service->query_by_cue_id_by_path(
-            path, resource_id, audio_id, cue_id, result);
+        const auto query_started = std::chrono::steady_clock::now();
+        const resources::ManagerError error =
+            service->query_by_cue_id_by_path(
+                path, resource_id, audio_id, cue_id, result);
+        impl_->record_query(query_started, result.ok());
+        return error;
     } catch (...) {
         result = {};
         return resources::ManagerError::query_failed;
@@ -2300,6 +2354,24 @@ CoordinatorDiagnostics HudPresentationCoordinator::diagnostics() const noexcept 
     }
     std::lock_guard lock(impl_->mutex);
     return impl_->diagnostics;
+}
+
+QueryDiagnostics HudPresentationCoordinator::query_diagnostics() const noexcept {
+    if (impl_ == nullptr) {
+        return {};
+    }
+    std::lock_guard lock(impl_->mutex);
+    QueryDiagnostics result;
+    result.query_count = impl_->query_count;
+    result.hit_count = impl_->query_hit_count;
+    result.last_latency_ms = impl_->query_last_latency_ms;
+    result.max_latency_ms = impl_->query_max_latency_ms;
+    if (result.query_count != 0) {
+        result.average_latency_ms =
+            impl_->query_total_latency_ms /
+            static_cast<double>(result.query_count);
+    }
+    return result;
 }
 
 hud::HudScene HudPresentationCoordinator::current_scene() const noexcept {
