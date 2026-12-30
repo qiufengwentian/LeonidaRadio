@@ -71,6 +71,8 @@ struct SettingsControl {
     bool open = false;
     bool focused = false;
     bool capture_active = false;
+    bool hotkey_capture_active = false;
+    HotkeyAction hotkey_capture_action = HotkeyAction::toggle_settings;
     bool drag_track = false;
     bool suppress_focus_loss = false;
     bool shutting_down = false;
@@ -84,7 +86,14 @@ struct SettingsUiThreadStart {
     HMODULE module = nullptr;
 };
 
-constexpr UINT kHotkeyId = 0x4C52;
+constexpr UINT kSettingsHotkeyId = 0x4C52;
+constexpr UINT kHotkeyIdBase = 0x4C60;
+constexpr UINT kHotkeyActionCount = 7;
+constexpr UINT kHotkeyMessage = WM_APP + 0x514;
+constexpr UINT kMessageHotkeySync = WM_APP + 0x515;
+constexpr UINT kMessageHotkeyCapture = WM_APP + 0x516;
+constexpr UINT kMessageHotkeySet = WM_APP + 0x517;
+constexpr UINT kMessageHotkeyReset = WM_APP + 0x518;
 constexpr wchar_t kWindowClass[] = L"LeonidaRadioNativeSettings";
 constexpr UINT kMessageOpen = WM_APP + 0x510;
 constexpr UINT kMessageClose = WM_APP + 0x511;
@@ -94,6 +103,12 @@ constexpr UINT kMessageResourceUpdate = WM_APP + 0x513;
 [[nodiscard]] bool same_state(
     const SettingsState& left,
     const SettingsState& right) noexcept;
+[[nodiscard]] bool same_hotkeys(
+    const SettingsState& left,
+    const SettingsState& right) noexcept;
+[[nodiscard]] UINT hotkey_id_for(HotkeyAction action) noexcept;
+[[nodiscard]] bool is_hotkey_action(HotkeyAction action) noexcept;
+[[nodiscard]] HotkeyBinding capture_hotkey_binding(WPARAM wparam, LPARAM lparam) noexcept;
 [[nodiscard]] bool has_external_hud(const SettingsControl& control) noexcept;
 [[nodiscard]] leonidaradio::hud::HudScene make_hud_scene(
     const SettingsState& state,
@@ -137,6 +152,7 @@ bool create_settings_window(SettingsControl& control);
 DWORD WINAPI settings_ui_thread(void* parameter) noexcept;
 void request_window_open(SettingsControl* control) noexcept;
 void request_window_close(SettingsControl* control, bool hidden) noexcept;
+void sync_hotkey_registrations(SettingsControl& control) noexcept;
 bool stop_owned_overlay(
     std::unique_ptr<leonidaradio::hud::HudOverlay>& overlay) noexcept;
 [[nodiscard]] bool wait_ui_thread(SettingsControl& control, std::uint32_t timeout_ms) noexcept;

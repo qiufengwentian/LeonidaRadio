@@ -1,5 +1,7 @@
 #include "leonidaradio/settings/settings.hpp"
 
+#include "leonidaradio/settings/detail/runtime_control.hpp"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -102,7 +104,8 @@ bool same_state_values(const SettingsState& left, const SettingsState& right) no
         left.bilingual_order == right.bilingual_order &&
         left.missing_translation_policy == right.missing_translation_policy &&
         left.police_caption_mode == right.police_caption_mode &&
-        left.lyrics_mode_explicit == right.lyrics_mode_explicit;
+        left.lyrics_mode_explicit == right.lyrics_mode_explicit &&
+        left.hotkeys == right.hotkeys;
 }
 
 std::filesystem::path source_root() {
@@ -843,6 +846,253 @@ void test_hotkey_controls_live_hud_autosave_and_restart() {
     }
 }
 
+void test_hotkey_rebind_conflict_unbind_and_restart() {
+    const SettingsState defaults = default_settings();
+    const HotkeyBinding default_settings_binding{
+        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '0'};
+    CHECK(defaults.hotkeys[static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+          default_settings_binding);
+    for (const auto action : kHotkeyActions) {
+        if (action != HotkeyAction::toggle_settings) {
+            CHECK(defaults.hotkeys[static_cast<std::size_t>(action)] ==
+                  HotkeyBinding{});
+        }
+    }
+    const std::string legacy =
+        "{\"schema_version\":1,\"ui_language\":\"en\","
+        "\"ui_language_mode\":\"manual\",\"startup_update_check\":true}\n";
+    const std::filesystem::path legacy_path = test_config(L"hotkey-legacy");
+    write_utf8(legacy_path, legacy);
+    SettingsState legacy_state;
+    CHECK(load_settings_file(legacy_path, legacy_state) == LoadStatus::loaded);
+    CHECK(legacy_state.startup_update_check);
+    CHECK(legacy_state.ui_language == UiLanguage::english);
+    CHECK(legacy_state.ui_language_manual);
+    CHECK(legacy_state.hotkeys == defaults.hotkeys);
+
+    HostWindow host;
+    CHECK(host.create(80, 60, 1280, 800));
+    if (host.hwnd == nullptr) {
+        return;
+    }
+    if (!bring_to_foreground_best_effort(host.hwnd)) {
+        report_environment_skip("hotkey-rebind", host.hwnd);
+        environment_unsupported = true;
+        return;
+    }
+    pump_messages(100);
+    const std::filesystem::path config = test_config(L"hotkey-rebind");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.owner_window = host.hwnd;
+    const HotkeyProbeResult probe = probe_hotkey_registration(host.hwnd);
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    CHECK(controller != nullptr);
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(3000, [&]() { return controller->diagnostics().running; }));
+    const SettingsDiagnostics initial = controller->diagnostics();
+    if (!initial.hotkey_registered) {
+        CHECK(!probe.available);
+        CHECK(probe.error == ERROR_ACCESS_DENIED ||
+              probe.error == ERROR_HOTKEY_ALREADY_REGISTERED);
+        hotkey_injected = true;
+    } else {
+        CHECK(probe.available);
+    }
+    const auto trigger_settings_hotkey = [&]() {
+        const SettingsDiagnostics current = controller->diagnostics();
+        const HotkeyBinding binding = current.state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)];
+        if (current.hotkey_registered) {
+            send_key(static_cast<WORD>(binding.virtual_key),
+                (binding.modifiers & MOD_CONTROL) != 0,
+                (binding.modifiers & MOD_ALT) != 0);
+        } else {
+            const HWND window = own_settings_window();
+            if (window != nullptr) {
+                PostMessageW(window, WM_HOTKEY,
+                    static_cast<WPARAM>(detail::hotkey_id_for(
+                        HotkeyAction::toggle_settings)),
+                    MAKELPARAM(binding.modifiers & ~MOD_NOREPEAT,
+                        binding.virtual_key));
+            }
+        }
+    };
+    trigger_settings_hotkey();
+    CHECK(wait_until(3000, [&]() {
+        return controller->diagnostics().open &&
+            own_settings_window() != nullptr &&
+            window_has_real_foreground_and_focus(own_settings_window());
+    }));
+    CHECK(controller->select_page(SettingsPage::hotkeys));
+    CHECK(wait_until(2000, [&]() {
+        InvalidateRect(own_settings_window(), nullptr, FALSE);
+        UpdateWindow(own_settings_window());
+        const auto current = controller->diagnostics();
+        return current.page == SettingsPage::hotkeys &&
+            current.visible_ui_text.find(L"打开/关闭设置窗口") != std::wstring::npos &&
+            current.hotkey_bind_rects[0].right > current.hotkey_bind_rects[0].left;
+    }));
+
+    const HotkeyBinding ctrl_alt_9{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '9'};
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_9));
+    SettingsDiagnostics rebound;
+    CHECK(wait_until(2000, [&]() {
+        rebound = controller->diagnostics();
+        return rebound.state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] == ctrl_alt_9;
+    }));
+    CHECK(read_utf8(config).find("\"virtual_key\": 57") != std::string::npos);
+
+    const HotkeyBinding ctrl_alt_8{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '8'};
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] == ctrl_alt_8;
+    }));
+    // 同动作重复键由 Register/Unregister 显式替换，不保留旧组合。
+    const std::string before_duplicate = read_utf8(config);
+    CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, ctrl_alt_8));
+    pump_messages(120);
+    CHECK(read_utf8(config) == before_duplicate);
+
+    // 与外部占用组合冲突时拒绝新键，旧绑定仍保持可用。
+    HWND occupied_window = nullptr;
+    bool occupied_ready = false;
+    HANDLE occupied_thread = CreateThread(nullptr, 0, +[](void*) -> DWORD {
+        WNDCLASSEXW cls{};
+        cls.cbSize = sizeof(cls);
+        cls.lpfnWndProc = [](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+            if (message == WM_DESTROY) {
+                PostQuitMessage(0);
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        };
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.lpszClassName = L"LeonidaRadioHotkeyOccupier";
+        if (RegisterClassExW(&cls) == 0 &&
+            GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return 1;
+        }
+        const HWND window = CreateWindowExW(0, cls.lpszClassName,
+            L"Hotkey Occupier", WS_POPUP, 0, 0, 10, 10,
+            nullptr, nullptr, cls.hInstance, nullptr);
+        if (window == nullptr) {
+            return 2;
+        }
+        (void)RegisterHotKey(window, 0x4C99,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7');
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            DispatchMessageW(&message);
+        }
+        (void)UnregisterHotKey(window, 0x4C99);
+        DestroyWindow(window);
+        return 0;
+    }, nullptr, 0, nullptr);
+    if (occupied_thread != nullptr) {
+        for (int attempt = 0; attempt < 60; ++attempt) {
+            pump_messages(20);
+            occupied_window = FindWindowW(L"LeonidaRadioHotkeyOccupier",
+                L"Hotkey Occupier");
+            if (occupied_window != nullptr &&
+                RegisterHotKey(occupied_window, 0x4C9A,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7') == FALSE &&
+                GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED) {
+                occupied_ready = true;
+                break;
+            }
+            if (occupied_window != nullptr) {
+                (void)UnregisterHotKey(occupied_window, 0x4C9A);
+            }
+            Sleep(20);
+        }
+    }
+    const std::string before_conflict = read_utf8(config);
+    const HotkeyBinding occupied{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '7'};
+    if (occupied_ready) {
+        CHECK(controller->set_hotkey(HotkeyAction::toggle_settings, occupied));
+        CHECK(wait_until(2000, [&]() {
+            const auto current = controller->diagnostics();
+            return current.state.hotkeys[
+                static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                    ctrl_alt_8 &&
+                current.hotkey_registered &&
+                current.hotkey_feedback_error &&
+                !current.hotkey_feedback.empty();
+        }));
+        CHECK(read_utf8(config) == before_conflict);
+        InvalidateRect(own_settings_window(), nullptr, FALSE);
+        UpdateWindow(own_settings_window());
+        CHECK(controller->diagnostics().visible_ui_text.find(
+            controller->diagnostics().hotkey_feedback) != std::wstring::npos);
+        // 冲突提示后旧绑定仍实际打开/关闭设置窗口。
+        trigger_settings_hotkey();
+        CHECK(wait_until(3000, [&]() {
+            return !controller->diagnostics().open &&
+                IsWindowVisible(own_settings_window()) == FALSE;
+        }));
+        trigger_settings_hotkey();
+        CHECK(wait_until(3000, [&]() {
+            return controller->diagnostics().open &&
+                window_has_real_foreground_and_focus(own_settings_window());
+        }));
+        CHECK(controller->select_page(SettingsPage::hotkeys));
+    }
+    if (occupied_window != nullptr) {
+        (void)PostMessageW(occupied_window, WM_CLOSE, 0, 0);
+    }
+    if (occupied_thread != nullptr) {
+        CHECK(WaitForSingleObject(occupied_thread, 3000) == WAIT_OBJECT_0);
+        (void)CloseHandle(occupied_thread);
+    }
+
+    // 解绑后发送旧排队消息不会切换设置窗口。
+    CHECK(controller->clear_hotkey(HotkeyAction::toggle_settings));
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys[
+            static_cast<std::size_t>(HotkeyAction::toggle_settings)] ==
+                HotkeyBinding{};
+    }));
+    const HWND settings_window_handle = own_settings_window();
+    CHECK(settings_window_handle != nullptr);
+    PostMessageW(settings_window_handle, WM_HOTKEY,
+        static_cast<WPARAM>(detail::hotkey_id_for(
+            HotkeyAction::toggle_settings)),
+        MAKELPARAM(ctrl_alt_8.modifiers & ~MOD_NOREPEAT,
+            ctrl_alt_8.virtual_key));
+    pump_messages(120);
+    CHECK(controller->diagnostics().open);
+
+    CHECK(controller->reset_hotkeys());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().state.hotkeys ==
+               defaults.hotkeys;
+    }));
+    CHECK(read_utf8(config).find("\"virtual_key\": 48") != std::string::npos);
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(4000));
+    pump_messages(100);
+
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    CHECK(restarted != nullptr);
+    if (restarted) {
+        CHECK(wait_until(2500, [&]() {
+            return restarted->diagnostics().running;
+        }));
+        CHECK(restarted->state().hotkeys == defaults.hotkeys);
+        CHECK(restarted->diagnostics().load_status == LoadStatus::loaded);
+        restarted->request_stop();
+        CHECK(restarted->wait_until_exited(3000));
+        pump_messages(60);
+    }
+}
 void test_caption_mode_and_order_drive_hud_and_preview() {
     HostWindow host;
     CHECK(host.create(100, 70, 1280, 800));
@@ -2457,6 +2707,7 @@ int main(int argc, char** argv) {
     else if (only == "caption-policy-ui") test_caption_policy_ui_controls_and_preview();
     else if (only == "persistence") test_persistence_and_recovery_contract();
     else if (only == "hotkey") test_hotkey_controls_live_hud_autosave_and_restart();
+    else if (only == "hotkey-rebind") test_hotkey_rebind_conflict_unbind_and_restart();
     else if (only == "captions") test_caption_mode_and_order_drive_hud_and_preview();
     else if (only == "port") test_external_hud_port_applies_settings_without_owning_overlay();
     else if (only == "language") test_ui_language_does_not_change_caption_preview();

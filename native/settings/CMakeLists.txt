@@ -71,6 +71,7 @@ if(BUILD_TESTING)
         channel-languages
         persistence
         hotkey
+        hotkey-rebind
         captions
         port
         language
