@@ -45,7 +45,7 @@
 
 查询门槛与结果分类如下：
 
-- `native_api_missing`：`nativeInit/nativePush64/nativeCall` 任一无公开导出，不发查询；`native_exists_missing`：`nativeExists` 导出缺失，不发查询。
+- `native_api_missing`：`nativeInit/nativePush64/nativeCall` 任一无公开导出，不发查询。核心 host seam 未提供 `native_exists` 回调时记 `native_exists_missing` 且不发查询；打包 ASI 始终提供 adapter，若其公开 `nativeExists` 导出缺失，adapter 对每个 ID 返回 false，因此不发调用并记 `native_missing`。
 - `station_missing`：`radioStationNow()` 为 0，不发查询。它是公开选台状态，关机时也可保留非零选台，因此非零不证明电台已开机、正在播放或可听。
 - `state_blocked`：仅当最新 `gameState` 的 `(state & known & kAutoProbeKnownBlocking) != 0` 时跳过主动查询。未知位或未列入阻塞集合的状态位不据此推断停止播放。
 - `query_status=native_missing`：部分 ID 的 `nativeExists` 为假，跳过该 ID 而其余仍查询；三个 `nativeCall()` 都未给出结果格时为 `native_results_unavailable`。`avail=a,b,c` 只表示对应结果格是否取得，不表示值可用于播放、身份或字幕。
