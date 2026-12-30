@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -148,6 +149,23 @@ struct SettingsDiagnostics {
     std::string last_save_status;
     std::string last_error;
     std::wstring status_text;
+    // 插件更新检查：状态与结果均为最近一次绘制可见快照或后台完成后的公开结果。
+    enum class PluginUpdateState : std::uint8_t {
+        idle = 0,
+        checking = 1,
+        up_to_date = 2,
+        update_available = 3,
+        offline = 4,
+        invalid_response = 5,
+    };
+    struct PluginUpdateSnapshot {
+        PluginUpdateState state = PluginUpdateState::idle;
+        std::string latest_tag;
+        std::wstring download_url;
+        std::uint64_t request_count = 0;
+        std::uint64_t duplicate_rejected_count = 0;
+    };
+    PluginUpdateSnapshot plugin_update;
     // 最近一次生产绘制实际写出的界面文案，供可见语言切换回归核对。
     std::wstring visible_ui_text;
     HudApplyStatus hud_apply_status = HudApplyStatus::not_configured;
@@ -159,6 +177,8 @@ struct SettingsDiagnostics {
     bool resource_guidance_deferred = false;
     std::wstring resource_guidance_status;
     bool resource_guidance_status_error = false;
+    bool plugin_update_download_open_failed = false;
+    bool plugin_update_download_opened = false;
     // 资源页绘制观测：全部来自生产绘制路径，不是引导布尔的再推导。
     // paint_count 是资源页实际绘制次数；guidance_paint_count 是引导卡片可见时的绘制次数；
     // rows_drawn 是最近一次资源页绘制画出的语言包行数；
@@ -198,6 +218,17 @@ struct SettingsDiagnostics {
     RECT resource_list_rect{};
     std::array<RECT, 4> resource_action_rects{};
     RECT startup_update_check_rect{};
+    RECT plugin_update_rect{};
+    // 资源页标题描述与插件更新反馈的真实字形墨迹边界（像素，生产绘制时记录）。
+    struct InkBBox {
+        double left = 0.0;
+        double top = 0.0;
+        double right = 0.0;
+        double bottom = 0.0;
+    };
+    InkBBox resource_title_ink{};
+    InkBBox resource_description_ink{};
+    InkBBox plugin_update_ink{};
     SettingsState state;
     leonidaradio::hud::HudScene hud_scene;
     leonidaradio::hud::OverlayError hud_start_error =
@@ -265,6 +296,17 @@ struct SettingsOptions {
     // 系统界面首选语言边界：缺省时使用 Windows 用户首选界面语言列表。
     // 列表按优先级排列，为空或全部未命中时回退英语；区域格式不参与判定。
     std::function<std::vector<std::wstring>()> preferred_ui_languages;
+    // 显式版本与 GitHub Releases 边界：生产由 coordinator 注入实际版本与
+    // WinHTTP/JSON 实现；缺省时禁用插件更新检查，普通设置窗口启动不联网。
+    std::string plugin_version;
+    struct PluginUpdateResponse {
+        bool transport_ok = false;
+        std::string latest_tag;
+        std::wstring releases_url;
+    };
+    // 在后台线程调用；回调须在退出信号置位后尽快返回，以便安全停退。
+    std::function<PluginUpdateResponse(const std::atomic<bool>& stop_requested)>
+        fetch_plugin_release;
 };
 
 namespace detail {
@@ -306,6 +348,7 @@ public:
         MissingTranslationPolicy policy) noexcept;
     [[nodiscard]] bool set_police_caption_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_startup_update_check(bool enabled) noexcept;
+    [[nodiscard]] bool check_plugin_update() noexcept;
     [[nodiscard]] bool reset_page(SettingsPage page) noexcept;
     [[nodiscard]] bool reset_all() noexcept;
     [[nodiscard]] bool request_resource(const ResourceRequest& request) noexcept;

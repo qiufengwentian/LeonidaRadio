@@ -154,6 +154,7 @@ using CreateThreadSignature = HANDLE(WINAPI*)(
 
 std::atomic<CreateThreadSignature> g_real_create_thread{nullptr};
 std::atomic<bool> g_pause_next_created_thread{false};
+std::atomic<bool> g_fail_next_created_thread{false};
 std::atomic<HANDLE> g_paused_thread_duplicate{nullptr};
 std::atomic<DWORD> g_paused_thread_id{0};
 
@@ -169,6 +170,10 @@ HANDLE WINAPI intercept_create_thread(
         g_real_create_thread.load(std::memory_order_acquire);
     if (original == nullptr) {
         SetLastError(ERROR_INVALID_FUNCTION);
+        return nullptr;
+    }
+    if (g_fail_next_created_thread.exchange(false, std::memory_order_acq_rel)) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     const bool pause =
@@ -316,6 +321,7 @@ public:
         *slot_ = const_cast<void*>(original_);
         FlushInstructionCache(GetCurrentProcess(), slot_, sizeof(void*));
         g_pause_next_created_thread.store(false, std::memory_order_release);
+        g_fail_next_created_thread.store(false, std::memory_order_release);
         g_real_create_thread.store(nullptr, std::memory_order_release);
         installed_ = false;
         return VirtualProtect(
@@ -333,6 +339,15 @@ public:
     DWORD resume() const noexcept {
         const HANDLE handle = thread();
         return handle != nullptr ? ResumeThread(handle) : static_cast<DWORD>(-1);
+    }
+
+    bool fail_next() noexcept {
+        if (!installed_) {
+            return false;
+        }
+        g_pause_next_created_thread.store(false, std::memory_order_release);
+        g_fail_next_created_thread.store(true, std::memory_order_release);
+        return true;
     }
 
     DWORD wait_exited(DWORD timeout_ms) const noexcept {
@@ -2448,6 +2463,474 @@ void test_caption_policy_ui_controls_and_preview() {
     pump_messages(60);
 }
 
+void test_plugin_update_manual_check_new_version() {
+    const std::filesystem::path config = test_config(L"plugin-update-manual");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    options.fetch_plugin_release = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.2.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.2.0";
+        return response;
+    };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const auto initial = controller->diagnostics();
+    CHECK(!initial.state.startup_update_check);
+    CHECK(initial.plugin_update.request_count == 0);
+    CHECK(initial.plugin_update.state ==
+          SettingsDiagnostics::PluginUpdateState::idle);
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        const auto state = controller->diagnostics().plugin_update;
+        return state.request_count == 1 &&
+               state.state == SettingsDiagnostics::PluginUpdateState::update_available;
+    }));
+    const auto result = controller->diagnostics().plugin_update;
+    CHECK(result.latest_tag == "v0.2.0");
+    CHECK(result.download_url ==
+          L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.2.0");
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+void test_plugin_update_states_and_startup_switch() {
+    const std::filesystem::path config = test_config(L"plugin-update-states");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    std::function<SettingsOptions::PluginUpdateResponse(
+        const std::atomic<bool>&)> fetch =
+        [](const std::atomic<bool>&) -> SettingsOptions::PluginUpdateResponse {
+            return {};
+        };
+    options.fetch_plugin_release =
+        [&fetch](const std::atomic<bool>& stop_requested) {
+            return fetch(stop_requested);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(!controller->diagnostics().state.startup_update_check);
+    CHECK(controller->diagnostics().plugin_update.request_count == 0);
+
+    fetch = [](const std::atomic<bool>&)
+        -> SettingsOptions::PluginUpdateResponse { return {}; };
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.request_count == 1 &&
+               controller->diagnostics().plugin_update.state ==
+                   SettingsDiagnostics::PluginUpdateState::offline;
+    }));
+    const auto offline_state = controller->diagnostics().plugin_update;
+    CHECK(offline_state.latest_tag.empty());
+    CHECK(offline_state.download_url.empty());
+
+    fetch = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.1.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.1.0";
+        return response;
+    };
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.request_count == 2 &&
+               controller->diagnostics().plugin_update.state ==
+                   SettingsDiagnostics::PluginUpdateState::up_to_date;
+    }));
+
+    fetch = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "latest";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/latest";
+        return response;
+    };
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.request_count == 3 &&
+               controller->diagnostics().plugin_update.state ==
+                   SettingsDiagnostics::PluginUpdateState::invalid_response;
+    }));
+    const auto invalid_state = controller->diagnostics().plugin_update;
+    CHECK(invalid_state.latest_tag.empty());
+    CHECK(invalid_state.download_url.empty());
+
+    CHECK(controller->set_startup_update_check(true));
+    SettingsState persisted;
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.startup_update_check);
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+
+    fetch = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.3.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.3.0";
+        return response;
+    };
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    if (restarted) {
+        CHECK(wait_until(2000, [&]() {
+            return restarted->diagnostics().plugin_update.request_count == 1 &&
+                   restarted->diagnostics().plugin_update.state ==
+                       SettingsDiagnostics::PluginUpdateState::update_available;
+        }));
+        const auto boot = restarted->diagnostics().plugin_update;
+        CHECK(boot.latest_tag == "v0.3.0");
+        CHECK(boot.download_url ==
+              L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.3.0");
+        restarted->request_stop();
+        CHECK(restarted->wait_until_exited(3000));
+    }
+    pump_messages(60);
+}
+
+void test_plugin_update_worker_stop_waits_for_slow_fetch() {
+    const std::filesystem::path config =
+        test_config(L"plugin-update-worker-lifecycle");
+    std::atomic<bool> fetch_entered{false};
+    std::atomic<bool> release_fetch{false};
+    std::atomic<bool> fetch_returned{false};
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    options.fetch_plugin_release =
+        [&](const std::atomic<bool>&) {
+            fetch_entered.store(true, std::memory_order_release);
+            while (!release_fetch.load(std::memory_order_acquire)) {
+                Sleep(1);
+            }
+            fetch_returned.store(true, std::memory_order_release);
+            return SettingsOptions::PluginUpdateResponse{};
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(1500, [&]() {
+        return fetch_entered.load(std::memory_order_acquire);
+    }));
+
+    controller->request_stop();
+    CHECK(wait_until(2000, [&]() {
+        return !controller->diagnostics().running;
+    }));
+    CHECK(!controller->wait_until_exited(120));
+
+    release_fetch.store(true, std::memory_order_release);
+    CHECK(wait_until(3000, [&]() {
+        return fetch_returned.load(std::memory_order_acquire);
+    }));
+    CHECK(controller->wait_until_exited(3000));
+    controller.reset();
+    pump_messages(60);
+}
+
+void test_plugin_update_worker_module_pin_survives_unload() {
+    wchar_t executable_path[MAX_PATH]{};
+    const DWORD executable_length =
+        GetModuleFileNameW(nullptr, executable_path, MAX_PATH);
+    CHECK(executable_length > 0 && executable_length < MAX_PATH);
+    if (executable_length == 0 || executable_length >= MAX_PATH) {
+        return;
+    }
+    const std::filesystem::path dll_path =
+        std::filesystem::path(executable_path).parent_path() /
+        L"leonidaradio_settings_plugin_pin_dll.dll";
+    HANDLE release_fetch = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(release_fetch != nullptr);
+    if (release_fetch == nullptr) {
+        return;
+    }
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    CHECK(module != nullptr);
+    if (module == nullptr) {
+        CloseHandle(release_fetch);
+        return;
+    }
+    using StartSignature = bool(__stdcall*)(const wchar_t*, const wchar_t*, HANDLE);
+    using StopSignature = bool(__stdcall*)();
+    const auto start = reinterpret_cast<StartSignature>(
+        GetProcAddress(module, "LeonidaSettingsPluginPinStart"));
+    const auto stop = reinterpret_cast<StopSignature>(
+        GetProcAddress(module, "LeonidaSettingsPluginPinStopForUnload"));
+    CHECK(start != nullptr && stop != nullptr);
+    if (start == nullptr || stop == nullptr) {
+        FreeLibrary(module);
+        CloseHandle(release_fetch);
+        return;
+    }
+
+    const std::filesystem::path config =
+        test_config(L"plugin-update-module-pin");
+    const bool started = start(config.c_str(), font_path().c_str(), release_fetch);
+    CHECK(started);
+    if (started) {
+        CHECK(stop());
+        Sleep(100);
+        FreeLibrary(module);
+        module = nullptr;
+        CHECK(GetModuleHandleW(dll_path.c_str()) != nullptr);
+        SetEvent(release_fetch);
+        CHECK(wait_until(4000, [&]() {
+            return GetModuleHandleW(dll_path.c_str()) == nullptr;
+        }));
+    } else {
+        SetEvent(release_fetch);
+        FreeLibrary(module);
+        module = nullptr;
+    }
+    CloseHandle(release_fetch);
+    pump_messages(60);
+}
+
+void test_plugin_update_worker_duplicate_stop_and_restart() {
+    std::atomic<int> fetch_calls{0};
+    std::atomic<bool> fetch_entered{false};
+    std::atomic<bool> release_fetch{false};
+    std::atomic<bool> fetch_returned{false};
+    SettingsOptions old_options;
+    old_options.config_path = test_config(L"plugin-update-worker-old");
+    old_options.font_path = font_path();
+    old_options.register_hotkey = false;
+    old_options.plugin_version = "0.1.0";
+    old_options.fetch_plugin_release =
+        [&](const std::atomic<bool>&) {
+            fetch_calls.fetch_add(1, std::memory_order_acq_rel);
+            fetch_entered.store(true, std::memory_order_release);
+            while (!release_fetch.load(std::memory_order_acquire)) {
+                Sleep(1);
+            }
+            fetch_returned.store(true, std::memory_order_release);
+            SettingsOptions::PluginUpdateResponse response;
+            response.transport_ok = true;
+            response.latest_tag = "v0.2.0";
+            response.releases_url =
+                L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.2.0";
+            return response;
+        };
+    std::unique_ptr<SettingsController> old_controller;
+    CHECK(SettingsController::start(old_options, old_controller));
+    if (!old_controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() {
+        return old_controller->diagnostics().running;
+    }));
+
+    std::atomic<int> accepted{0};
+    std::vector<std::thread> trigger_threads;
+    for (int index = 0; index < 4; ++index) {
+        trigger_threads.emplace_back([&]() {
+            if (old_controller->check_plugin_update()) {
+                accepted.fetch_add(1, std::memory_order_acq_rel);
+            }
+        });
+    }
+    for (std::thread& thread : trigger_threads) {
+        thread.join();
+    }
+    CHECK(accepted.load(std::memory_order_acquire) == 1);
+    CHECK(wait_until(1500, [&]() {
+        return fetch_entered.load(std::memory_order_acquire);
+    }));
+    const auto duplicate_state = old_controller->diagnostics().plugin_update;
+    CHECK(duplicate_state.request_count == 0);
+    CHECK(duplicate_state.duplicate_rejected_count == 3);
+    CHECK(fetch_calls.load(std::memory_order_acquire) == 1);
+
+    old_controller->request_stop();
+
+    SettingsOptions new_options;
+    new_options.config_path = test_config(L"plugin-update-worker-new");
+    new_options.font_path = font_path();
+    new_options.register_hotkey = false;
+    new_options.plugin_version = "0.1.0";
+    new_options.fetch_plugin_release =
+        [](const std::atomic<bool>&) {
+            SettingsOptions::PluginUpdateResponse response;
+            response.transport_ok = true;
+            response.latest_tag = "v0.3.0";
+            response.releases_url =
+                L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.3.0";
+            return response;
+        };
+    std::unique_ptr<SettingsController> new_controller;
+    CHECK(SettingsController::start(new_options, new_controller));
+    if (new_controller) {
+        CHECK(wait_until(2500, [&]() {
+            return new_controller->diagnostics().running;
+        }));
+        CHECK(new_controller->check_plugin_update());
+        CHECK(wait_until(2000, [&]() {
+            const auto state = new_controller->diagnostics().plugin_update;
+            return state.request_count == 1 &&
+                   state.state ==
+                       SettingsDiagnostics::PluginUpdateState::update_available;
+        }));
+    }
+
+    release_fetch.store(true, std::memory_order_release);
+    CHECK(wait_until(3000, [&]() {
+        return fetch_returned.load(std::memory_order_acquire);
+    }));
+    CHECK(old_controller->wait_until_exited(3000));
+    const auto stopped_state = old_controller->diagnostics().plugin_update;
+    CHECK(stopped_state.request_count == 0);
+    CHECK(stopped_state.latest_tag.empty());
+    if (new_controller) {
+        const auto current = new_controller->diagnostics().plugin_update;
+        CHECK(current.request_count == 1);
+        CHECK(current.latest_tag == "v0.3.0");
+        new_controller->request_stop();
+        CHECK(new_controller->wait_until_exited(3000));
+    }
+    old_controller.reset();
+    new_controller.reset();
+    pump_messages(60);
+}
+
+void test_plugin_update_worker_failures_recover() {
+    std::atomic<bool> throw_fetch{true};
+    SettingsOptions options;
+    options.config_path = test_config(L"plugin-update-worker-failure");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    options.fetch_plugin_release =
+        [&](const std::atomic<bool>&) {
+            if (throw_fetch.load(std::memory_order_acquire)) {
+                throw std::runtime_error("fetch failed");
+            }
+            SettingsOptions::PluginUpdateResponse response;
+            response.transport_ok = true;
+            response.latest_tag = "v0.1.0";
+            return response;
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        const auto state = controller->diagnostics().plugin_update;
+        return state.request_count == 1 &&
+               state.state == SettingsDiagnostics::PluginUpdateState::offline;
+    }));
+
+    PausedThreadFixture fail_thread;
+    CHECK(fail_thread.install());
+    if (fail_thread.install()) {
+        CHECK(fail_thread.fail_next());
+        CHECK(!controller->check_plugin_update());
+        const auto failed = controller->diagnostics().plugin_update;
+        CHECK(failed.request_count == 1);
+        CHECK(failed.state == SettingsDiagnostics::PluginUpdateState::offline);
+        CHECK(fail_thread.uninstall());
+    }
+
+    throw_fetch.store(false, std::memory_order_release);
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        const auto state = controller->diagnostics().plugin_update;
+        return state.request_count == 2 &&
+               state.state == SettingsDiagnostics::PluginUpdateState::up_to_date;
+    }));
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    controller.reset();
+    pump_messages(60);
+}
+
+void test_plugin_update_worker_destructor_waits_for_fetch() {
+    std::atomic<bool> fetch_entered{false};
+    std::atomic<bool> release_fetch{false};
+    std::atomic<bool> callback_destroyed{false};
+    auto lifetime = std::shared_ptr<int>(
+        new int(1),
+        [&callback_destroyed](int* value) {
+            callback_destroyed.store(true, std::memory_order_release);
+            delete value;
+        });
+    SettingsOptions options;
+    options.config_path = test_config(L"plugin-update-worker-destructor");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    options.fetch_plugin_release =
+        [lifetime, &fetch_entered, &release_fetch](const std::atomic<bool>&) {
+            fetch_entered.store(true, std::memory_order_release);
+            while (!release_fetch.load(std::memory_order_acquire)) {
+                Sleep(1);
+            }
+            return SettingsOptions::PluginUpdateResponse{};
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        lifetime.reset();
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(1500, [&]() {
+        return fetch_entered.load(std::memory_order_acquire);
+    }));
+    options.fetch_plugin_release = {};
+    lifetime.reset();
+
+    std::atomic<bool> reset_started{false};
+    std::atomic<bool> reset_done{false};
+    std::thread resetter([&]() {
+        reset_started.store(true, std::memory_order_release);
+        controller.reset();
+        reset_done.store(true, std::memory_order_release);
+    });
+    CHECK(wait_until(1500, [&]() {
+        return reset_started.load(std::memory_order_acquire);
+    }));
+    CHECK(!wait_until(120, [&]() {
+        return reset_done.load(std::memory_order_acquire);
+    }));
+    CHECK(!callback_destroyed.load(std::memory_order_acquire));
+
+    release_fetch.store(true, std::memory_order_release);
+    resetter.join();
+    CHECK(reset_done.load(std::memory_order_acquire));
+    CHECK(callback_destroyed.load(std::memory_order_acquire));
+    pump_messages(60);
+}
+
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "all";
     std::fprintf(stderr, "RUN %s\n", only.c_str());
@@ -2471,6 +2954,18 @@ int main(int argc, char** argv) {
     else if (only == "allocation-failure") test_controller_allocation_failure_releases_started_host();
     else if (only == "port-restart") test_port_rejection_and_exception_survive_restart();
     else if (only == "stop-race") test_stop_serializes_with_mutations_and_owned_hud_release();
+    else if (only == "plugin-update") test_plugin_update_manual_check_new_version();
+    else if (only == "plugin-update-states") test_plugin_update_states_and_startup_switch();
+    else if (only == "plugin-update-worker-lifecycle")
+        test_plugin_update_worker_stop_waits_for_slow_fetch();
+    else if (only == "plugin-update-module-pin")
+        test_plugin_update_worker_module_pin_survives_unload();
+    else if (only == "plugin-update-worker-contention")
+        test_plugin_update_worker_duplicate_stop_and_restart();
+    else if (only == "plugin-update-worker-failures")
+        test_plugin_update_worker_failures_recover();
+    else if (only == "plugin-update-worker-destructor")
+        test_plugin_update_worker_destructor_waits_for_fetch();
     else {
         test_defaults_and_spacing_endpoints();
         test_persistence_and_recovery_contract();
@@ -2489,6 +2984,12 @@ int main(int argc, char** argv) {
         test_controller_allocation_failure_releases_started_host();
         test_port_rejection_and_exception_survive_restart();
         test_stop_serializes_with_mutations_and_owned_hud_release();
+        test_plugin_update_manual_check_new_version();
+        test_plugin_update_states_and_startup_switch();
+        test_plugin_update_worker_stop_waits_for_slow_fetch();
+        test_plugin_update_worker_duplicate_stop_and_restart();
+        test_plugin_update_worker_failures_recover();
+        test_plugin_update_worker_destructor_waits_for_fetch();
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d settings runtime test checks failed\n", failures);

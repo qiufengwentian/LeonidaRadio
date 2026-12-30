@@ -29,7 +29,7 @@ enum class PreviewChannel : std::uint8_t {
     bottom_caption = 1,
 };
 
-struct SettingsControl {
+struct SettingsControl : std::enable_shared_from_this<SettingsControl> {
     ~SettingsControl() noexcept;
 
     std::atomic<HWND> window{nullptr};
@@ -50,10 +50,16 @@ struct SettingsControl {
     ResourceRequest pending_resource_request;
     ResourceSnapshot resource_snapshot_value;
     ResourceObserverLease resource_observer_lease;
+    HANDLE plugin_update_thread = nullptr;
+    bool plugin_update_running = false;
+    bool plugin_update_pending = false;
+    std::atomic<bool> plugin_update_stop_requested{false};
     // 资源缺失引导的会话内状态；只在内存中，不写入 settings.json。
     bool resource_guidance_deferred = false;
     std::wstring resource_guidance_status;
     bool resource_guidance_status_error = false;
+    bool plugin_update_download_open_failed = false;
+    bool plugin_update_download_opened = false;
 
     SettingsOptions options;
     std::unique_ptr<leonidaradio::hud::MapleFont> font;
@@ -90,6 +96,7 @@ constexpr UINT kMessageOpen = WM_APP + 0x510;
 constexpr UINT kMessageClose = WM_APP + 0x511;
 constexpr UINT kMessageStop = WM_APP + 0x512;
 constexpr UINT kMessageResourceUpdate = WM_APP + 0x513;
+constexpr UINT kMessagePluginUpdate = WM_APP + 0x514;
 
 [[nodiscard]] bool same_state(
     const SettingsState& left,
@@ -120,6 +127,13 @@ void reset_page_state(SettingsControl& control, SettingsPage page) noexcept;
 void reset_all_state(SettingsControl& control) noexcept;
 [[nodiscard]] bool try_reset_all_state(SettingsControl& control) noexcept;
 void post_resource_update(SettingsControl& control) noexcept;
+void post_plugin_update(SettingsControl& control) noexcept;
+DWORD WINAPI plugin_update_worker_entry(void* parameter) noexcept;
+void stop_plugin_update_worker(SettingsControl& control) noexcept;
+[[nodiscard]] bool wait_plugin_update_worker(
+    SettingsControl& control,
+    std::uint32_t timeout_ms) noexcept;
+[[nodiscard]] bool try_check_plugin_update(SettingsControl& control) noexcept;
 [[nodiscard]] bool try_request_resource(
     SettingsControl& control,
     const ResourceRequest& request) noexcept;

@@ -33,6 +33,8 @@ struct ResourceUiText {
     std::wstring_view download_url_label;
     std::wstring_view download_opened;
     std::wstring_view download_failed;
+    std::wstring_view plugin_download_opened;
+    std::wstring_view plugin_download_failed;
     std::wstring_view download_progress;
     std::wstring_view download_stage_index;
     std::wstring_view download_stage_install;
@@ -274,6 +276,8 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .download_url_label = L"下载地址",
         .download_opened = L"已打开下载页面。",
         .download_failed = L"无法打开下载页面，请手动访问下方地址。",
+        .plugin_download_opened = L"已打开发行页。",
+        .plugin_download_failed = L"打开失败，点击重试。",
         .download_progress = L"正在下载语言包…",
         .download_stage_index = L"正在获取发行索引…",
         .download_stage_install = L"正在校验并安装…",
@@ -284,7 +288,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_available = L"可下载",
         .release_row_fetch_title = L"在线发行索引",
         .release_row_fetch_meta = L"获取官方发行索引与可下载完整包",
-        .startup_update_check_label = L"启动时检查语言包更新",
+        .startup_update_check_label = L"启动时检查插件与语言包更新",
     };
     constexpr ResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
@@ -312,6 +316,8 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .download_url_label = L"下載網址",
         .download_opened = L"已開啟下載頁面。",
         .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
+        .plugin_download_opened = L"已開啟發行頁。",
+        .plugin_download_failed = L"開啟失敗，點擊重試。",
         .download_progress = L"正在下載語言包…",
         .download_stage_index = L"正在取得發行索引…",
         .download_stage_install = L"正在驗證並安裝…",
@@ -322,7 +328,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_available = L"可下載",
         .release_row_fetch_title = L"線上發行索引",
         .release_row_fetch_meta = L"取得官方發行索引與可下載完整包",
-        .startup_update_check_label = L"啟動時檢查語言包更新",
+        .startup_update_check_label = L"啟動時檢查外掛與語言包更新",
     };
     constexpr ResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
@@ -359,6 +365,8 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .download_opened = L"Opened the download page.",
         .download_failed =
             L"Could not open the download page. Open the address below manually.",
+        .plugin_download_opened = L"Release page opened.",
+        .plugin_download_failed = L"Open failed. Click to retry.",
         .download_progress = L"Downloading language pack...",
         .download_stage_index = L"Fetching the release index...",
         .download_stage_install = L"Verifying and installing...",
@@ -371,7 +379,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_fetch_title = L"Online release index",
         .release_row_fetch_meta =
             L"Fetch the official release index and downloadable packs",
-        .startup_update_check_label = L"Check for language pack updates at startup",
+        .startup_update_check_label = L"Check for plugin and language pack updates at startup",
     };
     if (language == UiLanguage::english) {
         return english;
