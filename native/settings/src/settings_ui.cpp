@@ -406,7 +406,8 @@ std::vector<std::string> installed_subtitle_locales(
     const ResourceSnapshot& resources) {
     std::vector<std::string> locales;
     for (const auto& pack : resources.packs) {
-        if (pack.locale.empty()) {
+        // 只取当前可作为字幕语言选项的语言包：失联占位不可选。
+        if (pack.locale.empty() || !pack.selectable) {
             continue;
         }
         if (std::find(locales.begin(), locales.end(), pack.locale) ==
@@ -425,7 +426,19 @@ bool locale_installed(
         std::find(installed.begin(), installed.end(), locale) != installed.end();
 }
 
-// 全局字幕语言的实际取值：手动时取保存的 locale；自动时取系统首选且已安装的语言。
+// 已安装语言里的英语变体（en、en-US、en_GB 等）；没有英语包时返回空。
+std::string english_locale(const std::vector<std::string>& installed) {
+    for (const auto& locale : installed) {
+        if (locale.rfind("en", 0) == 0 &&
+            (locale.size() == 2 || locale[2] == '-' || locale[2] == '_')) {
+            return locale;
+        }
+    }
+    return {};
+}
+
+// 全局字幕语言的实际取值：手动时取保存的 locale；自动时系统首选已装就用
+// 系统首选，否则回退已装英语，都没有则为空（表示没有可用字幕语言）。
 std::string effective_global_locale(
     const SettingsState& state,
     const std::string& system_preferred,
@@ -433,9 +446,10 @@ std::string effective_global_locale(
     if (state.subtitle_language_manual) {
         return state.subtitle_language;
     }
-    return locale_installed(installed, system_preferred)
-        ? system_preferred
-        : std::string{};
+    if (locale_installed(installed, system_preferred)) {
+        return system_preferred;
+    }
+    return english_locale(installed);
 }
 
 struct LanguagePageText {
@@ -508,7 +522,7 @@ std::wstring global_language_value(
             : to_wide(state.subtitle_language);
     }
     const std::string effective =
-        locale_installed(installed, system_preferred) ? system_preferred : std::string{};
+        effective_global_locale(state, system_preferred, installed);
     return effective.empty()
         ? text.auto_label
         : text.auto_label + L" (" + to_wide(effective) + L")";
@@ -1830,6 +1844,40 @@ std::wstring pick_resource_path(
             language);
 }
 
+// 恢复本页：字幕页只重置本页显示字段，语言页的全局与四路语言保持不变。
+// 核心按页重置目前仍会清空语言字段，这里在重置后按页面边界还原，
+// 核心自身修好这段范围后该还原不会触发。
+void reset_current_page(SettingsControl& control, SettingsPage page) {
+    SettingsState before;
+    {
+        std::lock_guard lock(control.mutex);
+        before = control.state_snapshot;
+    }
+    reset_page_state(control, page);
+    if (page != SettingsPage::captions) {
+        return;
+    }
+    bool language_changed = false;
+    {
+        std::lock_guard lock(control.mutex);
+        const SettingsState& after = control.state_snapshot;
+        language_changed =
+            after.subtitle_language_manual != before.subtitle_language_manual ||
+            after.subtitle_language != before.subtitle_language ||
+            after.channel_languages != before.channel_languages;
+    }
+    if (!language_changed) {
+        return;
+    }
+    apply_mutation(control,
+        [before](SettingsState& state) {
+            state.subtitle_language_manual = before.subtitle_language_manual;
+            state.subtitle_language = before.subtitle_language;
+            state.channel_languages = before.channel_languages;
+        },
+        SettingsPage::captions, std::nullopt, true);
+}
+
 void on_press(SettingsControl& control, LONG x, LONG y) {
     SettingsDiagnostics d;
     {
@@ -1852,7 +1900,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         return;
     }
     if (hit(d.reset_page_rect, x, y)) {
-        reset_page_state(control, d.page);
+        reset_current_page(control, d.page);
         return;
     }
     if (d.page == SettingsPage::appearance) {
