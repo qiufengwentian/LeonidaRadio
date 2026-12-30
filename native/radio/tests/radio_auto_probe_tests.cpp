@@ -546,6 +546,60 @@ void test_summary_exposes_modlog_snapshots_and_preserves_attempt_budget() {
            "terminal summary snapshots prior modLog results and excludes its own line");
 }
 
+void test_default_one_second_status_interval_survives_full_ten_minute_stable_stream() {
+    FakeHost boundary_fake;
+    AutoProbeCounters boundary_counters;
+    RadioAutoProbe boundary_probe(host_api(boundary_fake), AutoProbeConfig{}, boundary_counters);
+    start_active(boundary_fake, boundary_probe);
+    boundary_fake.now_ms = 2999;
+    boundary_probe.tick();
+    expect(count_lines(boundary_fake, "event=radio_auto_probe_summary reason=periodic") == 0,
+           "no periodic summary at 999ms with no watch events");
+    boundary_fake.now_ms = 3000;
+    boundary_probe.tick();
+    expect(count_lines(boundary_fake, "event=radio_auto_probe_summary reason=periodic") == 1,
+           "periodic summary at 1000ms with no watch events");
+
+    FakeHost fake;
+    AutoProbeCounters counters;
+    RadioAutoProbe probe(host_api(fake), AutoProbeConfig{}, counters);
+    start_active(fake, probe);
+
+    const std::uint64_t args[1] = {42};
+    const std::uint64_t ret[1] = {100};
+    for (std::uint64_t now = 2001; now <= 602000; ++now) {
+        fake.now_ms = now;
+        probe.on_watch(6, candidate(6).id, args, 1, ret, 1);
+        probe.tick();
+    }
+
+    const std::size_t periodic_summaries =
+        count_lines(fake, "event=radio_auto_probe_summary reason=periodic");
+    expect(periodic_summaries == 599,
+           "one periodic summary per second until the active time limit");
+    expect(counters.observations.load() == 600000 &&
+               counters.recorded.load() == 1 &&
+               counters.dropped.load() == 599999,
+           "stable getter stream is compressed exactly once per second");
+    expect(has_line(fake, "event=radio_auto_probe_summary reason=active_time_limit") &&
+               !has_line(fake, "reason=file_limit"),
+           "the ten-minute stable stream ends on active_time_limit before file_limit");
+    expect(fake.lines.size() <= kAutoProbeSessionLines &&
+               fake.written_bytes <= kAutoProbeSessionMaxBytes,
+           "the ten-minute stable stream stays within the session line and byte budgets");
+    std::size_t max_line_bytes = 0;
+    for (const auto& line : fake.lines) {
+        expect(line.size() <= kAutoProbeMaxLogLineBytes,
+               "every emitted line stays within the single-line 512-byte bound");
+        max_line_bytes = std::max(max_line_bytes, line.size());
+    }
+    std::cout << "ten_minute_simulation periodic=" << periodic_summaries
+              << " total_summaries=" << count_lines(fake, "event=radio_auto_probe_summary")
+              << " total_lines=" << fake.lines.size()
+              << " total_bytes=" << fake.written_bytes
+              << " max_line_bytes=" << max_line_bytes << '\n';
+}
+
 void test_missing_api_degrades_and_watch_failure_is_logged() {
     FakeHost fake;
     AutoProbeCounters counters;
@@ -627,6 +681,7 @@ int main() {
     test_file_limit_reserves_final_summary_and_bounds_total_log_bytes();
     test_explicit_stop_drains_queue_and_writes_summary();
     test_summary_exposes_modlog_snapshots_and_preserves_attempt_budget();
+    test_default_one_second_status_interval_survives_full_ten_minute_stable_stream();
     test_missing_api_degrades_and_watch_failure_is_logged();
     test_maximum_legal_lines_fit_the_shared_log_bound();
     if (failures != 0) {
