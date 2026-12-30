@@ -512,8 +512,11 @@ $sdkBadParamResult = Invoke-ValidationScript -Arguments @(
     '-UnknownSdkFlag', $fixtureSdk,
     '-CTestRegex', '^pass$'
 )
+$sdkBadParamText = ($sdkBadParamResult.Output -join "`n")
+$sdkBadParamCompact = ($sdkBadParamText -replace '\s+', '')
 Check-Condition ($sdkBadParamResult.ExitCode -ne 0 -and
-    (($sdkBadParamResult.Output -join "`n") -match '(?i)UnknownSdkFlag|named parameter')) `
+    $sdkBadParamText -match '(?i)NamedParameterNotFound' -and
+    $sdkBadParamCompact -match '(?i)UnknownSdkFlag') `
     'unknown SDK parameter fails explicitly'
 
 $sdkCacheOut = New-OutputRoot 'out-sdk-cache'
