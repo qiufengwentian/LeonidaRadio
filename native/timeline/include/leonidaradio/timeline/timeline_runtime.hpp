@@ -43,6 +43,10 @@ enum class TimelineCaptionChannel : std::uint8_t {
     bottom_caption = 0,
     police = 1,
     lyrics = 2,
+    // 汽车电台与回落的行人对白共用中下区域，分别映射到全局四路中的对应路。
+    // 行人沿用 lyrics 的显示槽位（数值 2），仅语言解析使用独立的 pedestrian 路。
+    radio = bottom_caption,
+    pedestrian = 2,
 };
 
 struct TimelineDisplayPolicy {

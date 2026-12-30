@@ -6,9 +6,11 @@
 #include "leonidaradio/timeline/timeline_runtime.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace leonidaradio::runtime {
 
@@ -18,6 +20,22 @@ namespace leonidaradio::runtime {
     std::wstring_view locale_name) noexcept;
 // 字幕语言自动选择的系统偏好；取不到时返回空字符串。
 [[nodiscard]] std::string preferred_locale_from_system() noexcept;
+// 已安装且可供当前服务只读查询的语言包 locale 集合。
+[[nodiscard]] std::vector<std::string> installed_caption_locales(
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred);
+// 自动全局字幕语言的已安装解析：先精确命中系统首选，未命中时仅在
+// 已安装 en/en-* 包存在时回退英语；否则返回空串供调用方 fail-closed。
+[[nodiscard]] std::string auto_global_caption_locale(
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred);
+// 四路有效语言：单路覆盖优先，其次手动全局，最后自动全局已安装解析。
+// 返回空串表示没有已安装的可用语言，调用方必须保持 fail-closed。
+[[nodiscard]] std::string effective_caption_locale(
+    const settings::SettingsState& state,
+    timeline::TimelineCaptionChannel channel,
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred) noexcept;
 
 struct CoordinatorDiagnostics {
     bool running = false;
@@ -70,6 +88,32 @@ public:
         const std::string& resource_id,
         const std::string& audio_id,
         double position_seconds,
+        resources::QueryResult& result) const noexcept;
+    // #19 资源叶子交付后接线：按显式 locale 只读查询同一服务当前已验证语言包，
+    // 不改动选中包状态，也不新建 LanguagePackManager。
+    [[nodiscard]] resources::ManagerError query_at_time_by_locale(
+        const std::string& locale,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double position_seconds,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_by_cue_id_by_locale(
+        const std::string& locale,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_at_time_by_path(
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double position_seconds,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_by_cue_id_by_path(
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
         resources::QueryResult& result) const noexcept;
     [[nodiscard]] CoordinatorDiagnostics diagnostics() const noexcept;
     [[nodiscard]] hud::HudScene current_scene() const noexcept;

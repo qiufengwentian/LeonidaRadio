@@ -48,6 +48,78 @@ std::string effective_subtitle_locale(
     return system_preferred;
 }
 
+}  // namespace
+
+std::vector<std::string> installed_caption_locales(
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred) {
+    std::vector<std::string> locales;
+    if (resources.availability !=
+        settings::ResourceServiceAvailability::ready) {
+        return locales;
+    }
+    for (const settings::ResourcePackSnapshot& pack : resources.packs) {
+        if (pack.locale.empty() ||
+            std::find(locales.begin(), locales.end(), pack.locale) !=
+                locales.end()) {
+            continue;
+        }
+        locales.push_back(pack.locale);
+    }
+    return locales;
+}
+
+std::string auto_global_caption_locale(
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred) {
+    const std::vector<std::string> installed =
+        installed_caption_locales(resources, system_preferred);
+    if (installed.empty()) {
+        return {};
+    }
+    const std::string preferred =
+        effective_subtitle_locale(resources, system_preferred);
+    if (!preferred.empty() &&
+        std::find(installed.begin(), installed.end(), preferred) !=
+        installed.end()) {
+        return preferred;
+    }
+    for (const std::string& locale : installed) {
+        if (is_english_subtitle_locale(locale)) {
+            return locale;
+        }
+    }
+    return {};
+}
+
+std::string effective_caption_locale(
+    const settings::SettingsState& state,
+    timeline::TimelineCaptionChannel channel,
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred) noexcept {
+    settings::CaptionChannel settings_channel;
+    if (channel == timeline::TimelineCaptionChannel::police) {
+        settings_channel = settings::CaptionChannel::police;
+    } else if (channel == timeline::TimelineCaptionChannel::lyrics) {
+        settings_channel = settings::CaptionChannel::lyrics;
+    } else if (channel == timeline::TimelineCaptionChannel::pedestrian) {
+        settings_channel = settings::CaptionChannel::pedestrian;
+    } else {
+        settings_channel = settings::CaptionChannel::radio;
+    }
+    const auto& inherited = state.channel_languages[static_cast<std::size_t>(
+        settings_channel)];
+    if (!inherited.empty()) {
+        return inherited;
+    }
+    if (state.subtitle_language_manual && !state.subtitle_language.empty()) {
+        return state.subtitle_language;
+    }
+    return auto_global_caption_locale(resources, system_preferred);
+}
+
+namespace {
+
 timeline::TimelineDisplayPolicy display_policy_for(
     const settings::SettingsState& state,
     std::string_view subtitle_locale,
@@ -1800,6 +1872,134 @@ resources::ManagerError HudPresentationCoordinator::query_selected_at_time(
         }
         return service->query_selected_at_time(
             resource_id, audio_id, position_seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_at_time_by_locale(
+    const std::string& locale,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double position_seconds,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || locale.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_at_time_by_locale(
+            locale, resource_id, audio_id, position_seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_by_cue_id_by_locale(
+    const std::string& locale,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || locale.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_by_cue_id_by_locale(
+            locale, resource_id, audio_id, cue_id, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_at_time_by_path(
+    const std::filesystem::path& path,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double position_seconds,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || path.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_at_time_by_path(
+            path, resource_id, audio_id, position_seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_by_cue_id_by_path(
+    const std::filesystem::path& path,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || path.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_by_cue_id_by_path(
+            path, resource_id, audio_id, cue_id, result);
     } catch (...) {
         result = {};
         return resources::ManagerError::query_failed;

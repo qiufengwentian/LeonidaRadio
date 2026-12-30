@@ -262,6 +262,7 @@ if(BUILD_TESTING)
       caption-policy-future-cues
       caption-policy-bottom-bilingual
       caption-policy-police-channel
+      channel-language-resolution
       start-failure-cleanup
       preferred-locale
       resource-guidance-semantics)
