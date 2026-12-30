@@ -229,7 +229,6 @@ struct SettingsDiagnostics {
     InkBBox resource_title_ink{};
     InkBBox resource_description_ink{};
     InkBBox plugin_update_ink{};
-    std::uint64_t resource_page_paint_generation = 0;
     SettingsState state;
     leonidaradio::hud::HudScene hud_scene;
     leonidaradio::hud::OverlayError hud_start_error =

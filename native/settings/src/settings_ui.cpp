@@ -1174,7 +1174,6 @@ void record_resource_page_ink(
     } else {
         *feedback_ink = {};
     }
-    control.diagnostics.resource_page_paint_generation += 1;
 }
 
 void paint_window(HWND window) noexcept {
