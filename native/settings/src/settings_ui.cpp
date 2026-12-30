@@ -1004,6 +1004,37 @@ void draw_glyph_runs_on_target(
     }
 }
 
+SettingsDiagnostics::InkBBox measure_ui_ink(
+    const MapleFont& font,
+    const wchar_t* text,
+    double size,
+    double x,
+    double baseline_y) {
+    const std::uint32_t first_glyph =
+        font.glyph_index(static_cast<std::uint32_t>(text[0]));
+    double left = HUGE_VAL;
+    double top = HUGE_VAL;
+    double right = -HUGE_VAL;
+    double bottom = -HUGE_VAL;
+    double advance_x = x;
+    for (const wchar_t* cursor = text; *cursor != L'\0'; ++cursor) {
+        const std::uint16_t glyph = static_cast<std::uint16_t>(
+            font.glyph_index(static_cast<std::uint32_t>(*cursor)));
+        const GlyphInkBounds ink = font.measure_glyph(glyph);
+        if (ink.has_ink) {
+            left = std::min(left, advance_x + ink.left * size);
+            top = std::min(top, baseline_y + ink.top * size);
+            right = std::max(right, advance_x + ink.right * size);
+            bottom = std::max(bottom, baseline_y + ink.bottom * size);
+        }
+        advance_x += ink.advance * size;
+    }
+    if (first_glyph == 0 || right <= left || bottom <= top) {
+        return {};
+    }
+    return SettingsDiagnostics::InkBBox{left, top, right, bottom};
+}
+
 void draw_ui_text(
     UiResources& ui,
     TextLayoutCache& cache,
@@ -1108,6 +1139,42 @@ void draw_preview_lines(
     std::lock_guard lock(control->mutex);
     control->diagnostics.preview_first_baseline = first_baseline;
     control->diagnostics.preview_second_baseline = second_baseline;
+}
+
+void record_resource_page_ink(
+    UiResources& ui,
+    const MapleFont& font,
+    const wchar_t* title,
+    const wchar_t* description,
+    const wchar_t* feedback,
+    const RECT& plugin_rect) {
+    SettingsControl& control = *ui.owner;
+    SettingsDiagnostics::InkBBox* title_ink =
+        &control.diagnostics.resource_title_ink;
+    SettingsDiagnostics::InkBBox* description_ink =
+        &control.diagnostics.resource_description_ink;
+    SettingsDiagnostics::InkBBox* feedback_ink =
+        &control.diagnostics.plugin_update_ink;
+    *title_ink = measure_ui_ink(
+        font, title, 24.0, kContentX, kPanelY + 110.0);
+    *description_ink = measure_ui_ink(
+        font, description, 12.5, kContentX, kPanelY + 139.0);
+    if (feedback != nullptr) {
+        const std::wstring fitted = fit_text(
+            *ui.ui_layouts, std::wstring(feedback),
+            12.0, static_cast<double>(plugin_rect.right - plugin_rect.left) - 24.0);
+        const auto line = fixed_line(
+            *ui.ui_layouts, fitted.c_str(), 12.0);
+        const double x = line != nullptr
+            ? (plugin_rect.left + plugin_rect.right) / 2.0 - line->width / 2.0
+            : static_cast<double>(plugin_rect.left) + 12.0;
+        *feedback_ink = measure_ui_ink(
+            font, fitted.c_str(), 12.0, x,
+            static_cast<double>(plugin_rect.top + 22.0));
+    } else {
+        *feedback_ink = {};
+    }
+    control.diagnostics.resource_page_paint_generation += 1;
 }
 
 void paint_window(HWND window) noexcept {
@@ -1542,14 +1609,14 @@ void paint_window(HWND window) noexcept {
                     break;
                 case SettingsDiagnostics::PluginUpdateState::update_available:
                     plugin_label = language == UiLanguage::english
-                        ? L"New version available: get the ZIP"
+                        ? L"New version: get the ZIP"
                         : language == UiLanguage::traditional_chinese
                             ? L"發現新版本：取得 ZIP 更新"
                             : L"发现新版本：获取 ZIP 更新";
                     break;
                 case SettingsDiagnostics::PluginUpdateState::offline:
                     plugin_label = language == UiLanguage::english
-                        ? L"Update check unavailable (offline)"
+                        ? L"Offline: update check unavailable"
                         : language == UiLanguage::traditional_chinese
                             ? L"無法檢查更新（離線或失敗）"
                             : L"无法检查更新（离线或失败）";
@@ -1573,34 +1640,33 @@ void paint_window(HWND window) noexcept {
                     SettingsDiagnostics::PluginUpdateState::update_available &&
                 plugin_update.download_url.empty()) {
                 plugin_label = language == UiLanguage::english
-                    ? L"New version available (download page unavailable)"
+                    ? L"New version found: get ZIP"
                     : language == UiLanguage::traditional_chinese
                         ? L"發現新版本（無法開啟下載頁）"
                         : L"发现新版本（无法打开下载页）";
             }
+            const bool show_feedback = d.plugin_update_download_open_failed ||
+                d.plugin_update_download_opened;
+            const std::wstring_view feedback =
+                d.plugin_update_download_open_failed
+                ? text.plugin_download_failed
+                : text.plugin_download_opened;
             draw_ui_centered(ui, *resources.ui_layouts,
-                plugin_label.c_str(), 12.0,
+                fit_text(*resources.ui_layouts,
+                    show_feedback ? feedback.data() : plugin_label.c_str(), 12.0,
+                    static_cast<double>(plugin_rect.right - plugin_rect.left) - 24.0)
+                    .c_str(),
+                12.0,
                 (plugin_rect.left + plugin_rect.right) / 2.0,
-                plugin_rect.top + 20.0,
-                plugin_update.state ==
-                        SettingsDiagnostics::PluginUpdateState::update_available
-                    ? 0xFF8CE5E8u
-                    : 0xFFD9E5EBu);
-            if (d.plugin_update_download_open_failed ||
-                d.plugin_update_download_opened) {
-                const std::wstring_view feedback =
-                    d.plugin_update_download_open_failed
-                    ? text.plugin_download_failed
-                    : text.plugin_download_opened;
-                draw_ui_text(ui, *resources.ui_layouts,
-                    fit_text(*resources.ui_layouts, std::wstring(feedback),
-                        9.5, kContentWidth - 24.0).c_str(),
-                    9.5, plugin_rect.left + 12.0, plugin_rect.bottom - 5.0,
-                    d.plugin_update_download_open_failed
+                plugin_rect.top + 22.0,
+                show_feedback
+                    ? (d.plugin_update_download_open_failed
                         ? 0xFFFF9B8Eu
-                        : 0xFF93C8C0u,
-                    1.0);
-            }
+                        : 0xFF93C8C0u)
+                    : (plugin_update.state ==
+                            SettingsDiagnostics::PluginUpdateState::update_available
+                        ? 0xFF8CE5E8u
+                        : 0xFFD9E5EBu));
             for (std::size_t index = 0; index < 4; ++index) {
                 const bool available = resource_actions_available(resource_data);
                 const bool row_installed =
@@ -1812,6 +1878,19 @@ void paint_window(HWND window) noexcept {
                 control->diagnostics.resource_list_rows_drawn = rows_drawn;
                 control->diagnostics.resource_list_pagination_drawn =
                     pagination_drawn;
+                const wchar_t* visible_feedback = nullptr;
+                if (d.plugin_update_download_open_failed) {
+                    visible_feedback = text.plugin_download_failed.data();
+                } else if (d.plugin_update_download_opened) {
+                    visible_feedback = text.plugin_download_opened.data();
+                }
+                if (control->font != nullptr) {
+                    record_resource_page_ink(
+                        ui, *control->font,
+                        nav_label(language, active_page),
+                        page_description(language, active_page),
+                        visible_feedback, plugin_rect);
+                }
             }
         } else {
             card(kPanelY + 158.0, 116.0);
@@ -2716,8 +2795,8 @@ void layout_rects(SettingsControl& control) noexcept {
         static_cast<LONG>(kContentX + action_width + 10), action_top + 40,
         static_cast<LONG>(kContentX + kContentWidth), action_top + 70};
     d.plugin_update_rect = RECT{
-        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 114.0),
-        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 146.0)};
+        static_cast<LONG>(kContentX + 310.0), static_cast<LONG>(kPanelY + 86.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 122.0)};
     d.startup_update_check_rect = RECT{
         static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 155.0),
         static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 177.0)};

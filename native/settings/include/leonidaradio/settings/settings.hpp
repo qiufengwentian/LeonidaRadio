@@ -219,6 +219,17 @@ struct SettingsDiagnostics {
     std::array<RECT, 4> resource_action_rects{};
     RECT startup_update_check_rect{};
     RECT plugin_update_rect{};
+    // 资源页标题描述与插件更新反馈的真实字形墨迹边界（像素，生产绘制时记录）。
+    struct InkBBox {
+        double left = 0.0;
+        double top = 0.0;
+        double right = 0.0;
+        double bottom = 0.0;
+    };
+    InkBBox resource_title_ink{};
+    InkBBox resource_description_ink{};
+    InkBBox plugin_update_ink{};
+    std::uint64_t resource_page_paint_generation = 0;
     SettingsState state;
     leonidaradio::hud::HudScene hud_scene;
     leonidaradio::hud::OverlayError hud_start_error =

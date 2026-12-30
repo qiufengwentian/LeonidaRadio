@@ -2326,6 +2326,23 @@ void test_plugin_update_download_open_failure_and_retry_visible() {
             return controller->diagnostics().visible_ui_text.find(
                 text.startup_update_check_label) != std::wstring::npos;
         }));
+        const auto ink_disjoint = [&]() {
+            const auto diag = controller->diagnostics();
+            const auto& t = diag.resource_title_ink;
+            const auto& a = diag.resource_description_ink;
+            const auto& b = diag.plugin_update_ink;
+            const auto disjoint = [](const SettingsDiagnostics::InkBBox& x,
+                                     const SettingsDiagnostics::InkBBox& y) {
+                return x.left >= y.right || x.right <= y.left ||
+                    x.top >= y.bottom || x.bottom <= y.top;
+            };
+            const auto& r = diag.plugin_update_rect;
+            return t.right > t.left && a.right > a.left &&
+                b.right > b.left && b.bottom > b.top &&
+                disjoint(b, t) && disjoint(b, a) &&
+                b.left >= r.left + 12.0 && b.right <= r.right - 12.0 &&
+                b.bottom <= r.bottom;
+        };
 
         open_should_succeed.store(false, std::memory_order_release);
         CHECK(click_resource_point(*controller, window,
@@ -2336,6 +2353,7 @@ void test_plugin_update_download_open_failure_and_retry_visible() {
             return controller->diagnostics().visible_ui_text.find(expected_failure) !=
                 std::wstring::npos;
         }));
+        CHECK(ink_disjoint());
         expected_open_attempts += 1;
         {
             std::lock_guard lock(service_mutex);
@@ -2352,6 +2370,7 @@ void test_plugin_update_download_open_failure_and_retry_visible() {
                 diag.visible_ui_text.find(text.plugin_download_opened) !=
                     std::wstring::npos;
         }));
+        CHECK(ink_disjoint());
         expected_open_attempts += 1;
         {
             std::lock_guard lock(service_mutex);
@@ -2895,8 +2914,8 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下载地址",
         .download_opened = L"已打开下载页面。",
         .download_failed = L"无法打开下载页面，请手动访问下方地址。",
-        .plugin_download_opened = L"已打开插件发行页。",
-        .plugin_download_failed = L"无法打开插件发行页，请点击重试。",
+        .plugin_download_opened = L"已打开发行页。",
+        .plugin_download_failed = L"打开失败，点击重试。",
         .startup_update_check_label = L"启动时检查插件与语言包更新",
     };
     const ExpectedResourceUiText traditional{
@@ -2923,8 +2942,8 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下載網址",
         .download_opened = L"已開啟下載頁面。",
         .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
-        .plugin_download_opened = L"已開啟外掛發行頁。",
-        .plugin_download_failed = L"無法開啟外掛發行頁，請點擊重試。",
+        .plugin_download_opened = L"已開啟發行頁。",
+        .plugin_download_failed = L"開啟失敗，點擊重試。",
         .startup_update_check_label = L"啟動時檢查外掛與語言包更新",
     };
     const ExpectedResourceUiText english{
@@ -2962,8 +2981,8 @@ void test_resource_page_ui_language_texts() {
         .download_opened = L"Opened the download page.",
         .download_failed =
             L"Could not open the download page. Open the address below manually.",
-        .plugin_download_opened = L"Opened the plugin release page.",
-        .plugin_download_failed = L"Could not open the plugin release page. Click to retry.",
+        .plugin_download_opened = L"Release page opened.",
+        .plugin_download_failed = L"Open failed. Click to retry.",
         .startup_update_check_label = L"Check for plugin and language pack updates at startup",
     };
 
