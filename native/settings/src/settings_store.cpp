@@ -175,13 +175,16 @@ public:
     bool parse(SettingsState& raw) noexcept {
         has_ui_language_mode_ = false;
         has_legacy_ui_language_ = false;
+        has_lyrics_mode_ = false;
+        has_lyrics_mode_explicit_ = false;
         skip_space();
         if (!consume('{')) {
             return false;
         }
         skip_space();
         if (consume('}')) {
-            return finish() && resolve_ui_language_intent(raw);
+            return finish() && resolve_ui_language_intent(raw) &&
+                resolve_lyrics_mode_intent(raw);
         }
         for (;;) {
             std::string key;
@@ -218,7 +221,8 @@ public:
             }
             skip_space();
             if (consume('}')) {
-                return finish() && resolve_ui_language_intent(raw);
+                return finish() && resolve_ui_language_intent(raw) &&
+                    resolve_lyrics_mode_intent(raw);
             }
             if (!consume(',')) {
                 return false;
@@ -320,7 +324,7 @@ private:
             CaptionMode parsed = raw.lyrics_mode;
             if (parse_caption_mode(value, parsed)) {
                 raw.lyrics_mode = parsed;
-                raw.lyrics_mode_explicit = true;
+                has_lyrics_mode_ = true;
             }
         } else if (key == "bottom_caption_mode") {
             CaptionMode parsed = raw.bottom_caption_mode;
@@ -344,6 +348,7 @@ private:
             }
         } else if (key == "lyrics_mode_explicit") {
             raw.lyrics_mode_explicit = value == kStartupCheckTrue;
+            has_lyrics_mode_explicit_ = true;
         }
         return true;
     }
@@ -356,6 +361,7 @@ private:
             raw.startup_update_check = value;
         } else if (key == "lyrics_mode_explicit") {
             raw.lyrics_mode_explicit = value;
+            has_lyrics_mode_explicit_ = true;
         }
         return true;
     }
@@ -390,10 +396,20 @@ private:
         return true;
     }
 
+    // 显式标志与键序无关：标志在场时以标志为准；只有歌词模式时沿用既有显式兼容。
+    bool resolve_lyrics_mode_intent(SettingsState& raw) const noexcept {
+        if (!has_lyrics_mode_explicit_ && has_lyrics_mode_) {
+            raw.lyrics_mode_explicit = true;
+        }
+        return true;
+    }
+
     std::string_view input_;
     std::size_t position_ = 0;
     bool has_ui_language_mode_ = false;
     bool has_legacy_ui_language_ = false;
+    bool has_lyrics_mode_ = false;
+    bool has_lyrics_mode_explicit_ = false;
 };
 
 bool read_file(const std::filesystem::path& path, std::string& text) {
