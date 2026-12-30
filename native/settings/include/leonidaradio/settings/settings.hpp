@@ -40,8 +40,6 @@ inline constexpr std::array<CaptionChannel, 4> kCaptionChannels{{
     CaptionChannel::police,
 }};
 
-[[nodiscard]] std::string_view caption_channel_tag(CaptionChannel channel) noexcept;
-
 enum class CaptionMode : std::uint8_t {
     bilingual = 0,
     original = 1,
