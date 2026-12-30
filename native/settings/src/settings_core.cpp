@@ -874,6 +874,11 @@ bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept 
             state.missing_translation_policy = defaults.missing_translation_policy;
             state.police_caption_mode = defaults.police_caption_mode;
             control.preview_channel = PreviewChannel::lyrics;
+        } else if (page == SettingsPage::languages) {
+            // 语言页只重置语言相关字段：全局字幕语言与四路通道覆盖。
+            state.subtitle_language_manual = defaults.subtitle_language_manual;
+            state.subtitle_language = defaults.subtitle_language;
+            state.channel_languages = defaults.channel_languages;
         }
         control.diagnostics.reset_count += 1;
         apply_state_locked(control, state, true);
