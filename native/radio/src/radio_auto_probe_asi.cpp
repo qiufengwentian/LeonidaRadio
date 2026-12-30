@@ -133,18 +133,6 @@ void auto_probe_main() {
         host.native_init = g_native_init;
         host.native_push64 = g_native_push64;
         host.native_call = g_native_call;
-        if (g_native_init == nullptr || g_native_push64 == nullptr || g_native_call == nullptr) {
-            const std::string line =
-                std::string("event=radio_auto_probe_degraded degraded=active_native_api_missing") +
-                " native_init=" + (g_native_init != nullptr ? "yes" : "no") +
-                " native_push64=" + (g_native_push64 != nullptr ? "yes" : "no") +
-                " native_call=" + (g_native_call != nullptr ? "yes" : "no");
-            if (emit_line(line.data(), line.size(), nullptr)) {
-                g_counters.mod_log_accepted.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                g_counters.mod_log_refused.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
         emit_missing_optional_export("radio_station_now", g_radio_station_now != nullptr);
         emit_missing_optional_export("game_state", g_game_state != nullptr);
     }
