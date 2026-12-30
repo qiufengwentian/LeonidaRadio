@@ -1020,6 +1020,83 @@ void test_captions_page_restore_keeps_language_settings() {
     pump_messages(60);
 }
 
+// 资源服务未就绪时无法确认语言包是否可用：两条入口都不得产生新选择，
+// 已有的失联偏好仍保留在设置里。
+void test_language_selection_refused_when_resources_not_ready() {
+    const std::filesystem::path config = test_config(L"language-not-ready");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.preferred_ui_languages = [] { return std::vector<std::wstring>{L"zh-CN"}; };
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = []() {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::failed;
+        snapshot.packs.push_back(ResourcePackSnapshot{.locale = "en"});
+        snapshot.preferred_locale = "en";
+        return snapshot;
+    };
+    options.resource_port.observe = [](std::function<void()> wake) {
+        struct State {
+            std::function<void()> wake;
+        };
+        return leonidaradio::settings::ResourceObserverLease(
+            std::make_shared<State>(State{std::move(wake)}));
+    };
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(wait_until(2500, [&]() {
+        return controller->resource_snapshot().availability ==
+            ResourceServiceAvailability::failed;
+    }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::languages, 2500, [&]() {
+            return controller->diagnostics().global_subtitle_selector_rect.right > 0;
+        }));
+
+    // 公共入口：资源状态未就绪时拒绝新选择。
+    CHECK(!controller->set_global_subtitle_language("en"));
+    CHECK(!controller->set_channel_language(CaptionChannel::lyrics, "en"));
+
+    // 真实 UI 入口：芯片点击同样不得产生新选择。
+    const RECT global_rect =
+        controller->diagnostics().global_subtitle_selector_rect;
+    CHECK(click(window, global_rect));
+    pump_messages(60);
+    const RECT channel_rect =
+        controller->diagnostics().channel_language_selector_rects[0];
+    CHECK(click(window, channel_rect));
+    pump_messages(60);
+
+    const auto state = controller->state();
+    CHECK(!state.subtitle_language_manual);
+    CHECK(state.subtitle_language.empty());
+    for (const auto channel : kCaptionChannels) {
+        CHECK(state.channel_languages[
+            static_cast<std::size_t>(channel)].empty());
+    }
+    const std::string saved = read_utf8(config);
+    CHECK(saved.find("\"subtitle_language\": \"en\"") == std::string::npos);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 void test_resource_page_rects_and_list_requests() {
     std::mutex picker_mutex;
     std::vector<bool> picker_folders;
@@ -3348,6 +3425,7 @@ int main() {
         {"channel_language_ui_controls", test_channel_language_ui_controls},
         {"global_language_english_fallback", test_global_language_effective_value_falls_back_to_english},
         {"captions_restore_keeps_languages", test_captions_page_restore_keeps_language_settings},
+        {"language_selection_refused_when_not_ready", test_language_selection_refused_when_resources_not_ready},
         {"resource_status_localization", test_resource_status_localizes_runtime_service_messages},
         {"focus_loss_recovery", test_settings_window_recovers_after_focus_loss_during_open},
         {"close_publishes_after_hidden", test_close_publishes_open_false_only_after_window_hidden},

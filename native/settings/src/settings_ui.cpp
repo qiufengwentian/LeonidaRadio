@@ -1955,6 +1955,11 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             return;
         }
     } else if (d.page == SettingsPage::languages) {
+        // 资源服务未就绪时无法确认语言包是否可用：与公共 setter 一律不新选。
+        // 已有的失联偏好仍保留在设置里（读取只做语法校验）。
+        if (d.resources.availability != ResourceServiceAvailability::ready) {
+            return;
+        }
         const std::vector<std::string> installed =
             installed_subtitle_locales(d.resources);
         if (hit(d.global_subtitle_selector_rect, x, y)) {
