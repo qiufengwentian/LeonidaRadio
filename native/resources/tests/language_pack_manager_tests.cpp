@@ -313,7 +313,7 @@ void test_explicit_locale_and_path_queries_are_readonly_and_fail_closed() {
                manager.associate_directory(jp_pack) == ManagerError::none &&
                manager.associate_directory(es_duplicate) == ManagerError::none &&
                manager.select_pack(es_pack) == ManagerError::none,
-           "three locales are associated and es-419 remains selected");
+           "same-locale packs are associated and es-419 remains selected");
     const std::string state_before = read_file(companion / "language_pack_state.json");
 
     QueryResult by_time;

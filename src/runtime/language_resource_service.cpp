@@ -614,12 +614,13 @@ struct LanguageResourceService::Impl {
             [&](const settings::ResourcePackSnapshot& pack) {
                 return same_snapshot_path(pack.path, preserved.path);
             });
+        settings::ResourcePackSnapshot placeholder = preserved;
+        placeholder.selectable = false;
         if (existing != next.packs.end()) {
-            *existing = preserved;
+            *existing = std::move(placeholder);
         } else {
-            next.packs.push_back(preserved);
+            next.packs.push_back(std::move(placeholder));
         }
-        next.packs.back().selectable = false;
         next.selected_locale = preserved.locale;
     }
 
@@ -2047,41 +2048,26 @@ resources::ManagerError LanguageResourceService::query_selected_by_cue_id(
     }
 }
 
-namespace {
-template <typename Operation>
-resources::ManagerError query_explicit_through_service(
-    const LanguageResourceService::Impl* impl,
-    resources::QueryResult& result,
-    Operation&& operation) noexcept {
-    result = {};
-    if (impl->is_stopped()) {
-        return resources::ManagerError::invalid_state;
-    }
-    const std::optional<resources::LanguagePackManager>& manager = impl->manager;
-    if (!manager.has_value()) {
-        return resources::ManagerError::invalid_state;
-    }
-    try {
-        return operation(*manager, result);
-    } catch (...) {
-        result = {};
-        return resources::ManagerError::query_failed;
-    }
-}
-}  // namespace
-
 resources::ManagerError LanguageResourceService::query_at_time_by_locale(
     const std::string& locale,
     const std::string& resource_id,
     const std::string& audio_id,
     double seconds,
     resources::QueryResult& result) const noexcept {
-    return query_explicit_through_service(impl_.get(), result,
-        [&](const resources::LanguagePackManager& manager,
-            resources::QueryResult& out) {
-            return manager.query_at_time_by_locale(
-                locale, resource_id, audio_id, seconds, out);
-        });
+    result = {};
+    if (impl_->is_stopped()) {
+        return resources::ManagerError::invalid_state;
+    }
+    if (!impl_->manager.has_value()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        return impl_->manager->query_at_time_by_locale(
+            locale, resource_id, audio_id, seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
 }
 
 resources::ManagerError LanguageResourceService::query_by_cue_id_by_locale(
@@ -2090,12 +2076,20 @@ resources::ManagerError LanguageResourceService::query_by_cue_id_by_locale(
     const std::string& audio_id,
     const std::string& cue_id,
     resources::QueryResult& result) const noexcept {
-    return query_explicit_through_service(impl_.get(), result,
-        [&](const resources::LanguagePackManager& manager,
-            resources::QueryResult& out) {
-            return manager.query_by_cue_id_by_locale(
-                locale, resource_id, audio_id, cue_id, out);
-        });
+    result = {};
+    if (impl_->is_stopped()) {
+        return resources::ManagerError::invalid_state;
+    }
+    if (!impl_->manager.has_value()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        return impl_->manager->query_by_cue_id_by_locale(
+            locale, resource_id, audio_id, cue_id, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
 }
 
 resources::ManagerError LanguageResourceService::query_at_time_by_path(
@@ -2104,12 +2098,20 @@ resources::ManagerError LanguageResourceService::query_at_time_by_path(
     const std::string& audio_id,
     double seconds,
     resources::QueryResult& result) const noexcept {
-    return query_explicit_through_service(impl_.get(), result,
-        [&](const resources::LanguagePackManager& manager,
-            resources::QueryResult& out) {
-            return manager.query_at_time_by_path(
-                path, resource_id, audio_id, seconds, out);
-        });
+    result = {};
+    if (impl_->is_stopped()) {
+        return resources::ManagerError::invalid_state;
+    }
+    if (!impl_->manager.has_value()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        return impl_->manager->query_at_time_by_path(
+            path, resource_id, audio_id, seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
 }
 
 resources::ManagerError LanguageResourceService::query_by_cue_id_by_path(
@@ -2118,12 +2120,20 @@ resources::ManagerError LanguageResourceService::query_by_cue_id_by_path(
     const std::string& audio_id,
     const std::string& cue_id,
     resources::QueryResult& result) const noexcept {
-    return query_explicit_through_service(impl_.get(), result,
-        [&](const resources::LanguagePackManager& manager,
-            resources::QueryResult& out) {
-            return manager.query_by_cue_id_by_path(
-                path, resource_id, audio_id, cue_id, out);
-        });
+    result = {};
+    if (impl_->is_stopped()) {
+        return resources::ManagerError::invalid_state;
+    }
+    if (!impl_->manager.has_value()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        return impl_->manager->query_by_cue_id_by_path(
+            path, resource_id, audio_id, cue_id, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
 }
 
 void LanguageResourceService::request_stop() noexcept {

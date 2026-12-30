@@ -618,6 +618,12 @@ void test_directory_association_selection_unlink_and_persistence() {
         port.submit({ResourceRequestKind::select_directory,
                      second_pack.wstring(), "es-419"});
         CHECK(port.snapshot().packs.size() == 2);
+        const ResourcePackSnapshot* initially_selected = find_pack(
+            port.snapshot(), second_pack);
+        CHECK(initially_selected != nullptr && initially_selected->selected &&
+              initially_selected->selectable);
+        const std::wstring selected_path_before =
+            initially_selected != nullptr ? initially_selected->path : std::wstring{};
         const std::string state_before = read_file(companion / "language_pack_state.json");
         const std::string selected_locale_before =
             *port.snapshot().selected_locale;
@@ -663,14 +669,36 @@ void test_directory_association_selection_unlink_and_persistence() {
               *port.snapshot().selected_locale == selected_locale_before);
         CHECK(read_file(second_pack / "radio.sqlite") == radio_hash_before);
 
-        remove_fixture_file(external / "radio.sqlite");
+        port.submit({ResourceRequestKind::select_directory, 
+                     external.wstring(), "es-419"});
+        const ResourceSnapshot selected_a = port.snapshot();
+        const ResourcePackSnapshot* selected_a_pack = find_pack(selected_a, external);
+        CHECK(selected_a_pack != nullptr && selected_a_pack->selected &&
+              selected_a_pack->selectable);
+        CHECK(selected_a_pack != nullptr &&
+              selected_a_pack->path == selected_path_before);
+        const ResourcePackSnapshot* selectable_b = find_pack(selected_a, second_pack);
+        CHECK(selectable_b != nullptr && !selectable_b->selected &&
+              selectable_b->selectable);
+        const std::string state_before_disappearance =
+            read_file(companion / "language_pack_state.json");
+
+        std::error_code remove_error;
+        std::filesystem::remove(external / "radio.sqlite", remove_error);
+        expect(!remove_error, "selected external resource disappears");
         port.submit({ResourceRequestKind::refresh, L"", ""});
         const ResourceSnapshot missing = port.snapshot();
         const ResourcePackSnapshot* preserved = find_pack(missing, external);
         CHECK(preserved != nullptr && preserved->selected &&
               preserved->external_readonly && !preserved->selectable);
+        CHECK(preserved != nullptr && preserved->path == selected_path_before);
         CHECK(missing.selected_locale.has_value() &&
               *missing.selected_locale == selected_locale_before);
+        CHECK(read_file(companion / "language_pack_state.json") ==
+              state_before_disappearance);
+        const ResourcePackSnapshot* still_selectable = find_pack(missing, second_pack);
+        CHECK(still_selectable != nullptr && !still_selectable->selected &&
+              still_selectable->selectable);
         CHECK(missing.task.failed_count == 0);
         leonidaradio::resources::QueryResult disappeared;
         CHECK(service.query_selected_by_cue_id(
