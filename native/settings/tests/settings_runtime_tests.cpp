@@ -1363,10 +1363,17 @@ void test_hotkey_rebind_conflict_unbind_and_restart() {
                 !current.hotkey_feedback.empty();
         }));
         CHECK(read_utf8(config) == before_conflict);
-        InvalidateRect(own_settings_window(), nullptr, FALSE);
-        UpdateWindow(own_settings_window());
-        CHECK(controller->diagnostics().visible_ui_text.find(
-            controller->diagnostics().hotkey_feedback) != std::wstring::npos);
+        CHECK(wait_until(2000, [&]() {
+            const HWND window = own_settings_window();
+            if (window != nullptr) {
+                InvalidateRect(window, nullptr, FALSE);
+                UpdateWindow(window);
+            }
+            const SettingsDiagnostics current = controller->diagnostics();
+            return !current.hotkey_feedback.empty() &&
+                current.visible_ui_text.find(current.hotkey_feedback) !=
+                    std::wstring::npos;
+        }));
         // 冲突提示后旧绑定仍实际打开/关闭设置窗口。
         trigger_settings_hotkey();
         CHECK(wait_until(3000, [&]() {
