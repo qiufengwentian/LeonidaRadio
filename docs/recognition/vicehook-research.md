@@ -75,3 +75,13 @@
 实体电台开关与切台回调同样为 `inferred-descriptive, not checked in game`：`VI_ADD_ENTITY_RADIO_ON_OFF_CALLBACK`（`0x162F83ECA6218A46`，`entity, any`，返回回调 id，收到开关布尔值）、`VI_ADD_ENTITY_RADIO_STATION_CALLBACK`（`0x0EBE4BD680AD8903`，`entity, any`，收到新台名称 hash 或 `"off"` hash）、`VI_ADD_PLAYER_RADIO_STATION_CALLBACK`（`0x091882DE52B6EA54`，`any`）以及 `VI_REMOVE_RADIO_CALLBACK`（`0xFDCAF8B7B65A82CA`，`int`）。页面说明 `any` 参数是脚本函数，回调列表由电台管理器维护。
 
 这些命名线索仍不构成四路完整录音到 `audio_id`/clip 位置的实测证明；`radioStationNow` 在关机时保留选台、`audioState` 仅统计插件自己经 `audioPlay`/`audioPlayAt` 播放的音频这两项边界维持不变。需在人工辅助实机测试中确认四项：语音 hash 到字幕条目及变体的映射、剩余时间在暂停与打断语境中的单位与语义、`VI_IS_POLICE_REPORT_PLAYING` 是否只在警频实际已播出时为真、电台开关与切台回调的参数及所有权契约。本节仅覆盖公开静态核对；上述四项与识别率、同步误差及帧耗时均属实机边界。
+
+## 2026-12-30 实机与下一步（v0.37.0）
+
+2026-12-30 实机采样 314 条样本，3 轮 147/97/70 条；ViceHook `0.37.0` release `cc6d7169`、游戏 Xbox Series `1.0.2.1`、本轮 opt-in 采样器 ASI SHA-256 `FC1172ECD0D8F143B15987561A00BB5EF26F26A615D81437F9520AFA66A1AB5F`。日志 SHA-256 `0C2767A90B3C6BCCE64F99AE658640EFDBA62A929255502CDF62D8F1EEEC7310`，归档位于主根 `.tmp/implement-spec/real-samples/20261230/`。用户记录电台持续可听，第三轮执行关闭，而 `GET_MUSIC_PLAYTIME()` 314 次均返回 `-1`。`radioStationNow()` 候选哈希在 seq 248→249 由 `2301169230` 变为 `3175016863`，邻接 `host_monotonic_ms` 相差 515 ms；变化发生在第三轮，精确关台时刻未记录，尚无法核对两者时序，不能作为人工切台成功证据，也不推断站名或哈希含义。详见 [原生时钟采样说明](./radio-native-sampling.md)的 2026-12-30 实机采样结果节。
+
+NativeDB 当前把 `GET_MUSIC_PLAYTIME` 记为无参 `int`、`not checked in game`，`VI_GET_RADIO_STATION_INFO` 是 station list row 且无记录大小，均不能作为 clip 身份或播放时间来源。Context7 旧片段关于“无 station 注册”的说法与固定 SDK 反证冲突，不作依据。
+
+下一人工步骤由玩家在已运行的游戏内使用已装 ViceHook `v0.37.0` 内置 call tracer，不装新 ASI。按控制台打开键（1 左侧键）打开控制台，输入字面命令 `trace count 10`，关闭控制台后第一轮保持静止且电台可听约 10 秒，等待自动结束；第二轮输入同样命令并关闭控制台后，在第 3 至第 5 秒执行一次手动关台，记录动作秒数及是否静音，等待自动结束；提前取消使用 `untrace`。保存既有日志后回传完整 `ViceTrace.log`、`ViceConsole.log` 与动作和可听说明。先比较两轮实际游戏脚本调用列表，有稳定差异才由开发者选择定向 trace 名称，不猜未知 ABI 或 struct。官方 tracer 只见游戏脚本调用，忽略 ViceHook 与插件调用，看不到引擎内部，0 调用同样有记录价值，不保证得到 clip 或播放时间。详细步骤见主根 `.tmp/implement-spec/reports/radio-native-call-tracer-next.md`。官方出处 [v0.37.0 call tracer 文档](https://github.com/0x000NULL/vicehook/blob/v0.37.0/docs/wiki/call-tracer.md)。
+
+以上实测不关闭 #6、#8，M2、M6、M8 不因 314 条样本通过；M2 快照与边界见 [M2 样本测试包说明](./m2-sample-package.md)的 2026-12-30 实机结果节。

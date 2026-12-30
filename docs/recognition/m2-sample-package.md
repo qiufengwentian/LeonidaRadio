@@ -46,3 +46,11 @@
 
 - 日志仅见 `station_hash` 与 `invalid_state` / `not_audible`、无 `playing` 行：证实当前生产路径缺少真实播放身份和位置，M2 仍为受阻。
 - 若出现带 `playing` 的行，必须同时核对实听内容、录音/剪辑身份、片内位置与字幕行；仅有选台或截图不能判 #6/#8 通过。
+
+## 2026-12-30 实机结果
+
+上方“当前真实游戏采样数：**0**”和可行性简表状态保留为本包的历史验收快照，对应本包打包时点。此后 opt-in 诊断采样器已在实机采集 314 条样本，详见 [原生时钟采样说明](./radio-native-sampling.md)的 2026-12-30 实机采样结果节。
+
+按用户记录，采样时电台持续可听，第三轮执行关闭。3 轮 147、97、70 条样本中，`nativeExists` 每轮先检查，`GET_MUSIC_PLAYTIME()` 314 次均为 `-1`，未得到可用播放位置、录音标识或 `audio_id`。因此 M2 仍受阻，#6 与 #8 保持开放，M2、M6、M8 不因 314 条样本通过。完整归档与分析位于主根 `.tmp/implement-spec/`，不作为本包交付内容。
+
+下一人工对照由玩家在已运行的游戏内使用已装 ViceHook `v0.37.0` 内置 call tracer，不装新 ASI，步骤见 [ViceHook 调研](./vicehook-research.md)的 2026-12-30 实机与下一步节及主根 `.tmp/implement-spec/reports/radio-native-call-tracer-next.md`。
