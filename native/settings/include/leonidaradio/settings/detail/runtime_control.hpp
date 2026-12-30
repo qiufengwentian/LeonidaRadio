@@ -50,6 +50,7 @@ struct SettingsControl : std::enable_shared_from_this<SettingsControl> {
     ResourceRequest pending_resource_request;
     ResourceSnapshot resource_snapshot_value;
     ResourceObserverLease resource_observer_lease;
+    HANDLE plugin_update_thread = nullptr;
     bool plugin_update_running = false;
     bool plugin_update_pending = false;
     std::atomic<bool> plugin_update_stop_requested{false};
@@ -127,6 +128,9 @@ void post_resource_update(SettingsControl& control) noexcept;
 void post_plugin_update(SettingsControl& control) noexcept;
 DWORD WINAPI plugin_update_worker_entry(void* parameter) noexcept;
 void stop_plugin_update_worker(SettingsControl& control) noexcept;
+[[nodiscard]] bool wait_plugin_update_worker(
+    SettingsControl& control,
+    std::uint32_t timeout_ms) noexcept;
 [[nodiscard]] bool try_check_plugin_update(SettingsControl& control) noexcept;
 [[nodiscard]] bool try_request_resource(
     SettingsControl& control,

@@ -2809,12 +2809,15 @@ DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
             try {
                 created = create_settings_window(*control);
                 if (created) {
+                    bool check_plugin_update = false;
                     {
                         std::lock_guard lock(control->mutex);
                         publish_locked(*control);
-                        if (control->state_snapshot.startup_update_check) {
-                            (void)try_check_plugin_update(*control);
-                        }
+                        check_plugin_update =
+                            control->state_snapshot.startup_update_check;
+                    }
+                    if (check_plugin_update) {
+                        (void)try_check_plugin_update(*control);
                     }
                     if (control->ready_event != nullptr) {
                         SetEvent(control->ready_event);
