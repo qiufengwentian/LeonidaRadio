@@ -1516,6 +1516,76 @@ void paint_window(HWND window) noexcept {
                 fit_text(*resources.ui_layouts, status, 12.0, kContentWidth).c_str(),
                 12.0, kContentX, kPanelY + 165.0,
                 resource_data.task.last_error.empty() ? 0xFF93C8C0u : 0xFFFF9B8Eu);
+            const auto& plugin_update = d.plugin_update;
+            const bool plugin_update_ready =
+                static_cast<bool>(control->options.fetch_plugin_release);
+            const RECT& plugin_rect = d.plugin_update_rect;
+            fill_round(target, brush, plugin_rect,
+                plugin_update_ready ? 0x10FFFFFFu : 0x06FFFFFFu, 0.8, 6.0f);
+            stroke_round(target, brush, plugin_rect,
+                plugin_update_ready ? 0x30FFFFFFu : 0x16FFFFFFu, 6.0f);
+            std::wstring plugin_label;
+            switch (plugin_update.state) {
+                case SettingsDiagnostics::PluginUpdateState::checking:
+                    plugin_label = language == UiLanguage::english
+                        ? L"Checking plugin updates..."
+                        : language == UiLanguage::traditional_chinese
+                            ? L"正在檢查外掛更新…"
+                            : L"正在检查插件更新…";
+                    break;
+                case SettingsDiagnostics::PluginUpdateState::up_to_date:
+                    plugin_label = language == UiLanguage::english
+                        ? L"Plugin is up to date"
+                        : language == UiLanguage::traditional_chinese
+                            ? L"外掛已是最新版本"
+                            : L"插件已是最新版本";
+                    break;
+                case SettingsDiagnostics::PluginUpdateState::update_available:
+                    plugin_label = language == UiLanguage::english
+                        ? L"New version available: get the ZIP"
+                        : language == UiLanguage::traditional_chinese
+                            ? L"發現新版本：取得 ZIP 更新"
+                            : L"发现新版本：获取 ZIP 更新";
+                    break;
+                case SettingsDiagnostics::PluginUpdateState::offline:
+                    plugin_label = language == UiLanguage::english
+                        ? L"Update check unavailable (offline)"
+                        : language == UiLanguage::traditional_chinese
+                            ? L"無法檢查更新（離線或失敗）"
+                            : L"无法检查更新（离线或失败）";
+                    break;
+                case SettingsDiagnostics::PluginUpdateState::invalid_response:
+                    plugin_label = language == UiLanguage::english
+                        ? L"Invalid release response"
+                        : language == UiLanguage::traditional_chinese
+                            ? L"發行回應無效"
+                            : L"发行响应无效";
+                    break;
+                case SettingsDiagnostics::PluginUpdateState::idle:
+                    plugin_label = language == UiLanguage::english
+                        ? L"Check plugin version"
+                        : language == UiLanguage::traditional_chinese
+                            ? L"檢查外掛版本"
+                            : L"检查插件版本";
+                    break;
+            }
+            if (plugin_update.state ==
+                    SettingsDiagnostics::PluginUpdateState::update_available &&
+                plugin_update.download_url.empty()) {
+                plugin_label = language == UiLanguage::english
+                    ? L"New version available (download page unavailable)"
+                    : language == UiLanguage::traditional_chinese
+                        ? L"發現新版本（無法開啟下載頁）"
+                        : L"发现新版本（无法打开下载页）";
+            }
+            draw_ui_centered(ui, *resources.ui_layouts,
+                plugin_label.c_str(), 12.0,
+                (plugin_rect.left + plugin_rect.right) / 2.0,
+                plugin_rect.top + 20.0,
+                plugin_update.state ==
+                        SettingsDiagnostics::PluginUpdateState::update_available
+                    ? 0xFF8CE5E8u
+                    : 0xFFD9E5EBu);
             for (std::size_t index = 0; index < 4; ++index) {
                 const bool available = resource_actions_available(resource_data);
                 const bool row_installed =
@@ -1993,6 +2063,26 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             return;
         }
     } else if (d.page == SettingsPage::resources) {
+        if (hit(d.plugin_update_rect, x, y)) {
+            if (d.plugin_update.state ==
+                    SettingsDiagnostics::PluginUpdateState::update_available &&
+                is_web_url(d.plugin_update.download_url)) {
+                const bool opened = control.options.open_url
+                    ? control.options.open_url(d.plugin_update.download_url)
+                    : false;
+                std::lock_guard lock(control.mutex);
+                control.resource_guidance_status = opened
+                    ? std::wstring(resource_ui_text(d.state.ui_language).download_opened)
+                    : std::wstring(resource_ui_text(d.state.ui_language).download_failed);
+                control.resource_guidance_status_error = !opened;
+                publish_locked(control);
+                const HWND window = control.window.load(std::memory_order_acquire);
+                if (window != nullptr) InvalidateRect(window, nullptr, FALSE);
+                return;
+            }
+            (void)try_check_plugin_update(control);
+            return;
+        }
         if (hit(d.startup_update_check_rect, x, y)) {
             apply_mutation(control,
                 [enabled = !d.state.startup_update_check](SettingsState& state) {
@@ -2438,6 +2528,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 }
                 return 0;
             }
+            case kMessagePluginUpdate:
+            {
+                bool pending = false;
+                {
+                    std::lock_guard lock(control->mutex);
+                    pending = control->plugin_update_pending;
+                    control->plugin_update_pending = false;
+                }
+                if (pending && IsWindowVisible(window)) {
+                    InvalidateRect(window, nullptr, FALSE);
+                }
+                return 0;
+            }
             case WM_HOTKEY:
                 if (wparam == kHotkeyId) {
                     bool open = false;
@@ -2593,6 +2696,9 @@ void layout_rects(SettingsControl& control) noexcept {
     d.resource_action_rects[3] = RECT{
         static_cast<LONG>(kContentX + action_width + 10), action_top + 40,
         static_cast<LONG>(kContentX + kContentWidth), action_top + 70};
+    d.plugin_update_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 114.0),
+        static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 146.0)};
     d.startup_update_check_rect = RECT{
         static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 155.0),
         static_cast<LONG>(kContentX + kContentWidth), static_cast<LONG>(kPanelY + 177.0)};
@@ -2706,6 +2812,9 @@ DWORD WINAPI settings_ui_thread(void* parameter) noexcept {
                     {
                         std::lock_guard lock(control->mutex);
                         publish_locked(*control);
+                        if (control->state_snapshot.startup_update_check) {
+                            (void)try_check_plugin_update(*control);
+                        }
                     }
                     if (control->ready_event != nullptr) {
                         SetEvent(control->ready_event);

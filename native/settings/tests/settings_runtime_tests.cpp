@@ -2448,6 +2448,151 @@ void test_caption_policy_ui_controls_and_preview() {
     pump_messages(60);
 }
 
+void test_plugin_update_manual_check_new_version() {
+    const std::filesystem::path config = test_config(L"plugin-update-manual");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    options.fetch_plugin_release = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.2.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.2.0";
+        return response;
+    };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const auto initial = controller->diagnostics();
+    CHECK(!initial.state.startup_update_check);
+    CHECK(initial.plugin_update.request_count == 0);
+    CHECK(initial.plugin_update.state ==
+          SettingsDiagnostics::PluginUpdateState::idle);
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        const auto state = controller->diagnostics().plugin_update;
+        return state.request_count == 1 &&
+               state.state == SettingsDiagnostics::PluginUpdateState::update_available;
+    }));
+    const auto result = controller->diagnostics().plugin_update;
+    CHECK(result.latest_tag == "v0.2.0");
+    CHECK(result.download_url ==
+          L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.2.0");
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+void test_plugin_update_states_and_startup_switch() {
+    const std::filesystem::path config = test_config(L"plugin-update-states");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    std::function<SettingsOptions::PluginUpdateResponse(
+        const std::atomic<bool>&)> fetch =
+        [](const std::atomic<bool>&) -> SettingsOptions::PluginUpdateResponse {
+            return {};
+        };
+    options.fetch_plugin_release =
+        [&fetch](const std::atomic<bool>& stop_requested) {
+            return fetch(stop_requested);
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(!controller->diagnostics().state.startup_update_check);
+    CHECK(controller->diagnostics().plugin_update.request_count == 0);
+
+    fetch = [](const std::atomic<bool>&)
+        -> SettingsOptions::PluginUpdateResponse { return {}; };
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.request_count == 1 &&
+               controller->diagnostics().plugin_update.state ==
+                   SettingsDiagnostics::PluginUpdateState::offline;
+    }));
+    const auto offline_state = controller->diagnostics().plugin_update;
+    CHECK(offline_state.latest_tag.empty());
+    CHECK(offline_state.download_url.empty());
+
+    fetch = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.1.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.1.0";
+        return response;
+    };
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.request_count == 2 &&
+               controller->diagnostics().plugin_update.state ==
+                   SettingsDiagnostics::PluginUpdateState::up_to_date;
+    }));
+
+    fetch = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "latest";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/latest";
+        return response;
+    };
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.request_count == 3 &&
+               controller->diagnostics().plugin_update.state ==
+                   SettingsDiagnostics::PluginUpdateState::invalid_response;
+    }));
+    const auto invalid_state = controller->diagnostics().plugin_update;
+    CHECK(invalid_state.latest_tag.empty());
+    CHECK(invalid_state.download_url.empty());
+
+    CHECK(controller->set_startup_update_check(true));
+    SettingsState persisted;
+    CHECK(load_settings_file(config, persisted) == LoadStatus::loaded);
+    CHECK(persisted.startup_update_check);
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+
+    fetch = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.3.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.3.0";
+        return response;
+    };
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    if (restarted) {
+        CHECK(wait_until(2000, [&]() {
+            return restarted->diagnostics().plugin_update.request_count == 1 &&
+                   restarted->diagnostics().plugin_update.state ==
+                       SettingsDiagnostics::PluginUpdateState::update_available;
+        }));
+        const auto boot = restarted->diagnostics().plugin_update;
+        CHECK(boot.latest_tag == "v0.3.0");
+        CHECK(boot.download_url ==
+              L"https://github.com/qiufengwentian/LeonidaRadio/releases/tag/v0.3.0");
+        restarted->request_stop();
+        CHECK(restarted->wait_until_exited(3000));
+    }
+    pump_messages(60);
+}
+
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "all";
     std::fprintf(stderr, "RUN %s\n", only.c_str());
@@ -2471,6 +2616,8 @@ int main(int argc, char** argv) {
     else if (only == "allocation-failure") test_controller_allocation_failure_releases_started_host();
     else if (only == "port-restart") test_port_rejection_and_exception_survive_restart();
     else if (only == "stop-race") test_stop_serializes_with_mutations_and_owned_hud_release();
+    else if (only == "plugin-update") test_plugin_update_manual_check_new_version();
+    else if (only == "plugin-update-states") test_plugin_update_states_and_startup_switch();
     else {
         test_defaults_and_spacing_endpoints();
         test_persistence_and_recovery_contract();
@@ -2489,6 +2636,8 @@ int main(int argc, char** argv) {
         test_controller_allocation_failure_releases_started_host();
         test_port_rejection_and_exception_survive_restart();
         test_stop_serializes_with_mutations_and_owned_hud_release();
+        test_plugin_update_manual_check_new_version();
+        test_plugin_update_states_and_startup_switch();
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d settings runtime test checks failed\n", failures);

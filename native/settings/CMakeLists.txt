@@ -93,4 +93,14 @@ if(BUILD_TESTING)
             TIMEOUT 120
             SKIP_RETURN_CODE 77)
     endforeach()
+    add_test(NAME "LeonidaRadio.Settings.plugin-update"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
+    add_test(NAME "LeonidaRadio.Settings.plugin-update-states"
+        COMMAND leonidaradio_settings_runtime_tests "plugin-update-states")
+    set_tests_properties("LeonidaRadio.Settings.plugin-update-states" PROPERTIES
+        ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        TIMEOUT 120)
 endif()

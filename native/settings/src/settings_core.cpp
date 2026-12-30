@@ -12,7 +12,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -687,6 +689,7 @@ bool try_request_resource(
     }
     bool update = false;
     bool accepted = false;
+    hud::detail::PortModulePin module_pin;
     {
         std::lock_guard lock(control.mutex);
         if (!control.options.resource_port.submit ||
@@ -818,6 +821,248 @@ bool try_apply_mutation(
     }
     invalidate_window(control);
     return succeeded;
+}
+
+namespace {
+
+std::string version_tag_of(const std::string& version) {
+    if (version.empty()) {
+        return {};
+    }
+    return version.front() == 'v' || version.front() == 'V'
+        ? version
+        : "v" + version;
+}
+
+bool parse_semver_triple(
+    std::string_view version,
+    std::uint64_t& major,
+    std::uint64_t& minor,
+    std::uint64_t& patch) {
+    if (!version.empty() && (version.front() == 'v' || version.front() == 'V')) {
+        version.remove_prefix(1);
+    }
+    std::uint64_t parts[3]{};
+    std::size_t part = 0;
+    std::size_t index = 0;
+    while (index < version.size() && part < 3) {
+        if (version[index] < '0' || version[index] > '9') {
+            return false;
+        }
+        const std::size_t start = index;
+        std::uint64_t value = 0;
+        while (index < version.size() && version[index] >= '0' &&
+               version[index] <= '9') {
+            const unsigned digit = static_cast<unsigned>(version[index] - '0');
+            if (value > (UINT64_MAX - digit) / 10) {
+                return false;
+            }
+            value = value * 10 + digit;
+            ++index;
+        }
+        if (index - start > 1 && version[start] == '0') {
+            return false;
+        }
+        parts[part++] = value;
+        if (part == 3) {
+            break;
+        }
+        if (index >= version.size() || version[index] != '.') {
+            return false;
+        }
+        ++index;
+    }
+    if (part != 3 || index != version.size()) {
+        return false;
+    }
+    major = parts[0];
+    minor = parts[1];
+    patch = parts[2];
+    return true;
+}
+
+bool plugin_tag_is_newer(
+    const std::string& current,
+    const std::string& latest) {
+    std::uint64_t current_parts[3]{};
+    std::uint64_t latest_parts[3]{};
+    if (!parse_semver_triple(current, current_parts[0], current_parts[1],
+                             current_parts[2]) ||
+        !parse_semver_triple(latest, latest_parts[0], latest_parts[1],
+                             latest_parts[2])) {
+        return false;
+    }
+    for (std::size_t index = 0; index < 3; ++index) {
+        if (latest_parts[index] != current_parts[index]) {
+            return latest_parts[index] > current_parts[index];
+        }
+    }
+    return false;
+}
+
+bool plugin_tag_is_valid(const std::string& latest) {
+    std::uint64_t latest_parts[3]{};
+    return parse_semver_triple(
+        latest, latest_parts[0], latest_parts[1], latest_parts[2]);
+}
+
+struct PluginUpdateWorkerContext {
+    std::shared_ptr<SettingsControl> control;
+    std::function<SettingsOptions::PluginUpdateResponse(
+        const std::atomic<bool>& stop_requested)> fetch;
+    hud::detail::PortModulePin module_pin;
+};
+
+}  // namespace
+
+DWORD WINAPI plugin_update_worker_entry(void* parameter) noexcept {
+    std::unique_ptr<PluginUpdateWorkerContext> context(
+        static_cast<PluginUpdateWorkerContext*>(parameter));
+    if (context == nullptr || context->control == nullptr) {
+        return 0;
+    }
+    std::shared_ptr<SettingsControl> owner = context->control;
+    SettingsControl& control = *owner;
+    SettingsOptions::PluginUpdateResponse response;
+    SettingsDiagnostics::PluginUpdateSnapshot next;
+    try {
+        response = context->fetch(control.plugin_update_stop_requested);
+    } catch (...) {
+        response = {};
+    }
+    // 释放由 worker 持有的 std::function 与模块 pin 之后才结束线程；
+    // 控制块和 loader 引用由 context/owner 维持到函数返回。
+    context->fetch = {};
+    context->module_pin.release_handle();
+    const std::string current_version = control.options.plugin_version;
+    const bool stopped =
+        control.plugin_update_stop_requested.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(control.mutex);
+        next = control.diagnostics.plugin_update;
+    }
+    if (stopped || control.plugin_update_stop_requested.load(std::memory_order_acquire) ||
+        control.shutting_down || control.resource_stopped) {
+        return 0;
+    }
+    if (!response.transport_ok) {
+        next.state = SettingsDiagnostics::PluginUpdateState::offline;
+    } else if (!response.latest_tag.empty() &&
+               response.latest_tag.size() <= 64 &&
+               plugin_tag_is_newer(
+                   version_tag_of(current_version),
+                   response.latest_tag)) {
+        next.state = SettingsDiagnostics::PluginUpdateState::update_available;
+        next.latest_tag = response.latest_tag;
+        next.download_url = is_web_url(response.releases_url)
+            ? response.releases_url
+            : std::wstring{};
+    } else if (plugin_tag_is_valid(response.latest_tag)) {
+        next.state = SettingsDiagnostics::PluginUpdateState::up_to_date;
+    } else {
+        next.state = SettingsDiagnostics::PluginUpdateState::invalid_response;
+    }
+    bool notify = false;
+    {
+        std::lock_guard lock(control.mutex);
+        next.request_count += 1;
+        if (!control.resource_stopped && !control.shutting_down &&
+            !control.plugin_update_stop_requested.load(std::memory_order_acquire)) {
+            control.diagnostics.plugin_update = next;
+            control.plugin_update_running = false;
+            control.plugin_update_pending = true;
+            notify = true;
+        }
+    }
+    if (notify) {
+        post_plugin_update(control);
+    }
+    return 0;
+}
+
+void post_plugin_update(SettingsControl& control) noexcept {
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        (void)PostMessageW(window, kMessagePluginUpdate, 0, 0);
+    }
+}
+
+void stop_plugin_update_worker(SettingsControl& control) noexcept {
+    {
+        std::lock_guard lock(control.mutex);
+        control.plugin_update_stop_requested.store(true, std::memory_order_release);
+        control.plugin_update_pending = false;
+    }
+}
+
+bool try_check_plugin_update(SettingsControl& control) noexcept {
+    bool accepted = false;
+    hud::detail::PortModulePin module_pin;
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.shutting_down || control.resource_stopped) {
+            return false;
+        }
+        if (!control.options.fetch_plugin_release ||
+            control.options.plugin_version.empty()) {
+            return false;
+        }
+        if (control.plugin_update_running) {
+            control.diagnostics.plugin_update.duplicate_rejected_count += 1;
+            control.plugin_update_pending = true;
+            post_plugin_update(control);
+            return false;
+        }
+        if (control.options.hold_module_reference) {
+            HMODULE module = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(&detail::settings_ui_thread),
+                    &module) == FALSE ||
+                module == nullptr) {
+                return false;
+            }
+            if (!module_pin.retain_from(
+                    hud::detail::PortModulePin(module))) {
+                return false;
+            }
+        }
+        control.plugin_update_running = true;
+        control.plugin_update_stop_requested.store(false, std::memory_order_release);
+        control.diagnostics.plugin_update.state =
+            SettingsDiagnostics::PluginUpdateState::checking;
+        control.plugin_update_pending = true;
+        accepted = true;
+    }
+    auto context = std::make_unique<PluginUpdateWorkerContext>();
+    context->control = control.shared_from_this();
+    context->fetch = control.options.fetch_plugin_release;
+    context->module_pin = std::move(module_pin);
+    HANDLE thread = nullptr;
+    {
+        std::lock_guard lock(control.mutex);
+        if (control.plugin_update_stop_requested.load(std::memory_order_acquire) ||
+            control.shutting_down || control.resource_stopped) {
+            return false;
+        }
+        // 在 mutex 内启动 worker：只有 stop/ shutting_down 能中止提交，
+        // 使 stop_requested 与 request_stop 之间不会产生丢失的停止信号。
+        thread = CreateThread(
+            nullptr, 0, &plugin_update_worker_entry, context.get(), 0, nullptr);
+    }
+    if (thread == nullptr) {
+        std::lock_guard lock(control.mutex);
+        control.plugin_update_running = false;
+        control.diagnostics.plugin_update.state =
+            SettingsDiagnostics::PluginUpdateState::offline;
+        control.plugin_update_pending = true;
+        post_plugin_update(control);
+        return false;
+    }
+    context.release();
+    CloseHandle(thread);
+    return accepted;
 }
 
 void apply_mutation(
@@ -1580,6 +1825,13 @@ bool SettingsController::set_startup_update_check(bool enabled) noexcept {
         true);
 }
 
+bool SettingsController::check_plugin_update() noexcept {
+    if (control_ == nullptr) {
+        return false;
+    }
+    return detail::try_check_plugin_update(*control_);
+}
+
 bool SettingsController::reset_page(SettingsPage page) noexcept {
     if (control_ == nullptr) {
         return false;
@@ -1607,6 +1859,7 @@ void SettingsController::request_stop() noexcept {
         detail::post_stop_message_locked(*control_);
     }
     control_->resource_changed.notify_all();
+    detail::stop_plugin_update_worker(*control_);
     released_observer = {};
 }
 
@@ -1633,6 +1886,7 @@ bool SettingsController::wait_until_exited(
         }
     }
     control_->resource_changed.notify_all();
+    detail::stop_plugin_update_worker(*control_);
     released_observer = {};
     return detail::stop_owned_overlay(owned_overlay);
 }
