@@ -13,6 +13,9 @@ using AutoProbeWatcherFn = void (*)(std::uint64_t id, const std::uint64_t* args,
 using AutoProbeNativeBool = std::int32_t;
 using NativeWatchExportFn = AutoProbeNativeBool (*)(std::uint64_t id,
                                                     AutoProbeWatcherFn watcher);
+using NativeInitFn = void (*)(std::uint64_t id);
+using NativePush64Fn = void (*)(std::uint64_t cell);
+using NativeCallFn = std::uint64_t* (*)();
 
 inline constexpr std::uint32_t kAutoProbeStateLoading = 1u;
 inline constexpr std::uint32_t kAutoProbeStateFadedOut = 2u;
@@ -44,6 +47,9 @@ inline constexpr std::size_t kAutoProbeSessionLines = 3500;
 inline constexpr std::size_t kAutoProbeSessionMaxBytes = 700u * 1024u;
 inline constexpr std::size_t kAutoProbeQueueCapacity = 128;
 inline constexpr std::size_t kAutoProbeMaxEventsPerTick = 32;
+inline constexpr std::uint64_t kAutoProbeNativeTrackHash = 0x82C12348BE8EF532ull;
+inline constexpr std::uint64_t kAutoProbeNativePlayTime = 0xC5B48E0FBDE625BFull;
+inline constexpr std::uint64_t kAutoProbeNativeDuration = 0xBD161DCEA2827A85ull;
 
 struct AutoProbeCandidate {
     std::uint64_t id = 0;
@@ -80,6 +86,9 @@ struct AutoProbeWatchEvent {
 struct AutoProbeHost {
     bool (*native_exists)(std::uint64_t id, void* context) = nullptr;
     NativeWatchExportFn native_watch = nullptr;
+    NativeInitFn native_init = nullptr;
+    NativePush64Fn native_push64 = nullptr;
+    NativeCallFn native_call = nullptr;
     std::uint32_t (*station_hash)(void* context) = nullptr;
     std::uint32_t (*game_state)(std::uint32_t* known, void* context) = nullptr;
     std::uint64_t (*monotonic_ms)(void* context) = nullptr;
@@ -115,6 +124,17 @@ struct AutoProbeCounters {
 };
 
 [[nodiscard]] std::string format_auto_probe_ready(const AutoProbeConfig& config);
+[[nodiscard]] std::string format_auto_probe_active_query(std::uint64_t host_monotonic_ms,
+                                                         std::uint32_t status_state,
+                                                         std::uint32_t status_known,
+                                                         std::uint32_t station_hash,
+                                                         const char* query_status,
+                                                         bool track_available,
+                                                         std::uint32_t track_hash,
+                                                         bool play_time_available,
+                                                         std::uint32_t play_time_bits,
+                                                         bool duration_available,
+                                                         std::uint32_t duration_bits);
 [[nodiscard]] std::string format_auto_probe_watch(std::size_t index,
                                                   const AutoProbeCandidate& candidate,
                                                   bool registered);
@@ -157,6 +177,7 @@ private:
     bool emit(const std::string& line, bool reserve_for_summary);
     bool is_duplicate_getter(const AutoProbeWatchEvent& event);
     bool flush_events(std::uint64_t now);
+    void emit_active_query(std::uint64_t now);
     void discard_pending();
     void finish(std::uint32_t reason_code, std::uint64_t now);
 

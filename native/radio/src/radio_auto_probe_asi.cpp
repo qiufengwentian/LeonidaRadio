@@ -13,12 +13,18 @@ using leonidaradio::radio::AutoProbeCounters;
 using leonidaradio::radio::AutoProbeHost;
 using leonidaradio::radio::AutoProbeNativeBool;
 using leonidaradio::radio::AutoProbeWatcherFn;
+using leonidaradio::radio::NativeCallFn;
+using leonidaradio::radio::NativeInitFn;
+using leonidaradio::radio::NativePush64Fn;
 using leonidaradio::radio::NativeWatchExportFn;
 using leonidaradio::radio::RadioAutoProbe;
 
 static_assert(std::is_same_v<BOOL, AutoProbeNativeBool>);
 static_assert(std::is_same_v<NativeWatcher, AutoProbeWatcherFn>);
 static_assert(std::is_same_v<decltype(&nativeWatch), NativeWatchExportFn>);
+static_assert(std::is_same_v<decltype(&nativeInit), NativeInitFn>);
+static_assert(std::is_same_v<decltype(&nativePush64), NativePush64Fn>);
+static_assert(std::is_same_v<decltype(&nativeCall), NativeCallFn>);
 
 namespace {
 
@@ -34,6 +40,9 @@ using ModLogFn = BOOL (*)(const char*);
 
 NativeExistsFn g_native_exists = nullptr;
 NativeWatchExportFn g_native_watch = nullptr;
+NativeInitFn g_native_init = nullptr;
+NativePush64Fn g_native_push64 = nullptr;
+NativeCallFn g_native_call = nullptr;
 RadioStationNowFn g_radio_station_now = nullptr;
 GameStateFn g_game_state = nullptr;
 ModLogFn g_mod_log = nullptr;
@@ -47,6 +56,9 @@ void resolve_exports() {
     g_native_exists = reinterpret_cast<NativeExistsFn>(GetProcAddress(vicehook, "nativeExists"));
     g_native_watch =
         reinterpret_cast<NativeWatchExportFn>(GetProcAddress(vicehook, "nativeWatch"));
+    g_native_init = reinterpret_cast<NativeInitFn>(GetProcAddress(vicehook, "nativeInit"));
+    g_native_push64 = reinterpret_cast<NativePush64Fn>(GetProcAddress(vicehook, "nativePush64"));
+    g_native_call = reinterpret_cast<NativeCallFn>(GetProcAddress(vicehook, "nativeCall"));
     g_radio_station_now =
         reinterpret_cast<RadioStationNowFn>(GetProcAddress(vicehook, "radioStationNow"));
     g_game_state = reinterpret_cast<GameStateFn>(GetProcAddress(vicehook, "gameState"));
@@ -118,6 +130,21 @@ void auto_probe_main() {
     if (g_mod_log_ready.load(std::memory_order_acquire)) {
         host.emit_line = emit_line;
         host.native_watch = g_native_watch != nullptr ? &native_watch_adapter : nullptr;
+        host.native_init = g_native_init;
+        host.native_push64 = g_native_push64;
+        host.native_call = g_native_call;
+        if (g_native_init == nullptr || g_native_push64 == nullptr || g_native_call == nullptr) {
+            const std::string line =
+                std::string("event=radio_auto_probe_degraded degraded=active_native_api_missing") +
+                " native_init=" + (g_native_init != nullptr ? "yes" : "no") +
+                " native_push64=" + (g_native_push64 != nullptr ? "yes" : "no") +
+                " native_call=" + (g_native_call != nullptr ? "yes" : "no");
+            if (emit_line(line.data(), line.size(), nullptr)) {
+                g_counters.mod_log_accepted.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g_counters.mod_log_refused.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         emit_missing_optional_export("radio_station_now", g_radio_station_now != nullptr);
         emit_missing_optional_export("game_state", g_game_state != nullptr);
     }
