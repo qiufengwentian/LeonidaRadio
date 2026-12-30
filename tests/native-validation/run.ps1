@@ -67,6 +67,23 @@ $fixtureSdk = Join-Path $sourceDir '.tmp\vicehook-v0.33.0\SDK'
 New-Item -ItemType Directory -Force -Path (Join-Path $fixtureSdk 'inc'), (Join-Path $fixtureSdk 'lib') | Out-Null
 [IO.File]::WriteAllText((Join-Path $fixtureSdk 'inc\main.h'), '')
 [IO.File]::WriteAllText((Join-Path $fixtureSdk 'lib\ViceHook.lib'), '')
+$fixtureSdk37 = Join-Path $sourceDir '.tmp\vicehook-v0.37.0\SDK'
+New-Item -ItemType Directory -Force -Path (Join-Path $fixtureSdk37 'inc'), (Join-Path $fixtureSdk37 'lib') | Out-Null
+[IO.File]::WriteAllText((Join-Path $fixtureSdk37 'inc\main.h'), '')
+[IO.File]::WriteAllText((Join-Path $fixtureSdk37 'lib\ViceHook.lib'), '')
+
+function Get-ConfigureSdk {
+    param([string]$ArtifactRoot)
+    $runs = @(Get-ChildItem -LiteralPath $ArtifactRoot -Directory -Filter 'validation-*' -ErrorAction SilentlyContinue)
+    if ($runs.Count -ne 1) { return $null }
+    $configureCmd = Join-Path $runs[0].FullName 'configure.cmd'
+    if (-not (Test-Path -LiteralPath $configureCmd -PathType Leaf)) { return $null }
+    $text = [IO.File]::ReadAllText($configureCmd, [Text.Encoding]::UTF8)
+    if ($text -match '-DLEONIDARADIO_VICEHOOK_SDK=([^\s"]+)') {
+        return $Matches[1].Replace('\', '/')
+    }
+    return $null
+}
 
 $script:Failures = [Collections.Generic.List[string]]::new()
 $script:TotalChecks = 0
@@ -443,6 +460,112 @@ $emptySummary = Get-SingleSummary -ArtifactRoot $emptyOut
 Check-Condition ($emptyResult.ExitCode -eq 1 -and $null -ne $emptySummary -and
     $emptySummary.Text -match 'ctest_selection=EMPTY') `
     'empty CTest selection fails explicitly'
+
+# 4a. The public entry resolves the fixed official v0.37.0 SDK first, supports
+# an explicit -ViceHookSdk override, and rejects unknown/missing SDK arguments.
+$sdkOut = New-OutputRoot 'out-sdk-default'
+$sdkBuild = Join-Path $runRoot 'bld-sdk-default'
+$sdkDefaultResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $sdkBuild,
+    '-OutputRoot', $sdkOut,
+    '-CTestRegex', '^pass$'
+)
+$sdkDefaultResolved = Get-ConfigureSdk -ArtifactRoot $sdkOut
+Check-Condition ($sdkDefaultResult.ExitCode -eq 0 -and
+    $sdkDefaultResolved -eq $fixtureSdk37.Replace('\', '/')) `
+    'default entry selects vicehook-v0.37.0/SDK over the legacy v0.33.0 candidate'
+
+$sdkExplicitPath = Join-Path $runRoot 'explicit-sdk'
+New-Item -ItemType Directory -Force -Path (Join-Path $sdkExplicitPath 'inc'), (Join-Path $sdkExplicitPath 'lib') | Out-Null
+[IO.File]::WriteAllText((Join-Path $sdkExplicitPath 'inc\main.h'), '')
+[IO.File]::WriteAllText((Join-Path $sdkExplicitPath 'lib\ViceHook.lib'), '')
+$sdkExplicitOut = New-OutputRoot 'out-sdk-explicit'
+$sdkExplicitResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', (Join-Path $runRoot 'bld-sdk-explicit'),
+    '-OutputRoot', $sdkExplicitOut,
+    '-ViceHookSdk', $sdkExplicitPath,
+    '-CTestRegex', '^pass$'
+)
+Check-Condition ($sdkExplicitResult.ExitCode -eq 0 -and
+    (Get-ConfigureSdk -ArtifactRoot $sdkExplicitOut) -eq $sdkExplicitPath.Replace('\', '/')) `
+    'explicit -ViceHookSdk selects the specified SDK path'
+
+$sdkMissingOut = New-OutputRoot 'out-sdk-missing'
+$sdkMissingResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', (Join-Path $runRoot 'bld-sdk-missing'),
+    '-OutputRoot', $sdkMissingOut,
+    '-ViceHookSdk', (Join-Path $runRoot 'missing-sdk'),
+    '-CTestRegex', '^pass$'
+)
+Check-Condition ($sdkMissingResult.ExitCode -ne 0 -and
+    (($sdkMissingResult.Output -join "`n") -match '(?i)ViceHook SDK.*(not found|missing)\b')) `
+    'missing explicit -ViceHookSdk fails explicitly'
+
+$sdkBadParamOut = New-OutputRoot 'out-sdk-bad-param'
+$sdkBadParamResult = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', (Join-Path $runRoot 'bld-sdk-bad-param'),
+    '-OutputRoot', $sdkBadParamOut,
+    '-UnknownSdkFlag', $fixtureSdk,
+    '-CTestRegex', '^pass$'
+)
+Check-Condition ($sdkBadParamResult.ExitCode -ne 0 -and
+    (($sdkBadParamResult.Output -join "`n") -match '(?i)UnknownSdkFlag|named parameter')) `
+    'unknown SDK parameter fails explicitly'
+
+$sdkCacheOut = New-OutputRoot 'out-sdk-cache'
+$sdkCacheBuild = Join-Path $runRoot 'bld-sdk-cache'
+$sdkCacheFirst = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $sdkCacheBuild,
+    '-OutputRoot', $sdkCacheOut,
+    '-ViceHookSdk', $fixtureSdk,
+    '-CTestRegex', '^pass$'
+)
+$sdkCacheSecond = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $sdkCacheBuild,
+    '-OutputRoot', $sdkCacheOut,
+    '-CTestRegex', '^pass$'
+)
+function Get-SummaryMatching {
+    param([string]$ArtifactRoot, [string]$Pattern)
+    $runs = @(Get-ChildItem -LiteralPath $ArtifactRoot -Directory -Filter 'validation-*' -ErrorAction SilentlyContinue)
+    foreach ($run in $runs) {
+        $summary = Join-Path $run.FullName 'summary.txt'
+        if ((Test-Path -LiteralPath $summary -PathType Leaf) -and
+            ([IO.File]::ReadAllText($summary, [Text.Encoding]::UTF8) -match $Pattern)) {
+            return Get-SingleSummary -RunDirectory $run.FullName
+        }
+    }
+    return $null
+}
+
+$sdkCacheSummary = Get-SummaryMatching -ArtifactRoot $sdkCacheOut -Pattern 'configure=REUSED_EXISTING_CACHE'
+$sdkCacheValue = if (Test-Path -LiteralPath (Join-Path $sdkCacheBuild 'CMakeCache.txt') -PathType Leaf) {
+    @(Select-String -LiteralPath (Join-Path $sdkCacheBuild 'CMakeCache.txt') -Pattern '^LEONIDARADIO_VICEHOOK_SDK:')[0].Line -replace '^[^=]*=', ''
+} else { '' }
+Check-Condition ($sdkCacheFirst.ExitCode -eq 0 -and $sdkCacheSecond.ExitCode -eq 0 -and
+    $null -ne $sdkCacheSummary -and
+    $sdkCacheSummary.Text -match 'configure=REUSED_EXISTING_CACHE' -and
+    $sdkCacheValue -eq $fixtureSdk.Replace('\', '/')) `
+    'existing cache keeps its SDK when no explicit -ViceHookSdk is passed'
+
+$sdkCacheConflict = Invoke-ValidationScript -Arguments @(
+    '-SourceDir', $sourceDir,
+    '-BuildDir', $sdkCacheBuild,
+    '-OutputRoot', $sdkCacheOut,
+    '-ViceHookSdk', $fixtureSdk37,
+    '-CTestRegex', '^pass$'
+)
+$sdkCacheValueAfter = @(Select-String -LiteralPath (Join-Path $sdkCacheBuild 'CMakeCache.txt') -Pattern '^LEONIDARADIO_VICEHOOK_SDK:')[0].Line -replace '^[^=]*=', ''
+Check-Condition ($sdkCacheConflict.ExitCode -ne 0 -and
+    (($sdkCacheConflict.Output -join "`n") -match '(?i)LEONIDARADIO_VICEHOOK_SDK|configure|BuildDir') -and
+    $sdkCacheValueAfter -eq $fixtureSdk.Replace('\', '/')) `
+    'explicit SDK conflicting with an existing cache fails clearly without altering the cache'
 
 # 5. Renamed version.dll is rejected both as a command argument and via PATH.
 $badDllOut = New-OutputRoot 'out-bad-dll'
