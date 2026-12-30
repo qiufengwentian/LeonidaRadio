@@ -33,7 +33,7 @@
 
 ## 主动查询候选
 
-脚本 fiber 的活动态 `tick()` 每个 `status_interval_ms` 调度时，先执行一次主动查询并写 `event=radio_auto_probe_active_query`，随后仍写原周期 summary。默认间隔 1 秒。主动调用者是本 ASI 的脚本 fiber，`source=active_fiber_query` 与被动 watch 的 `seq/name/native_id/argN/ret` 行明确区分；被动 watcher 回调永不调用 native，也不更新这些候选字段。实现通过公开 `nativeInit(uint64_t)`、`nativePush64(uint64_t)`、`nativeCall() -> uint64_t*`、`nativeExists(uint64_t)` 调用，三项均按固定 SDK 签名核对。导出缺失时写 `degraded=active_native_api_missing`，活动查询记显式不可用状态，既有被动观察与周期 summary 保持。
+脚本 fiber 的活动态 `tick()` 每个 `status_interval_ms` 调度时，先执行一次主动查询并写 `event=radio_auto_probe_active_query`，随后仍写原周期 summary。默认间隔 1 秒。主动调用者是本 ASI 的脚本 fiber，`source=active_fiber_query` 与被动 watch 的 `seq/name/native_id/argN/ret` 行明确区分；被动 watcher 回调永不调用 native，也不更新这些候选字段。实现通过公开 `nativeInit(uint64_t)`、`nativePush64(uint64_t)`、`nativeCall() -> uint64_t*`、`nativeExists(uint64_t)` 调用，三项均按固定 SDK 签名核对。若 `nativeInit/nativePush64/nativeCall` 导出缺失，周期 active query 由 core 通过共享预算账本记 `query_status=native_api_missing`，不另写前置 degraded 行，既有被动观察与周期 summary 保持。
 
 | 主动候选 | ID | 固定 ABI | 官方元数据语义与置信度 |
 | --- | --- | --- | --- |
