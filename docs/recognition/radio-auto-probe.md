@@ -31,7 +31,7 @@
 
 固定 SDK 的精确 ABI 是 `BOOL nativeWatch(uint64_t id, void (*watcher)(uint64_t id, const uint64_t* args, int argc, const uint64_t* ret))`：注册导出返回 32 位 `BOOL` 并接收两参，注册的 watcher 是四参 `void` 回调，没有 context 参数。实现与构建期静态断言同时核对 `BOOL`、`NativeWatcher` 和 `decltype(&nativeWatch)`。watcher 在并发调用线程只做原子计数和固定队列的短 `atomic_flag` try-lock 标量复制，不调用 native、不等待、不做 IO；消费者先复制并释放队列，再格式化并调用脚本线程上的 `modLog`。队列容量为 128 条，单 tick 至多消费 32 条，队列溢出或争用计入 `dropped`。
 
-重复值压缩只在消费者串行路径执行，仅作用于只读 getter 候选 `5..11`。缓存使用 `candidate + 实际复制的 args/argc` 作为固定有界键，保存最近观察到的 `retc + ret` 值，不把主机采样时间混入键。相同键的相同返回值不再形成详情行，但沿用既有 `dropped` 计数，不新增 summary 字段；返回值变化仍记录，因此 `A → B → A` 三次变化都会保留。写操作候选 `0..4` 即使参数与返回值相同也不压缩。有界缓存满时宁可多记，任何未命中或淘汰只可能导致重复详情，不会吞掉真实变化。回调线程不读写该缓存。每条观察仍严格计入 `observations = recorded + dropped` 之一。
+重复值压缩只在消费者串行路径执行，仅作用于只读 getter 候选 `5..11`。缓存使用 `candidate + 实际复制的 args/argc` 作为固定有界键，仅对有效单格返回值 `retc=1` 缓存 `ret[0]`；无有效返回格时原样记录详情且不更新缓存。主机采样时间不混入键；相同键与相同返回值不再形成详情行，但沿用既有 `dropped` 计数，不新增 summary 字段；返回值变化仍记录，因此 `A → B → A` 三次变化都会保留。写操作候选 `0..4` 即使参数与返回值相同也不压缩。有界缓存满时宁可多记，任何未命中或淘汰只可能导致重复详情，不会吞掉真实变化。回调线程不读写该缓存。summary 快照中的 `obs` 可包含已排队或在途尚未处理的观察，因此周期或终止 summary 可能暂不满足 `obs=rec+d`；已处理观察归入 `rec` 或 `d`。
 
 回调只复制最多 4 个原始参数格和非 `void` 候选最多 1 个原始返回格，不做指针解引用；`void` 候选绝不读 `ret`。每个 ID 的注册成功/失败和累计命中数均落日志，包括 0 命中。脚本 fiber 通过公开 `nativeExists` 确认存在后逐个注册 `nativeWatch`，缺少 `nativeWatch` 时写明确降级日志并终止为 `reason=native_watch_missing`；缺少 `radioStationNow` 或 `gameState` 时写对应 `degraded` 日志并保留有界的降级轮询。缺少公开 `modLog` 时不会注册任何 watcher，也不会产生游戏内日志。
 
