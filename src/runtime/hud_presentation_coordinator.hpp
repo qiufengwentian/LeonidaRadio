@@ -80,6 +80,16 @@ public:
         void* log_context = nullptr) noexcept;
 
     [[nodiscard]] timeline::TimelineScenePort timeline_port() noexcept;
+    // Supplies the TimelineRuntime's localized query port using the same
+    // LanguageResourceService/manager instance. Query callbacks resolve the
+    // effective locale for the policy channel and query read-only by locale;
+    // they never change the resource-center selection.
+    [[nodiscard]] timeline::TimelineQueryPort timeline_query_port() noexcept;
+    // Current effective locale for one timeline channel under the coordinator's
+    // accepted settings and resource snapshot. Used by the settings-to-runtime
+    // adapter to build the next TimelineDisplayPolicy.
+    [[nodiscard]] std::string active_caption_locale(
+        timeline::TimelineCaptionChannel channel) const noexcept;
     // Binds a real SettingsController to this coordinator's shared HUD session.
     [[nodiscard]] settings::HudApplyPort settings_port() noexcept;
     [[nodiscard]] bool request_resource(

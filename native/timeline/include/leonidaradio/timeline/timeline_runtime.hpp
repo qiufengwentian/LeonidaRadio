@@ -54,13 +54,18 @@ struct TimelineDisplayPolicy {
     settings::MissingTranslationPolicy missing =
         settings::MissingTranslationPolicy::fallback_original;
     TimelineCaptionChannel channel = TimelineCaptionChannel::bottom_caption;
+    // Effective caption locale used by localized query ports. Formatting keeps
+    // using the cue text, while the runtime treats a locale change as a new
+    // query revision so an in-flight older-language result cannot publish.
+    std::string locale;
 };
 
 [[nodiscard]] inline bool operator==(
     const TimelineDisplayPolicy& left,
     const TimelineDisplayPolicy& right) noexcept {
     return left.mode == right.mode && left.order == right.order &&
-           left.missing == right.missing && left.channel == right.channel;
+           left.missing == right.missing && left.channel == right.channel &&
+           left.locale == right.locale;
 }
 
 // Pure caption formatting result for one raw timeline cue under a display
@@ -107,6 +112,58 @@ struct TimelineStatus {
 struct TimelineQueryPort {
     std::function<resources::QueryResult(const std::string& audio_id, double position_seconds)>
         query_at_seconds;
+    // Backward-compatible localized seam. Query implementations receive the
+    // runtime's verified resource identity, playback position and complete
+    // display policy. The policy carries the effective locale and caption
+    // channel, allowing the runtime to re-query the same cue after a language
+    // change and reject results tied to an older policy revision.
+    std::function<resources::QueryResult(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double position_seconds,
+        const TimelineDisplayPolicy& policy)>
+        query_at_seconds_for_policy;
+    hud::detail::PortModulePin module_pin;
+
+    TimelineQueryPort() = default;
+    TimelineQueryPort(const TimelineQueryPort& other) {
+        if (!module_pin.retain_from(other.module_pin)) {
+            throw std::runtime_error("module pin retain failed");
+        }
+        query_at_seconds = other.query_at_seconds;
+        query_at_seconds_for_policy = other.query_at_seconds_for_policy;
+    }
+    TimelineQueryPort(TimelineQueryPort&& other) noexcept
+        : query_at_seconds(std::move(other.query_at_seconds)),
+          query_at_seconds_for_policy(
+              std::move(other.query_at_seconds_for_policy)),
+          module_pin(std::move(other.module_pin)) {}
+    TimelineQueryPort& operator=(const TimelineQueryPort& other) {
+        if (this != &other) {
+            TimelineQueryPort temp(other);
+            swap(temp);
+        }
+        return *this;
+    }
+    TimelineQueryPort& operator=(TimelineQueryPort&& other) noexcept {
+        if (this != &other) {
+            query_at_seconds = std::move(other.query_at_seconds);
+            query_at_seconds_for_policy =
+                std::move(other.query_at_seconds_for_policy);
+            module_pin = std::move(other.module_pin);
+        }
+        return *this;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return static_cast<bool>(query_at_seconds) ||
+               static_cast<bool>(query_at_seconds_for_policy);
+    }
+    void swap(TimelineQueryPort& other) noexcept {
+        query_at_seconds.swap(other.query_at_seconds);
+        query_at_seconds_for_policy.swap(
+            other.query_at_seconds_for_policy);
+        std::swap(module_pin.handle, other.module_pin.handle);
+    }
 };
 
 struct TimelinePresentationObservation {
