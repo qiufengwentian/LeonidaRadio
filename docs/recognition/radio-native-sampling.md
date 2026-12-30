@@ -49,6 +49,6 @@
 
 日志共 314 条样本，3 轮分别 147、97、70 条。每轮先 `nativeExists` 检查且 `native_exists=1`、`get_music_playtime_called=yes`，314 次 `AUDIO::GET_MUSIC_PLAYTIME()` 均返回 `-1`。用户记录当时能一直听到电台，第三轮执行了关闭操作，因此可听场景的该接口没有产出可用时钟。`candidate_raw_only=yes`、`trusted_radio_position=no`、`audio_id=unmapped`、`recording_identity=absent`、`audible=unverified` 是采样行固定格式声明，未知录音标识、播放位置与逐秒可听状态仍需跟踪。
 
-`radioStationNow()` 候选站哈希 `2301169230` 出现 248 条，`3175016863` 出现 66 条，唯一变化在 seq 248→249，邻接 `host_monotonic_ms` 相差 515 ms，位于第三轮关闭操作附近。该变化不能当作人工切台成功证据，也不据此推断站名或哈希含义。314 个 `-1` 阻止把原始时钟直接接入生产，#6 与 #8 保持开放，M2、M6、M8 不因本轮样本通过。
+`radioStationNow()` 候选站哈希 `2301169230` 出现 248 条，`3175016863` 出现 66 条，唯一变化在 seq 248→249，邻接 `host_monotonic_ms` 相差 515 ms；变化发生在第三轮，精确关台时刻未记录，尚无法核对两者时序。该变化不能当作人工切台成功证据，也不据此推断站名或哈希含义。314 个 `-1` 阻止把原始时钟直接接入生产，#6 与 #8 保持开放，M2、M6、M8 不因本轮样本通过。
 
 下一人工步骤见 [M2 样本测试包说明](./m2-sample-package.md)的 2026-12-30 实机结果节和 [ViceHook 调研](./vicehook-research.md)的 2026-12-30 实机与下一步节。
