@@ -1,6 +1,8 @@
 #include "leonidaradio/radio/radio_auto_probe.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -8,6 +10,9 @@
 namespace leonidaradio::radio {
 
 namespace {
+
+constexpr std::size_t kActiveQueryCount = 3;
+constexpr std::size_t kActiveQueryMaxLineBytes = 512;
 
 constexpr std::size_t kFirstGetterCandidateIndex = 5;
 
@@ -25,6 +30,27 @@ std::string hex32(std::uint32_t value) {
     char buffer[16];
     std::snprintf(buffer, sizeof(buffer), "0x%X", value);
     return buffer;
+}
+
+std::string float_value(std::uint32_t bits) {
+    const float value = std::bit_cast<float>(bits);
+    if (!std::isfinite(value)) {
+        return "invalid";
+    }
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%.6f", static_cast<double>(value));
+    return buffer;
+}
+
+std::string availability(const std::array<bool, kActiveQueryCount>& available) {
+    std::string text;
+    for (std::size_t index = 0; index < available.size(); ++index) {
+        if (index != 0) {
+            text += ",";
+        }
+        text += available[index] ? "1" : "0";
+    }
+    return text;
 }
 
 const char* reason_name(std::uint32_t reason_code) {
@@ -79,8 +105,38 @@ std::string format_auto_probe_ready(const AutoProbeConfig& config) {
            " total_duration_ms=" + std::to_string(config.total_duration_ms) +
            " session_max_lines=" + std::to_string(config.session_max_lines) +
            " session_max_bytes=" + std::to_string(config.session_max_bytes) +
-           " passive_native_watch=yes active_native_calls=no"
+           " passive_native_watch=yes active_native_calls=yes"
+           " active_query_updates=yes"
            " candidate_raw_only=yes trusted_playback_identity=no";
+}
+
+std::string format_auto_probe_active_query(std::uint64_t host_monotonic_ms,
+                                           std::uint32_t status_state,
+                                           std::uint32_t status_known,
+                                           std::uint32_t station_hash,
+                                           const char* query_status,
+                                           bool track_available,
+                                           std::uint32_t track_hash,
+                                           bool play_time_available,
+                                           std::uint32_t play_time_bits,
+                                           bool duration_available,
+                                           std::uint32_t duration_bits) {
+    const std::array<bool, kActiveQueryCount> available{
+        track_available, play_time_available, duration_available};
+    return "event=radio_auto_probe_active_query"
+           " source=active_fiber_query"
+           " host_monotonic_ms=" + std::to_string(host_monotonic_ms) +
+           " station=" + std::to_string(station_hash) +
+           " game_state=" + hex32(status_state) +
+           " game_state_known=" + hex32(status_known) +
+           " query_status=" + query_status +
+           " avail=" + availability(available) +
+           " track_hash=" + (track_available ? hex32(track_hash) : "unavailable") +
+           " play_time_bits=" + (play_time_available ? hex32(play_time_bits) : "unavailable") +
+           " play_time=" + (play_time_available ? float_value(play_time_bits) : "unavailable") +
+           " duration_bits=" + (duration_available ? hex32(duration_bits) : "unavailable") +
+           " duration=" + (duration_available ? float_value(duration_bits) : "unavailable") +
+           " candidate_only=yes trusted_playback_identity=no";
 }
 
 std::string format_auto_probe_watch(std::size_t index,
@@ -353,6 +409,78 @@ void RadioAutoProbe::discard_pending() {
     }
 }
 
+void RadioAutoProbe::emit_active_query(std::uint64_t now) {
+    const std::uint32_t station = host_.station_hash != nullptr
+                                      ? host_.station_hash(host_.context)
+                                      : 0;
+    std::array<bool, kActiveQueryCount> available{};
+    std::uint32_t track_hash = 0;
+    std::uint32_t play_time_bits = 0;
+    std::uint32_t duration_bits = 0;
+    const char* query_status = "ok";
+    const bool native_api_ready = host_.native_init != nullptr &&
+                                  host_.native_push64 != nullptr &&
+                                  host_.native_call != nullptr;
+    const bool skip_for_state = (last_state_ & last_known_ & kAutoProbeKnownBlocking) != 0;
+    if (!native_api_ready) {
+        query_status = "native_api_missing";
+    } else if (host_.native_exists == nullptr) {
+        query_status = "native_exists_missing";
+    } else if (station == 0) {
+        query_status = "station_missing";
+    } else if (skip_for_state) {
+        query_status = "state_blocked";
+    } else {
+        const std::uint64_t station_cell = static_cast<std::uint64_t>(station);
+        const std::array<std::uint64_t, kActiveQueryCount> ids{
+            kAutoProbeNativeTrackHash, kAutoProbeNativePlayTime, kAutoProbeNativeDuration};
+        std::size_t missing_ids = 0;
+        for (std::size_t index = 0; index < kActiveQueryCount; ++index) {
+            const bool exists = host_.native_exists(ids[index], host_.context);
+            if (!exists) {
+                ++missing_ids;
+                continue;
+            }
+            host_.native_init(ids[index]);
+            host_.native_push64(station_cell);
+            const std::uint64_t* returned = host_.native_call();
+            if (returned == nullptr) {
+                continue;
+            }
+            const std::uint32_t raw =
+                static_cast<std::uint32_t>(returned[0] & 0xFFFFFFFFull);
+            switch (index) {
+                case 0:
+                    available[0] = true;
+                    track_hash = raw;
+                    break;
+                case 1:
+                    available[1] = true;
+                    play_time_bits = raw;
+                    break;
+                default:
+                    available[2] = true;
+                    duration_bits = raw;
+                    break;
+            }
+        }
+        if (!available[0] && !available[1] && !available[2]) {
+            query_status = "native_results_unavailable";
+        } else if (missing_ids != 0) {
+            query_status = "native_missing";
+        }
+    }
+    std::string line = format_auto_probe_active_query(now, last_state_, last_known_,
+                                                      station, query_status,
+                                                      available[0], track_hash,
+                                                      available[1], play_time_bits,
+                                                      available[2], duration_bits);
+    if (line.size() > kActiveQueryMaxLineBytes) {
+        line.resize(kActiveQueryMaxLineBytes);
+    }
+    emit(line, false);
+}
+
 void RadioAutoProbe::finish(std::uint32_t reason_code, std::uint64_t now) {
     if (phase_ == Phase::kStopped) {
         return;
@@ -453,6 +581,7 @@ void RadioAutoProbe::tick() {
     if (config_.status_interval_ms != 0 && now >= last_status_ms_ &&
         now - last_status_ms_ >= config_.status_interval_ms) {
         last_status_ms_ = now;
+        emit_active_query(now);
         emit(format_auto_probe_summary(counters_, now, 0,
                                        last_state_, last_known_),
              false);

@@ -9,7 +9,7 @@ option(LEONIDARADIO_NATIVE_SAMPLER
     "Build the explicitly opt-in standalone GET_MUSIC_PLAYTIME diagnostic ASI (never part of production)"
     OFF)
 option(LEONIDARADIO_RADIO_AUTO_PROBE
-    "Build the explicitly opt-in standalone passive nativeWatch diagnostic ASI (never part of production)"
+    "Build the explicitly opt-in standalone nativeWatch and active-query diagnostic ASI (never part of production)"
     OFF)
 
 add_library(leonidaradio_radio STATIC
