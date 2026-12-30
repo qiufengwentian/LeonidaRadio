@@ -109,7 +109,13 @@ struct TimelineStatus {
     }
 };
 
+using TimelineDisplayPolicyListener =
+    std::function<void(std::uint64_t, const TimelineDisplayPolicy&)>;
+
 struct TimelineQueryPort {
+    // Keep the loader reference alive until after the std::function members have
+    // destroyed the DLL-side PortLease and its callback managers.
+    hud::detail::PortModulePin module_pin;
     std::function<resources::QueryResult(const std::string& audio_id, double position_seconds)>
         query_at_seconds;
     // Backward-compatible localized seam. Query implementations receive the
@@ -123,7 +129,13 @@ struct TimelineQueryPort {
         double position_seconds,
         const TimelineDisplayPolicy& policy)>
         query_at_seconds_for_policy;
-    hud::detail::PortModulePin module_pin;
+    // Optional backward-compatible display-policy binding. The provider keeps
+    // only the weak lifetime token plus an invoker; a runtime owns the strong
+    // token and therefore remains alive for every accepted invocation.
+    std::function<void(
+        std::weak_ptr<void>,
+        TimelineDisplayPolicyListener)>
+        bind_display_policy;
 
     TimelineQueryPort() = default;
     TimelineQueryPort(const TimelineQueryPort& other) {
@@ -132,12 +144,14 @@ struct TimelineQueryPort {
         }
         query_at_seconds = other.query_at_seconds;
         query_at_seconds_for_policy = other.query_at_seconds_for_policy;
+        bind_display_policy = other.bind_display_policy;
     }
     TimelineQueryPort(TimelineQueryPort&& other) noexcept
-        : query_at_seconds(std::move(other.query_at_seconds)),
+        : module_pin(std::move(other.module_pin)),
+          query_at_seconds(std::move(other.query_at_seconds)),
           query_at_seconds_for_policy(
               std::move(other.query_at_seconds_for_policy)),
-          module_pin(std::move(other.module_pin)) {}
+          bind_display_policy(std::move(other.bind_display_policy)) {}
     TimelineQueryPort& operator=(const TimelineQueryPort& other) {
         if (this != &other) {
             TimelineQueryPort temp(other);
@@ -147,10 +161,12 @@ struct TimelineQueryPort {
     }
     TimelineQueryPort& operator=(TimelineQueryPort&& other) noexcept {
         if (this != &other) {
+            clear_callbacks();
+            module_pin = std::move(other.module_pin);
             query_at_seconds = std::move(other.query_at_seconds);
             query_at_seconds_for_policy =
                 std::move(other.query_at_seconds_for_policy);
-            module_pin = std::move(other.module_pin);
+            bind_display_policy = std::move(other.bind_display_policy);
         }
         return *this;
     }
@@ -162,7 +178,14 @@ struct TimelineQueryPort {
         query_at_seconds.swap(other.query_at_seconds);
         query_at_seconds_for_policy.swap(
             other.query_at_seconds_for_policy);
+        bind_display_policy.swap(other.bind_display_policy);
         std::swap(module_pin.handle, other.module_pin.handle);
+    }
+    void clear_callbacks() noexcept {
+        query_at_seconds = {};
+        query_at_seconds_for_policy = {};
+        bind_display_policy = {};
+        module_pin.release_handle();
     }
 };
 

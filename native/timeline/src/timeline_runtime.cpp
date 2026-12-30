@@ -423,6 +423,10 @@ struct TimelineRuntime::Impl {
         double,
         const TimelineDisplayPolicy&)>
         policy_query;
+    std::function<void(
+        std::weak_ptr<void>,
+        TimelineDisplayPolicyListener)>
+        bind_display_policy;
     TimelineScenePort scenes;
     hud::HudScene template_scene;
     std::shared_ptr<hud::HudOverlay> overlay_owner;
@@ -454,6 +458,7 @@ struct TimelineRuntime::Impl {
     bool visible_cue_valid = false;
     TimelineDisplayPolicy display_policy;
     std::uint64_t display_policy_revision = 0;
+    std::uint64_t external_policy_sequence = 0;
     bool policy_refresh_pending = false;
     bool cached_cue_valid = false;
     std::uint64_t cached_cue_generation = 0;
@@ -465,6 +470,85 @@ struct TimelineRuntime::Impl {
     std::string active_query_locale;
     TimelineStatus status;
     hud::HudScene current;
+
+    struct DisplayPolicyLifetime {
+        Impl* impl = nullptr;
+        ~DisplayPolicyLifetime() noexcept;
+    };
+    std::shared_ptr<DisplayPolicyLifetime> display_policy_lifetime;
+
+    bool set_display_policy(
+        TimelineDisplayPolicy policy,
+        bool preserve_channel) noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            if (stop) return false;
+            if (preserve_channel &&
+                policy.channel != display_policy.channel) {
+                return true;
+            }
+            if (!(policy == display_policy)) {
+                display_policy = std::move(policy);
+                ++display_policy_revision;
+                policy_refresh_pending = true;
+                coordinator_wake.notify_all();
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool apply_display_policy_update(
+        std::uint64_t sequence,
+        TimelineDisplayPolicy policy) noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            if (stop || sequence == 0 ||
+                sequence < external_policy_sequence) {
+                return false;
+            }
+            if (policy.channel != display_policy.channel) {
+                return true;
+            }
+            external_policy_sequence = sequence;
+            if (!(policy == display_policy)) {
+                display_policy = std::move(policy);
+                ++display_policy_revision;
+                policy_refresh_pending = true;
+                coordinator_wake.notify_all();
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void bind_policy_listener() noexcept {
+        if (!bind_display_policy || display_policy_lifetime) {
+            return;
+        }
+        auto lifetime = std::shared_ptr<DisplayPolicyLifetime>(
+            new (std::nothrow) DisplayPolicyLifetime{this});
+        if (!lifetime) {
+            return;
+        }
+        add_reference();
+        display_policy_lifetime = lifetime;
+        try {
+            std::weak_ptr<void> weak_lifetime = display_policy_lifetime;
+            bind_display_policy(
+                weak_lifetime,
+                [raw = this](
+                    std::uint64_t sequence,
+                    const TimelineDisplayPolicy& policy) {
+                    (void)raw->apply_display_policy_update(
+                        sequence, policy);
+                });
+        } catch (...) {
+            display_policy_lifetime.reset();
+        }
+    }
 
     void add_reference() noexcept {
         references.fetch_add(1, std::memory_order_relaxed);
@@ -1359,11 +1443,18 @@ struct TimelineRuntime::Impl {
 
 };
 
+TimelineRuntime::Impl::DisplayPolicyLifetime::~DisplayPolicyLifetime() noexcept {
+    if (impl != nullptr) {
+        impl->release();
+    }
+}
+
 TimelineRuntime::TimelineRuntime(Impl* impl) noexcept : impl_(impl) {}
 
 TimelineRuntime::~TimelineRuntime() {
     request_stop();
     if (impl_ != nullptr) {
+        impl_->display_policy_lifetime.reset();
         impl_->release();
         impl_ = nullptr;
     }
@@ -1407,6 +1498,7 @@ TimelineStartError TimelineRuntime::launch(
                 raw->release();
                 return TimelineStartError::worker_failed;
             }
+            runtime->impl_->bind_policy_listener();
             out = std::move(runtime);
             return TimelineStartError::none;
         } catch (...) {
@@ -1482,6 +1574,8 @@ TimelineStartError TimelineRuntime::start(
         impl->query = std::move(query.query_at_seconds);
         impl->policy_query =
             std::move(query.query_at_seconds_for_policy);
+        impl->bind_display_policy =
+            std::move(query.bind_display_policy);
         impl->scenes = std::move(scenes);
         impl->template_scene = template_scene;
     } catch (...) {
@@ -1535,19 +1629,7 @@ TimelineStatus TimelineRuntime::status() const {
 
 bool TimelineRuntime::set_display_policy(TimelineDisplayPolicy policy) noexcept {
     if (impl_ == nullptr) return false;
-    try {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stop) return false;
-        if (!(policy == impl_->display_policy)) {
-            impl_->display_policy = policy;
-            ++impl_->display_policy_revision;
-            impl_->policy_refresh_pending = true;
-            impl_->coordinator_wake.notify_all();
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return impl_->set_display_policy(std::move(policy), false);
 }
 
 bool TimelineRuntime::refresh_display_policy() noexcept {

@@ -265,6 +265,7 @@ if(BUILD_TESTING)
       channel-language-resolution
       locale-caption-query-switch
       start-failure-cleanup
+      timeline-query-port-pin-order
       preferred-locale
       resource-guidance-semantics)
     add_test(

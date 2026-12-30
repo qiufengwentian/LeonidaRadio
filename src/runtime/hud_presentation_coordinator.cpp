@@ -35,6 +35,21 @@ bool is_english_subtitle_locale(std::string_view locale) noexcept {
            (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
 }
 
+std::string canonical_caption_locale(std::string_view locale) {
+    if (locale.empty()) {
+        return {};
+    }
+    std::wstring wide;
+    wide.reserve(locale.size());
+    for (const unsigned char character : locale) {
+        if (character >= 0x80u) {
+            return {};
+        }
+        wide.push_back(static_cast<wchar_t>(character));
+    }
+    return preferred_locale_from_locale_name(wide);
+}
+
 }  // namespace
 
 std::vector<std::string> installed_caption_locales(
@@ -63,10 +78,14 @@ std::string auto_global_caption_locale(
     if (installed.empty()) {
         return {};
     }
-    if (!system_preferred.empty() &&
-        std::find(installed.begin(), installed.end(), system_preferred) !=
-        installed.end()) {
-        return system_preferred;
+    const std::string preferred =
+        canonical_caption_locale(system_preferred);
+    if (!preferred.empty()) {
+        for (const std::string& locale : installed) {
+            if (canonical_caption_locale(locale) == preferred) {
+                return locale;
+            }
+        }
     }
     for (const std::string& locale : installed) {
         if (is_english_subtitle_locale(locale)) {
@@ -276,7 +295,14 @@ std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
     std::vector<std::wstring> tokens;
     std::size_t start = 0;
     while (start <= locale_name.size()) {
-        const std::size_t separator = locale_name.find(L'-', start);
+        const std::size_t dash = locale_name.find(L'-', start);
+        const std::size_t underscore = locale_name.find(L'_', start);
+        const std::size_t separator =
+            dash == std::wstring_view::npos
+                ? underscore
+                : underscore == std::wstring_view::npos
+                    ? dash
+                    : std::min(dash, underscore);
         const std::size_t end =
             separator == std::wstring_view::npos ? locale_name.size() : separator;
         if (end > start) {
@@ -294,53 +320,84 @@ std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
 
 std::string preferred_locale_from_locale_name(
     std::wstring_view locale_name) noexcept {
-    if (locale_name.empty()) {
-        return {};
-    }
-    const std::vector<std::wstring> tokens = split_locale_name(locale_name);
-    if (tokens.empty()) {
-        return {};
-    }
-    const std::wstring language = lowercase_wide(tokens.front());
-    std::wstring script;
-    std::wstring region;
-    for (std::size_t index = 1; index < tokens.size(); ++index) {
-        const std::wstring token = tokens[index];
-        const bool alpha = !token.empty() &&
-            std::all_of(token.begin(), token.end(), [](wchar_t character) {
-                return (character >= L'a' && character <= L'z') ||
-                    (character >= L'A' && character <= L'Z');
-            });
-        if (alpha && token.size() == 4 && script.empty()) {
-            script = uppercase_wide(token);
-            continue;
+    try {
+        if (locale_name.empty()) {
+            return {};
         }
-        if (alpha && token.size() == 2 && region.empty()) {
-            region = uppercase_wide(token);
-            continue;
+        const std::vector<std::wstring> tokens =
+            split_locale_name(locale_name);
+        if (tokens.empty()) {
+            return {};
         }
-    }
-    if (language == L"zh") {
-        // script 与 region 都按全大写归一，判定必须使用同一形式，
-        // 否则显式 script 会被忽略（例如 zh-Hant-CN 会落到 zh-Hans）。
-        if (script == L"HANT") {
-            return "zh-Hant";
+        const std::wstring language =
+            lowercase_wide(tokens.front());
+        const bool valid_language =
+            language.size() >= 2 && language.size() <= 3 &&
+            std::all_of(
+                language.begin(), language.end(),
+                [](wchar_t character) {
+                    return character >= L'a' && character <= L'z';
+                });
+        if (!valid_language) {
+            return {};
         }
-        if (script == L"HANS") {
+        std::wstring script;
+        std::wstring region;
+        bool numeric_region = false;
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            const std::wstring token = tokens[index];
+            const bool alpha = !token.empty() &&
+                std::all_of(
+                    token.begin(), token.end(), [](wchar_t character) {
+                        return (character >= L'a' && character <= L'z') ||
+                               (character >= L'A' && character <= L'Z');
+                    });
+            const bool digits = !token.empty() &&
+                std::all_of(
+                    token.begin(), token.end(), [](wchar_t character) {
+                        return character >= L'0' && character <= L'9';
+                    });
+            if (alpha && token.size() == 4 && script.empty()) {
+                script = uppercase_wide(token);
+                continue;
+            }
+            if (alpha && token.size() == 2 && region.empty()) {
+                region = uppercase_wide(token);
+                continue;
+            }
+            if (digits && token.size() == 3 && region.empty()) {
+                region = token;
+                numeric_region = true;
+                continue;
+            }
+        }
+        if (language == L"zh") {
+            // script 与 region 都按全大写归一，判定必须使用同一形式，
+            // 否则显式 script 会被忽略（例如 zh-Hant-CN 会落到 zh-Hans）。
+            if (script == L"HANT") {
+                return "zh-Hant";
+            }
+            if (script == L"HANS") {
+                return "zh-Hans";
+            }
+            if (region == L"TW" || region == L"HK" ||
+                region == L"MO") {
+                return "zh-Hant";
+            }
             return "zh-Hans";
         }
-        if (region == L"TW" || region == L"HK" || region == L"MO") {
-            return "zh-Hant";
+        std::wstring normalized = language;
+        if (!script.empty()) {
+            normalized += L"-";
+            normalized += script;
+        } else if (numeric_region && !region.empty()) {
+            normalized += L"-";
+            normalized += region;
         }
-        return "zh-Hans";
+        return wide_to_utf8(normalized);
+    } catch (...) {
+        return {};
     }
-    if (language == L"ko") {
-        return "ko";
-    }
-    if (language == L"ru") {
-        return "ru";
-    }
-    return {};
 }
 
 std::string preferred_locale_from_system() noexcept {
@@ -539,6 +596,12 @@ struct HudPresentationCoordinator::Impl {
     HMODULE worker_module = nullptr;
     std::atomic<HANDLE> worker_thread{nullptr};
     std::size_t external_port_references = 0;
+    struct TimelinePolicyBinding {
+        std::weak_ptr<void> lifetime;
+        timeline::TimelineDisplayPolicyListener listener;
+    };
+    std::vector<TimelinePolicyBinding> timeline_policy_bindings;
+    std::uint64_t timeline_policy_sequence = 0;
 
     ~Impl() noexcept {
         const HANDLE stop_handle = stop_event.exchange(nullptr, std::memory_order_acq_rel);
@@ -717,11 +780,105 @@ struct HudPresentationCoordinator::Impl {
         commit_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
 
+    void bind_timeline_display_policy(
+        std::weak_ptr<void> lifetime,
+        timeline::TimelineDisplayPolicyListener listener) noexcept {
+        if (!listener) {
+            return;
+        }
+        try {
+            std::lock_guard lock(mutex);
+            if (stop_signal.load(std::memory_order_acquire) || exited) {
+                return;
+            }
+            timeline_policy_bindings.erase(
+                std::remove_if(
+                    timeline_policy_bindings.begin(),
+                    timeline_policy_bindings.end(),
+                    [](const TimelinePolicyBinding& binding) {
+                        return binding.lifetime.expired();
+                    }),
+                timeline_policy_bindings.end());
+            timeline_policy_bindings.push_back(
+                TimelinePolicyBinding{
+                    std::move(lifetime),
+                    std::move(listener),
+                });
+        } catch (...) {
+        }
+    }
+
+    void dispatch_timeline_policy_update(
+        std::uint64_t sequence,
+        const settings::SettingsState& state) noexcept {
+        try {
+            std::string system_preferred;
+            std::shared_ptr<settings::SettingsController> controller;
+            std::shared_ptr<LanguageResourceService> service;
+            std::vector<TimelinePolicyBinding> bindings;
+            {
+                std::lock_guard lock(mutex);
+                if (stop_signal.load(std::memory_order_acquire) ||
+                    exited) {
+                    return;
+                }
+                timeline_policy_bindings.erase(
+                    std::remove_if(
+                        timeline_policy_bindings.begin(),
+                        timeline_policy_bindings.end(),
+                        [](const TimelinePolicyBinding& binding) {
+                            return binding.lifetime.expired();
+                        }),
+                    timeline_policy_bindings.end());
+                if (timeline_policy_bindings.empty()) {
+                    return;
+                }
+                system_preferred = system_subtitle_preferred;
+                controller = settings_controller;
+                service = resource_service;
+                bindings = timeline_policy_bindings;
+            }
+
+            settings::ResourceSnapshot resources;
+            if (controller != nullptr) {
+                resources = controller->resource_snapshot();
+            } else if (service != nullptr) {
+                resources = service->snapshot();
+            }
+
+            const timeline::TimelineCaptionChannel channels[] = {
+                timeline::TimelineCaptionChannel::bottom_caption,
+                timeline::TimelineCaptionChannel::police,
+                timeline::TimelineCaptionChannel::lyrics,
+                timeline::TimelineCaptionChannel::pedestrian,
+            };
+            for (const TimelinePolicyBinding& binding : bindings) {
+                const std::shared_ptr<void> lifetime =
+                    binding.lifetime.lock();
+                if (!lifetime) {
+                    continue;
+                }
+                for (const auto channel : channels) {
+                    const std::string locale = effective_caption_locale(
+                        state, channel, resources, system_preferred);
+                    timeline::TimelineDisplayPolicy policy =
+                        display_policy_for(state, locale, channel);
+                    policy.locale = locale;
+                    try {
+                        binding.listener(sequence, policy);
+                    } catch (...) {
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     bool apply_settings(
         const settings::SettingsState& state,
         hud::HudScene& applied_scene) noexcept {
         try {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             if (stop_signal.load(std::memory_order_acquire) || overlay == nullptr) {
                 return false;
             }
@@ -729,11 +886,18 @@ struct HudPresentationCoordinator::Impl {
                 diagnostics.last_error = "HUD overlay is unavailable";
                 return false;
             }
+            const auto finish_apply = [&]() {
+                const std::uint64_t sequence =
+                    ++timeline_policy_sequence;
+                lock.unlock();
+                dispatch_timeline_policy_update(sequence, state);
+                return true;
+            };
             if (settings_accepted && has_published_scene &&
                 same_settings_state(settings_state, state)) {
                 applied_scene = published_scene;
                 diagnostics.settings_active = true;
-                return true;
+                return finish_apply();
             }
             if (has_timeline_scene && has_cached_cue_commit &&
                 cached_cue.has_value() &&
@@ -773,7 +937,7 @@ struct HudPresentationCoordinator::Impl {
                 settings_accepted = true;
                 diagnostics.settings_active = true;
                 applied_scene = published_scene;
-                return true;
+                return finish_apply();
             }
             if (!publish_locked(false, state)) {
                 diagnostics.last_error = "HUD settings port rejected state";
@@ -783,7 +947,7 @@ struct HudPresentationCoordinator::Impl {
             settings_accepted = true;
             diagnostics.settings_active = true;
             applied_scene = published_scene;
-            return true;
+            return finish_apply();
         } catch (...) {
             try {
                 std::lock_guard lock(mutex);
@@ -1870,6 +2034,13 @@ HudPresentationCoordinator::timeline_query_port() noexcept {
             (void)lease;
             return impl->query_at_time_for_policy(
                 resource_id, audio_id, position_seconds, policy);
+        };
+        port.bind_display_policy = [lease, impl = impl_](
+                                       std::weak_ptr<void> lifetime,
+                                       timeline::TimelineDisplayPolicyListener listener) {
+            (void)lease;
+            impl->bind_timeline_display_policy(
+                std::move(lifetime), std::move(listener));
         };
     } catch (...) {
         return {};

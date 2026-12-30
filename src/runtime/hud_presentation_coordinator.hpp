@@ -14,20 +14,22 @@
 
 namespace leonidaradio::runtime {
 
-// 把系统 locale 名（zh-Hans-CN、zh-TW、ko-KR…）映射到官方语言包 locale；
-// 映射不到时返回空字符串，服务不会按稳定顺序猜测无关语言包。
+// 把系统 locale 名规范化到语言包 locale：中文保留 script/地区规则，
+// 其他语言保留脚本或三位数字地区（例如 ja-JP -> ja、es-419 -> es-419），
+// 非法输入返回空字符串。这里不维护语言白名单。
 [[nodiscard]] std::string preferred_locale_from_locale_name(
     std::wstring_view locale_name) noexcept;
-// 字幕语言自动选择的系统偏好；取不到时返回空字符串。
+// 取当前系统 locale 并按上述规则规范化；取不到时返回空字符串。
 [[nodiscard]] std::string preferred_locale_from_system() noexcept;
 // 当前快照中已安装且可供服务只读查询的语言包 locale 集合。
-// ResourceSnapshot::preferred_locale 是该服务观察到的系统偏好元数据；
-// selected_locale 是资源中心当前选中的包。自动字幕策略只读取显式传入的
-// system_preferred，不把上述任一资源选择字段当作字幕语言覆盖。
+// ResourceSnapshot::preferred_locale 是服务观察到的规范化系统偏好元数据；
+// selected_locale 是资源中心当前选中的包，不是自动字幕语言覆盖。自动字幕
+// 策略只读取显式传入的 system_preferred，并与当前可选已装 locale 匹配。
 [[nodiscard]] std::vector<std::string> installed_caption_locales(
     const settings::ResourceSnapshot& resources);
-// 自动全局字幕语言的已安装解析：先精确命中系统首选，未命中时仅在
-// 已安装 en/en-* 包存在时回退英语；否则返回空串供调用方 fail-closed。
+// 自动全局字幕语言的已安装解析：先以同一规范化规则命中已装可选的系统
+// 首选，未命中时仅在已装 en/en-* 包存在时回退英语；否则返回空串供调用方
+// fail-closed。不可用资源不会参与选择。
 [[nodiscard]] std::string auto_global_caption_locale(
     const settings::ResourceSnapshot& resources,
     const std::string& system_preferred);

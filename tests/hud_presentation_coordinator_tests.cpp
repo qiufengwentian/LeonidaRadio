@@ -2273,8 +2273,6 @@ void test_locale_caption_query_switch() {
     CHECK(police_direct.ok() &&
           police_direct.cue->translated_text == "ZH-CURRENT-01");
 
-    policy.locale = "ru";
-    CHECK(runtime->set_display_policy(policy));
     CHECK(wait_until([&]() {
         const auto scene = guard.coordinator->current_scene();
         return scene.visible && scene.lines.size() == 1 &&
@@ -2301,8 +2299,8 @@ void test_locale_caption_query_switch() {
         gate->release_zh = false;
         gate->zh_finished = false;
     }
-    policy.locale = "zh-Hans";
-    CHECK(runtime->set_display_policy(policy));
+    state.subtitle_language = "zh-Hans";
+    CHECK(settings_port.apply(state, applied_scene));
     {
         std::unique_lock lock(gate->mutex);
         CHECK(gate->changed.wait_for(
@@ -2312,8 +2310,8 @@ void test_locale_caption_query_switch() {
 
     const std::uint64_t applied_before_ru =
         guard.coordinator->diagnostics().timeline_applied_count;
-    policy.locale = "ru";
-    CHECK(runtime->set_display_policy(policy));
+    state.subtitle_language = "ru";
+    CHECK(settings_port.apply(state, applied_scene));
     CHECK(wait_until([&]() {
         return guard.coordinator->diagnostics().timeline_applied_count >
                applied_before_ru;
@@ -2342,6 +2340,82 @@ void test_locale_caption_query_switch() {
     runtime->request_stop();
     (void)runtime->wait_until_stopped(5000);
     runtime.reset();
+
+    state.subtitle_language = "zh-Hans";
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::bottom_caption) == "zh-Hans");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::police) == "zh-Hans");
+
+    auto police_scenes = guard.coordinator->timeline_port();
+    auto police_query = guard.coordinator->timeline_query_port();
+    std::unique_ptr<leonidaradio::timeline::TimelineRuntime>
+        police_runtime;
+    CHECK(leonidaradio::timeline::TimelineRuntime::start(
+              expected,
+              std::move(police_query),
+              std::move(police_scenes),
+              timeline_scene(fixture.font_path(), L"TEMPLATE"),
+              police_runtime) ==
+          leonidaradio::timeline::TimelineStartError::none);
+    CHECK(police_runtime != nullptr);
+    TimelineDisplayPolicy police_policy;
+    police_policy.channel = TimelineCaptionChannel::police;
+    police_policy.locale =
+        guard.coordinator->active_caption_locale(police_policy.channel);
+    CHECK(police_policy.locale == "zh-Hans");
+    CHECK(police_runtime->set_display_policy(police_policy));
+    police_runtime->submit_playback(
+        leonidaradio::timeline::PlaybackSnapshot{
+            .audio_id = "fictional_demo_radio_01",
+            .audio_revision = kOfficialRadioAudioRevision,
+            .position_ms = 1000,
+            .playing = true,
+        });
+    CHECK(police_runtime->wait_until_applied(5000));
+    CHECK(wait_until([&]() {
+        const auto scene = guard.coordinator->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines.front().text == L"ZH-CURRENT-01";
+    }, 3000));
+
+    state.channel_languages[static_cast<std::size_t>(
+        CaptionChannel::police)] = "ru";
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::bottom_caption) == "zh-Hans");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::police) == "ru");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::pedestrian) == "zh-Hans");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::lyrics) == "ru");
+    CHECK(wait_until([&]() {
+        const auto scene = guard.coordinator->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines.front().text == L"RU-CURRENT-01";
+    }, 3000));
+    police_runtime->submit_playback(
+        leonidaradio::timeline::PlaybackSnapshot{
+            .audio_id = "fictional_demo_radio_01",
+            .audio_revision = kOfficialRadioAudioRevision,
+            .position_ms = 3000,
+            .playing = true,
+        });
+    CHECK(police_runtime->wait_until_applied(5000));
+    CHECK(wait_until([&]() {
+        const auto scene = guard.coordinator->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines.front().text == L"RU-NEXT-02";
+    }, 3000));
+
+    police_runtime->request_stop();
+    (void)police_runtime->wait_until_stopped(5000);
+    police_runtime.reset();
+    state.channel_languages[static_cast<std::size_t>(
+        CaptionChannel::pedestrian)] = "ru";
+    CHECK(settings_port.apply(state, applied_scene));
     settings_port = {};
     guard.coordinator->request_stop();
     CHECK(guard.coordinator->wait_until_exited(5000));
@@ -2395,6 +2469,44 @@ void test_start_failure_cleanup(const std::string& dll_argument) {
     CHECK(handles_after <= handles_before + 2);
 }
 
+void test_timeline_query_port_pin_destruction_order() {
+    HMODULE version_module = LoadLibraryW(L"version.dll");
+    CHECK(version_module != nullptr);
+    if (version_module == nullptr) {
+        return;
+    }
+
+    struct ModuleLifetimeProbe {
+        std::atomic<bool>* destroyed_before_unload = nullptr;
+
+        ~ModuleLifetimeProbe() noexcept {
+            destroyed_before_unload->store(
+                GetModuleHandleW(L"version.dll") != nullptr,
+                std::memory_order_release);
+        }
+    };
+
+    std::atomic<bool> callback_destroyed_with_module_loaded{false};
+    {
+        leonidaradio::timeline::TimelineQueryPort port;
+        port.module_pin =
+            leonidaradio::hud::detail::PortModulePin(version_module);
+        auto probe = std::make_shared<ModuleLifetimeProbe>();
+        probe->destroyed_before_unload =
+            &callback_destroyed_with_module_loaded;
+        port.query_at_seconds =
+            [probe = std::move(probe)](
+                const std::string&, double) {
+                (void)probe;
+                return leonidaradio::resources::QueryResult{};
+            };
+    }
+
+    CHECK(callback_destroyed_with_module_loaded.load(
+        std::memory_order_acquire));
+    CHECK(GetModuleHandleW(L"version.dll") == nullptr);
+}
+
 }  // namespace
 
 // 生产首选 locale 必须来自实际已存设置或系统 locale，
@@ -2417,14 +2529,65 @@ void test_preferred_locale_selection() {
     CHECK(preferred_locale_from_locale_name(L"zh-Hant-MO") == "zh-Hant");
     CHECK(preferred_locale_from_locale_name(L"ko-KR") == "ko");
     CHECK(preferred_locale_from_locale_name(L"ru-RU") == "ru");
-    CHECK(preferred_locale_from_locale_name(L"en-US").empty());
+    CHECK(preferred_locale_from_locale_name(L"ja-JP") == "ja");
+    CHECK(preferred_locale_from_locale_name(L"es-419") == "es-419");
+    CHECK(preferred_locale_from_locale_name(L"en-US") == "en");
+    CHECK(preferred_locale_from_locale_name(L"zz-ZZ") == "zz");
     CHECK(preferred_locale_from_locale_name(L"").empty());
 
-    // 系统 locale 取不到或不在官方目录内时不得编造 locale。
+    // 系统 locale 取不到时不得编造 locale；具体包选择由公开资源快照决定。
     const std::string system_locale = preferred_locale_from_system();
-    CHECK(system_locale.empty() || system_locale == "zh-Hans" ||
-        system_locale == "zh-Hant" || system_locale == "ko" ||
-        system_locale == "ru");
+    CHECK(system_locale.empty() ||
+          std::all_of(
+              system_locale.begin(), system_locale.end(),
+              [](char character) {
+                  return (character >= 'a' && character <= 'z') ||
+                         (character >= 'A' && character <= 'Z') ||
+                         (character >= '0' && character <= '9') ||
+                         character == '-';
+              }));
+
+    leonidaradio::settings::ResourceSnapshot resources;
+    resources.availability =
+        leonidaradio::settings::ResourceServiceAvailability::ready;
+    resources.selected_locale = "es-419";
+    resources.preferred_locale =
+        preferred_locale_from_locale_name(L"ja-JP");
+    resources.packs.push_back(
+        {"ja", "1.4.2", L"pack-ja", 0, L"", L"", false, false, true});
+    resources.packs.push_back(
+        {"es-419", "1.4.2", L"pack-es", 0, L"", L"", false, false, true});
+    resources.packs.push_back(
+        {"en", "1.4.2", L"pack-en", 0, L"", L"", false, false, true});
+
+    using leonidaradio::runtime::auto_global_caption_locale;
+    using leonidaradio::runtime::effective_caption_locale;
+    CHECK(resources.preferred_locale == "ja");
+    CHECK(auto_global_caption_locale(
+              resources, resources.preferred_locale) == "ja");
+    CHECK(auto_global_caption_locale(resources, "ja-JP") == "ja");
+    CHECK(auto_global_caption_locale(resources, "es-419") == "es-419");
+    resources.preferred_locale =
+        preferred_locale_from_locale_name(L"zz-ZZ");
+    CHECK(resources.preferred_locale == "zz");
+    CHECK(auto_global_caption_locale(
+              resources, resources.preferred_locale) == "en");
+    leonidaradio::settings::SettingsState state =
+        leonidaradio::settings::default_settings();
+    CHECK(effective_caption_locale(
+              state,
+              leonidaradio::timeline::TimelineCaptionChannel::bottom_caption,
+              resources, "ja") == "ja");
+
+    resources.packs.erase(
+        std::remove_if(
+            resources.packs.begin(), resources.packs.end(),
+            [](const leonidaradio::settings::ResourcePackSnapshot& pack) {
+                return pack.locale == "en";
+            }),
+        resources.packs.end());
+    CHECK(auto_global_caption_locale(
+              resources, resources.preferred_locale).empty());
 }
 
 // 引导可见性按确认后的 missing/failed 与可用选择判断，不能用 packs.empty
@@ -2557,6 +2720,8 @@ int main(int argc, char** argv) {
             test_locale_caption_query_switch();
         } else if (scenario == "start-failure-cleanup") {
             test_start_failure_cleanup(dll_argument);
+        } else if (scenario == "timeline-query-port-pin-order") {
+            test_timeline_query_port_pin_destruction_order();
         } else if (scenario == "preferred-locale") {
             test_preferred_locale_selection();
         } else if (scenario == "resource-guidance-semantics") {
