@@ -1844,40 +1844,6 @@ std::wstring pick_resource_path(
             language);
 }
 
-// 恢复本页：字幕页只重置本页显示字段，语言页的全局与四路语言保持不变。
-// 核心按页重置目前仍会清空语言字段，这里在重置后按页面边界还原，
-// 核心自身修好这段范围后该还原不会触发。
-void reset_current_page(SettingsControl& control, SettingsPage page) {
-    SettingsState before;
-    {
-        std::lock_guard lock(control.mutex);
-        before = control.state_snapshot;
-    }
-    reset_page_state(control, page);
-    if (page != SettingsPage::captions) {
-        return;
-    }
-    bool language_changed = false;
-    {
-        std::lock_guard lock(control.mutex);
-        const SettingsState& after = control.state_snapshot;
-        language_changed =
-            after.subtitle_language_manual != before.subtitle_language_manual ||
-            after.subtitle_language != before.subtitle_language ||
-            after.channel_languages != before.channel_languages;
-    }
-    if (!language_changed) {
-        return;
-    }
-    apply_mutation(control,
-        [before](SettingsState& state) {
-            state.subtitle_language_manual = before.subtitle_language_manual;
-            state.subtitle_language = before.subtitle_language;
-            state.channel_languages = before.channel_languages;
-        },
-        SettingsPage::captions, std::nullopt, true);
-}
-
 void on_press(SettingsControl& control, LONG x, LONG y) {
     SettingsDiagnostics d;
     {
@@ -1900,7 +1866,7 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         return;
     }
     if (hit(d.reset_page_rect, x, y)) {
-        reset_current_page(control, d.page);
+        reset_page_state(control, d.page);
         return;
     }
     if (d.page == SettingsPage::appearance) {

@@ -2155,6 +2155,20 @@ void test_channel_language_inheritance_persistence_and_restart() {
                 static_cast<std::size_t>(channel)].empty());
         }
     }
+    // 恢复本页按页面隔离：字幕页恢复只重置本页显示字段，
+    // 不得清空语言页的全局与四路语言（状态与磁盘都不变）。
+    CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
+    CHECK(controller->reset_page(SettingsPage::captions));
+    const SettingsState after_captions_reset = controller->state();
+    CHECK(after_captions_reset.bilingual_order ==
+          BilingualOrder::translation_first);
+    CHECK(after_captions_reset.subtitle_language_manual);
+    CHECK(after_captions_reset.subtitle_language == "zh-Hans");
+    CHECK(after_captions_reset.channel_languages[
+              static_cast<std::size_t>(CaptionChannel::lyrics)] == "ru");
+    const std::string saved_after_reset = read_utf8(path);
+    CHECK(saved_after_reset.find("zh-Hans") != std::string::npos);
+    CHECK(saved_after_reset.find("ru") != std::string::npos);
     controller->request_stop();
     CHECK(controller->wait_until_exited(3000));
     pump_messages(60);
@@ -2165,7 +2179,8 @@ void test_channel_language_inheritance_persistence_and_restart() {
         return;
     }
     const SettingsState restored = restarted->state();
-    CHECK(same_state_values(restored, updated));
+    // 重启后应与字幕页恢复后的状态一致：语言偏好仍在，显示字段已复位。
+    CHECK(same_state_values(restored, after_captions_reset));
     CHECK(restored.ui_language == UiLanguage::english);
     CHECK(restored.subtitle_language == "zh-Hans");
     CHECK(restored.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)] ==

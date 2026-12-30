@@ -865,9 +865,7 @@ bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept 
             state.ui_language = redetect_ui_language(control);
             state.ui_language_manual = false;
         } else if (page == SettingsPage::captions) {
-            state.subtitle_language_manual = defaults.subtitle_language_manual;
-            state.subtitle_language = defaults.subtitle_language;
-            state.channel_languages = defaults.channel_languages;
+            // 字幕页只重置本页显示字段：全局与四路语言属于语言页，不在此清空。
             state.lyrics_mode = defaults.lyrics_mode;
             state.bottom_caption_mode = defaults.bottom_caption_mode;
             state.bilingual_order = defaults.bilingual_order;
