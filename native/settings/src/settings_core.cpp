@@ -867,6 +867,7 @@ bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept 
         } else if (page == SettingsPage::captions) {
             // 字幕页只重置本页显示字段：全局与四路语言属于语言页，不在此清空。
             state.lyrics_mode = defaults.lyrics_mode;
+            state.lyrics_mode_explicit = defaults.lyrics_mode_explicit;
             state.bottom_caption_mode = defaults.bottom_caption_mode;
             state.bilingual_order = defaults.bilingual_order;
             state.missing_translation_policy = defaults.missing_translation_policy;

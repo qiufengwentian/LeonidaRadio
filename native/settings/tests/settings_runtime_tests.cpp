@@ -2196,16 +2196,28 @@ void test_channel_language_inheritance_persistence_and_restart() {
     }
     // 恢复本页按页面隔离：字幕页恢复只重置本页显示字段，
     // 不得清空语言页的全局与四路语言（状态与磁盘都不变）。
+    // 手设歌词显示模式会置 explicit；恢复本页必须连同该标志回到默认，
+    // 否则英语歌词仍按双语显示，而不是默认原文。
+    CHECK(controller->set_lyrics_mode(CaptionMode::bilingual));
+    CHECK(controller->state().lyrics_mode_explicit);
     CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
     CHECK(controller->reset_page(SettingsPage::captions));
     const SettingsState after_captions_reset = controller->state();
+    CHECK(after_captions_reset.lyrics_mode == CaptionMode::bilingual);
+    CHECK(!after_captions_reset.lyrics_mode_explicit);
     CHECK(after_captions_reset.bilingual_order ==
           BilingualOrder::translation_first);
+    CHECK(after_captions_reset.bottom_caption_mode == CaptionMode::translation);
+    CHECK(after_captions_reset.police_caption_mode == CaptionMode::translation);
+    CHECK(after_captions_reset.missing_translation_policy ==
+          MissingTranslationPolicy::fallback_original);
     CHECK(after_captions_reset.subtitle_language_manual);
     CHECK(after_captions_reset.subtitle_language == "en");
     CHECK(after_captions_reset.channel_languages[
               static_cast<std::size_t>(CaptionChannel::lyrics)] == "en");
     const std::string saved_after_reset = read_utf8(path);
+    CHECK(saved_after_reset.find("\"lyrics_mode_explicit\": false") !=
+          std::string::npos);
     CHECK(saved_after_reset.find("\"subtitle_language\": \"en\"") !=
           std::string::npos);
     CHECK(saved_after_reset.find("\"lyrics\": \"en\"") != std::string::npos);
@@ -2221,6 +2233,7 @@ void test_channel_language_inheritance_persistence_and_restart() {
     const SettingsState restored = restarted->state();
     // 重启后应与字幕页恢复后的状态一致：语言偏好仍在，显示字段已复位。
     CHECK(same_state_values(restored, after_captions_reset));
+    CHECK(!restored.lyrics_mode_explicit);
     CHECK(restored.ui_language == UiLanguage::english);
     CHECK(restored.subtitle_language_manual);
     CHECK(restored.subtitle_language == "en");
