@@ -61,12 +61,14 @@ void test_fetch_scenarios() {
         return result;
     };
     auto response = fetch_github_latest_release(stop, controlled);
+    CHECK(response.transport_ok);
     CHECK(response.latest_tag == "v0.2.0");
     CHECK(response.releases_url.find(L"LeonidaRadio-0.2.0-windows-x64.zip") !=
           std::wstring::npos);
 
     body = kSameReleaseJson;
     response = fetch_github_latest_release(stop, controlled);
+    CHECK(response.transport_ok);
     CHECK(response.latest_tag == "v0.1.0");
 
     body = "not json";

@@ -247,6 +247,8 @@ settings::SettingsOptions::PluginUpdateResponse fetch_github_latest_release(
         return response;
     }
     response.latest_tag = release.tag_name;
+    // 200 + 合法 release JSON 是一次成功查询，必须让上层区分“无新版”与离线/无效响应。
+    response.transport_ok = true;
     const std::string& target =
         release.zip_download_url.empty() ? release.html_url
                                          : release.zip_download_url;
