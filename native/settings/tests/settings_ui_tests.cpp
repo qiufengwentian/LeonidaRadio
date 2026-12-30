@@ -1849,6 +1849,8 @@ struct ExpectedResourceUiText {
     std::wstring_view download_url_label;
     std::wstring_view download_opened;
     std::wstring_view download_failed;
+    std::wstring_view plugin_download_opened;
+    std::wstring_view plugin_download_failed;
     std::wstring_view download_progress;
     std::wstring_view download_stage_index;
     std::wstring_view download_stage_install;
@@ -2329,7 +2331,7 @@ void test_plugin_update_download_open_failure_and_retry_visible() {
         CHECK(click_resource_point(*controller, window,
             (plugin_rect.left + plugin_rect.right) / 2,
             (plugin_rect.top + plugin_rect.bottom) / 2));
-        const std::wstring expected_failure(text.download_failed);
+        const std::wstring expected_failure(text.plugin_download_failed);
         CHECK(wait_until(2500, [&]() {
             return controller->diagnostics().visible_ui_text.find(expected_failure) !=
                 std::wstring::npos;
@@ -2347,7 +2349,7 @@ void test_plugin_update_download_open_failure_and_retry_visible() {
         CHECK(wait_until(2500, [&]() {
             const auto diag = controller->diagnostics();
             return diag.visible_ui_text.find(expected_failure) == std::wstring::npos &&
-                diag.visible_ui_text.find(text.download_opened) !=
+                diag.visible_ui_text.find(text.plugin_download_opened) !=
                     std::wstring::npos;
         }));
         expected_open_attempts += 1;
@@ -2893,6 +2895,8 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下载地址",
         .download_opened = L"已打开下载页面。",
         .download_failed = L"无法打开下载页面，请手动访问下方地址。",
+        .plugin_download_opened = L"已打开插件发行页。",
+        .plugin_download_failed = L"无法打开插件发行页，请点击重试。",
         .startup_update_check_label = L"启动时检查插件与语言包更新",
     };
     const ExpectedResourceUiText traditional{
@@ -2919,6 +2923,8 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下載網址",
         .download_opened = L"已開啟下載頁面。",
         .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
+        .plugin_download_opened = L"已開啟外掛發行頁。",
+        .plugin_download_failed = L"無法開啟外掛發行頁，請點擊重試。",
         .startup_update_check_label = L"啟動時檢查外掛與語言包更新",
     };
     const ExpectedResourceUiText english{
@@ -2956,6 +2962,8 @@ void test_resource_page_ui_language_texts() {
         .download_opened = L"Opened the download page.",
         .download_failed =
             L"Could not open the download page. Open the address below manually.",
+        .plugin_download_opened = L"Opened the plugin release page.",
+        .plugin_download_failed = L"Could not open the plugin release page. Click to retry.",
         .startup_update_check_label = L"Check for plugin and language pack updates at startup",
     };
 
@@ -3060,6 +3068,18 @@ void test_resource_page_ui_language_texts() {
             expected.download_failed,
             name,
             "download_failed",
+            __LINE__);
+        check_resource_ui_text(
+            actual.plugin_download_opened,
+            expected.plugin_download_opened,
+            name,
+            "plugin_download_opened",
+            __LINE__);
+        check_resource_ui_text(
+            actual.plugin_download_failed,
+            expected.plugin_download_failed,
+            name,
+            "plugin_download_failed",
             __LINE__);
         check_resource_ui_text(
             actual.startup_update_check_label,

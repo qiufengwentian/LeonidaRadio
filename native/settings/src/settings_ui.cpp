@@ -1586,12 +1586,20 @@ void paint_window(HWND window) noexcept {
                         SettingsDiagnostics::PluginUpdateState::update_available
                     ? 0xFF8CE5E8u
                     : 0xFFD9E5EBu);
-            if (!d.plugin_update_status.empty()) {
+            if (d.plugin_update_download_open_failed ||
+                d.plugin_update_download_opened) {
+                const std::wstring_view feedback =
+                    d.plugin_update_download_open_failed
+                    ? text.plugin_download_failed
+                    : text.plugin_download_opened;
                 draw_ui_text(ui, *resources.ui_layouts,
-                    fit_text(*resources.ui_layouts, d.plugin_update_status,
-                        11.0, kContentWidth).c_str(),
-                    11.0, kContentX, kPanelY + 150.0,
-                    d.plugin_update_status_error ? 0xFFFF9B8Eu : 0xFF93C8C0u);
+                    fit_text(*resources.ui_layouts, std::wstring(feedback),
+                        9.5, kContentWidth - 24.0).c_str(),
+                    9.5, plugin_rect.left + 12.0, plugin_rect.bottom - 5.0,
+                    d.plugin_update_download_open_failed
+                        ? 0xFFFF9B8Eu
+                        : 0xFF93C8C0u,
+                    1.0);
             }
             for (std::size_t index = 0; index < 4; ++index) {
                 const bool available = resource_actions_available(resource_data);
@@ -2078,10 +2086,8 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                     ? control.options.open_url(d.plugin_update.download_url)
                     : false;
                 std::lock_guard lock(control.mutex);
-                control.plugin_update_status = opened
-                    ? std::wstring(resource_ui_text(d.state.ui_language).download_opened)
-                    : std::wstring(resource_ui_text(d.state.ui_language).download_failed);
-                control.plugin_update_status_error = !opened;
+                control.plugin_update_download_open_failed = !opened;
+                control.plugin_update_download_opened = opened;
                 publish_locked(control);
                 const HWND window = control.window.load(std::memory_order_acquire);
                 if (window != nullptr) InvalidateRect(window, nullptr, FALSE);
@@ -2089,8 +2095,8 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
             }
             {
                 std::lock_guard lock(control.mutex);
-                control.plugin_update_status.clear();
-                control.plugin_update_status_error = false;
+                control.plugin_update_download_open_failed = false;
+                control.plugin_update_download_opened = false;
                 publish_locked(control);
             }
             (void)try_check_plugin_update(control);

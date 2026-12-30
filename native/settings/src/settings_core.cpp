@@ -333,8 +333,10 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.resource_guidance_status = control.resource_guidance_status;
     diag.resource_guidance_status_error =
         control.resource_guidance_status_error;
-    diag.plugin_update_status = control.plugin_update_status;
-    diag.plugin_update_status_error = control.plugin_update_status_error;
+    diag.plugin_update_download_open_failed =
+        control.plugin_update_download_open_failed;
+    diag.plugin_update_download_opened =
+        control.plugin_update_download_opened;
     if (control.shutting_down) {
         post_stop_message_locked(control);
     }

@@ -58,8 +58,8 @@ struct SettingsControl : std::enable_shared_from_this<SettingsControl> {
     bool resource_guidance_deferred = false;
     std::wstring resource_guidance_status;
     bool resource_guidance_status_error = false;
-    std::wstring plugin_update_status;
-    bool plugin_update_status_error = false;
+    bool plugin_update_download_open_failed = false;
+    bool plugin_update_download_opened = false;
 
     SettingsOptions options;
     std::unique_ptr<leonidaradio::hud::MapleFont> font;
