@@ -177,6 +177,8 @@ struct SettingsDiagnostics {
     bool resource_guidance_deferred = false;
     std::wstring resource_guidance_status;
     bool resource_guidance_status_error = false;
+    std::wstring plugin_update_status;
+    bool plugin_update_status_error = false;
     // 资源页绘制观测：全部来自生产绘制路径，不是引导布尔的再推导。
     // paint_count 是资源页实际绘制次数；guidance_paint_count 是引导卡片可见时的绘制次数；
     // rows_drawn 是最近一次资源页绘制画出的语言包行数；

@@ -333,6 +333,8 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.resource_guidance_status = control.resource_guidance_status;
     diag.resource_guidance_status_error =
         control.resource_guidance_status_error;
+    diag.plugin_update_status = control.plugin_update_status;
+    diag.plugin_update_status_error = control.plugin_update_status_error;
     if (control.shutting_down) {
         post_stop_message_locked(control);
     }
@@ -689,7 +691,6 @@ bool try_request_resource(
     }
     bool update = false;
     bool accepted = false;
-    hud::detail::PortModulePin module_pin;
     {
         std::lock_guard lock(control.mutex);
         if (!control.options.resource_port.submit ||

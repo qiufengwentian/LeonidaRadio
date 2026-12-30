@@ -2243,6 +2243,125 @@ void test_resource_list_rows_drawn_without_guidance() {
     pump_messages(60);
 }
 
+// 正常资源页（无引导卡片）点击新版 ZIP 后，打开失败必须在生产绘制中可见，
+// 再次点击同一按钮重试成功后清除该失败反馈。
+void test_plugin_update_download_open_failure_and_retry_visible() {
+    std::mutex service_mutex;
+    std::vector<std::wstring> opened_urls;
+    ResourceSnapshot snapshot;
+    snapshot.availability = ResourceServiceAvailability::ready;
+    snapshot.discovery_completed = true;
+    snapshot.discovery.stage = ResourceDiscoveryStage::completed;
+    snapshot.selected_locale = "zh-Hans";
+    snapshot.packs.push_back(ResourcePackSnapshot{
+        .locale = "zh-Hans",
+        .version = "1",
+        .path = L"P0",
+        .size_bytes = 1048576,
+        .updated_at = L"2026-12-29 00:00",
+        .coverage = L"90%",
+        .external_readonly = false,
+        .selected = true,
+    });
+    SettingsOptions options;
+    options.config_path = test_config(L"ui-plugin-update-download-open");
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.plugin_version = "0.1.0";
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene&) { return true; };
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = [&]() {
+        std::lock_guard lock(service_mutex);
+        return snapshot;
+    };
+    options.fetch_plugin_release = [](const std::atomic<bool>&) {
+        SettingsOptions::PluginUpdateResponse response;
+        response.transport_ok = true;
+        response.latest_tag = "v0.2.0";
+        response.releases_url =
+            L"https://github.com/qiufengwentian/LeonidaRadio/releases/download/v0.2.0/LeonidaRadio-0.2.0-windows-x64.zip";
+        return response;
+    };
+    std::atomic<bool> open_should_succeed{false};
+    options.open_url = [&](const std::wstring& url) {
+        std::lock_guard lock(service_mutex);
+        opened_urls.push_back(url);
+        return open_should_succeed.load(std::memory_order_acquire);
+    };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(controller->select_page(SettingsPage::resources));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::resources, 3000, [&]() {
+            const auto diag = controller->diagnostics();
+            return !diag.resource_guidance_visible &&
+                diag.resource_list_rows_drawn == 1 &&
+                diag.resource_page_paint_count >= 1;
+        }));
+    CHECK(controller->check_plugin_update());
+    CHECK(wait_until(2000, [&]() {
+        return controller->diagnostics().plugin_update.state ==
+            SettingsDiagnostics::PluginUpdateState::update_available;
+    }));
+    const RECT plugin_rect = controller->diagnostics().plugin_update_rect;
+    CHECK(plugin_rect.right > plugin_rect.left && plugin_rect.bottom > plugin_rect.top);
+
+    std::size_t expected_open_attempts = 0;
+    for (const UiLanguage language : {UiLanguage::simplify_chinese,
+             UiLanguage::traditional_chinese, UiLanguage::english}) {
+        const auto text = leonidaradio::settings::detail::resource_ui_text(language);
+        CHECK(controller->set_ui_language(language));
+        CHECK(wait_until(2500, [&]() {
+            return controller->diagnostics().visible_ui_text.find(
+                text.startup_update_check_label) != std::wstring::npos;
+        }));
+
+        open_should_succeed.store(false, std::memory_order_release);
+        CHECK(click_resource_point(*controller, window,
+            (plugin_rect.left + plugin_rect.right) / 2,
+            (plugin_rect.top + plugin_rect.bottom) / 2));
+        const std::wstring expected_failure(text.download_failed);
+        CHECK(wait_until(2500, [&]() {
+            return controller->diagnostics().visible_ui_text.find(expected_failure) !=
+                std::wstring::npos;
+        }));
+        expected_open_attempts += 1;
+        {
+            std::lock_guard lock(service_mutex);
+            CHECK(opened_urls.size() == expected_open_attempts);
+        }
+
+        open_should_succeed.store(true, std::memory_order_release);
+        CHECK(click_resource_point(*controller, window,
+            (plugin_rect.left + plugin_rect.right) / 2,
+            (plugin_rect.top + plugin_rect.bottom) / 2));
+        CHECK(wait_until(2500, [&]() {
+            const auto diag = controller->diagnostics();
+            return diag.visible_ui_text.find(expected_failure) == std::wstring::npos &&
+                diag.visible_ui_text.find(text.download_opened) !=
+                    std::wstring::npos;
+        }));
+        expected_open_attempts += 1;
+        {
+            std::lock_guard lock(service_mutex);
+            CHECK(opened_urls.size() == expected_open_attempts);
+        }
+    }
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 // 下载失败必须可见：失败原因来自资源服务快照（受控源失败），
 // 引导卡片必须显示原因，同一入口可以重试。
 void test_resource_guidance_download_failure_is_visible() {
@@ -2774,7 +2893,7 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下载地址",
         .download_opened = L"已打开下载页面。",
         .download_failed = L"无法打开下载页面，请手动访问下方地址。",
-        .startup_update_check_label = L"启动时检查语言包更新",
+        .startup_update_check_label = L"启动时检查插件与语言包更新",
     };
     const ExpectedResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
@@ -2800,7 +2919,7 @@ void test_resource_page_ui_language_texts() {
         .download_url_label = L"下載網址",
         .download_opened = L"已開啟下載頁面。",
         .download_failed = L"無法開啟下載頁面，請手動造訪下方網址。",
-        .startup_update_check_label = L"啟動時檢查語言包更新",
+        .startup_update_check_label = L"啟動時檢查外掛與語言包更新",
     };
     const ExpectedResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
@@ -2837,7 +2956,7 @@ void test_resource_page_ui_language_texts() {
         .download_opened = L"Opened the download page.",
         .download_failed =
             L"Could not open the download page. Open the address below manually.",
-        .startup_update_check_label = L"Check for language pack updates at startup",
+        .startup_update_check_label = L"Check for plugin and language pack updates at startup",
     };
 
     const auto check_language = [&](UiLanguage language,
@@ -3421,6 +3540,7 @@ int main() {
         {"resource_guidance_online_selection", test_resource_guidance_online_selection_reaches_release_packs},
         {"resource_guidance_card_replaces_list", test_resource_guidance_card_replaces_resource_list},
         {"resource_rows_drawn_without_guidance", test_resource_list_rows_drawn_without_guidance},
+        {"plugin_update_download_open_failure", test_plugin_update_download_open_failure_and_retry_visible},
         {"resource_page_ui_language", test_resource_page_ui_language_texts},
         {"channel_language_ui_controls", test_channel_language_ui_controls},
         {"global_language_english_fallback", test_global_language_effective_value_falls_back_to_english},

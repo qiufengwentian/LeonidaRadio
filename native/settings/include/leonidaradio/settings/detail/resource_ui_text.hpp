@@ -284,7 +284,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_available = L"可下载",
         .release_row_fetch_title = L"在线发行索引",
         .release_row_fetch_meta = L"获取官方发行索引与可下载完整包",
-        .startup_update_check_label = L"启动时检查语言包更新",
+        .startup_update_check_label = L"启动时检查插件与语言包更新",
     };
     constexpr ResourceUiText traditional{
         .actions = {L"選擇目錄", L"匯入 ZIP", L"選擇包", L"解除外部關聯"},
@@ -322,7 +322,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_available = L"可下載",
         .release_row_fetch_title = L"線上發行索引",
         .release_row_fetch_meta = L"取得官方發行索引與可下載完整包",
-        .startup_update_check_label = L"啟動時檢查語言包更新",
+        .startup_update_check_label = L"啟動時檢查外掛與語言包更新",
     };
     constexpr ResourceUiText english{
         .actions = {L"Select folder", L"Import ZIP", L"Select pack", L"Unlink external"},
@@ -371,7 +371,7 @@ constexpr std::size_t kInvalidPathPrefixCount = 3;
         .release_row_fetch_title = L"Online release index",
         .release_row_fetch_meta =
             L"Fetch the official release index and downloadable packs",
-        .startup_update_check_label = L"Check for language pack updates at startup",
+        .startup_update_check_label = L"Check for plugin and language pack updates at startup",
     };
     if (language == UiLanguage::english) {
         return english;
