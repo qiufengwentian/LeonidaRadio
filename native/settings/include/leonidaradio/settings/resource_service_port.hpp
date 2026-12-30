@@ -30,6 +30,9 @@ struct ResourcePackSnapshot {
     std::wstring coverage;
     bool external_readonly = false;
     bool selected = false;
+    // 当前可作为字幕语言选项的已安装语言包；失联占位为 false。
+    // 缺省 true 兼容未设置该标志的人工构造快照。
+    bool selectable = true;
 };
 
 enum class ResourceDiscoveryStage : std::uint8_t {

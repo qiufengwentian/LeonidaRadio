@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -214,6 +215,24 @@ constexpr double kCaptionsCardBottom =
     kCaptionsRowTop + 4.0 * kCaptionsRowPitch + kCaptionsRowHeight +
     kCaptionsCardBottomMargin;
 constexpr double kCaptionsPreviewTop = kCaptionsCardBottom + kCaptionsPreviewGap;
+// 字幕语言页沿用字幕页的卡片、行距与字号：只换内容，不改已确认的视觉节奏。
+constexpr double kLanguagesCardTop = kCaptionsCardTop;
+constexpr double kLanguagesCardBottom = kCaptionsCardBottom;
+constexpr double kLanguagesRowTop = kCaptionsRowTop;
+constexpr double kLanguagesRowPitch = kCaptionsRowPitch;
+constexpr double kLanguagesRowHeight = kCaptionsRowHeight;
+// 语言取值较长，选项卡比字幕页更宽，标签仍留在左侧同一列。
+constexpr double kLanguagesRowLeftInset = 210.0;
+// 导航顺序与页面枚举解耦：枚举值保持稳定，导航列按显示顺序排布。
+constexpr std::array<SettingsPage, 7> kNavPages{{
+    SettingsPage::appearance,
+    SettingsPage::captions,
+    SettingsPage::languages,
+    SettingsPage::lyric_settings,
+    SettingsPage::tactical,
+    SettingsPage::resources,
+    SettingsPage::diagnostics,
+}};
 
 struct ResourceListWindow {
     std::size_t first_row = 0;
@@ -255,12 +274,15 @@ const wchar_t* nav_label(UiLanguage language, SettingsPage page) noexcept {
     if (page == SettingsPage::resources) {
         return resource_ui_text(language).resources_nav.data();
     }
-    static constexpr const wchar_t* simplified[6] = {
-        L"外观与字体", L"字幕与行人", L"歌词设置", L"战术板", L"资源管理", L"运行诊断"};
-    static constexpr const wchar_t* traditional[6] = {
-        L"外觀與字體", L"字幕與行人", L"歌詞設定", L"戰術板", L"資源管理", L"執行診斷"};
-    static constexpr const wchar_t* english[6] = {
-        L"Appearance", L"Captions & NPCs", L"Lyrics", L"Tactical board", L"Resources", L"Diagnostics"};
+    static constexpr const wchar_t* simplified[7] = {
+        L"外观与字体", L"字幕与行人", L"歌词设置", L"战术板", L"资源管理", L"运行诊断",
+        L"字幕语言"};
+    static constexpr const wchar_t* traditional[7] = {
+        L"外觀與字體", L"字幕與行人", L"歌詞設定", L"戰術板", L"資源管理", L"執行診斷",
+        L"字幕語言"};
+    static constexpr const wchar_t* english[7] = {
+        L"Appearance", L"Captions & NPCs", L"Lyrics", L"Tactical board", L"Resources",
+        L"Diagnostics", L"Subtitle languages"};
     if (language == UiLanguage::english) {
         return english[static_cast<std::size_t>(page)];
     }
@@ -274,27 +296,30 @@ const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept
     if (page == SettingsPage::resources) {
         return resource_ui_text(language).resources_description.data();
     }
-    static constexpr const wchar_t* simplified[6] = {
+    static constexpr const wchar_t* simplified[7] = {
         L"调整界面与文字，效果即时同步至画面。",
         L"分别设置歌词、底部字幕和行人对话的呈现方式。",
         L"调整右侧歌词高亮与进度显示，即时同步至画面。",
         L"调整画面中的警频战术板与材质。",
         L"查看已安装语言包，选择目录或导入离线 ZIP。",
-        L"运行诊断由后续设置票接入。"};
-    static constexpr const wchar_t* traditional[6] = {
+        L"运行诊断由后续设置票接入。",
+        L"设置全局字幕语言与四路通道语言，未覆盖的通道继承全局。"};
+    static constexpr const wchar_t* traditional[7] = {
         L"調整介面與文字，效果即時同步至畫面。",
         L"分別設定歌詞、底部字幕和行人對話的呈現方式。",
         L"調整右側歌詞高亮與進度顯示，即時同步至畫面。",
         L"調整畫面中的警頻戰術板與材質。",
         L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
-        L"執行診斷由後續設定票接入。"};
-    static constexpr const wchar_t* english[6] = {
+        L"執行診斷由後續設定票接入。",
+        L"設定全域字幕語言與四路通道語言，未覆蓋的通道繼承全域。"};
+    static constexpr const wchar_t* english[7] = {
         L"Tune the interface and typography. Changes appear live.",
         L"Choose how lyrics and bottom captions appear.",
         L"Adjust lyric highlights and progress display live.",
         L"Adjust the police dispatch board and its material.",
         L"Inspect installed language packs, choose a directory, or import an offline ZIP.",
-        L"Runtime diagnostics are provided by their own settings ticket."};
+        L"Runtime diagnostics are provided by their own settings ticket.",
+        L"Set the global subtitle language and each channel language. Channels without an override inherit the global one."};
     if (language == UiLanguage::english) {
         return english[static_cast<std::size_t>(page)];
     }
@@ -375,6 +400,176 @@ std::wstring to_wide(const std::string& text) {
     (void)MultiByteToWideChar(
         CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), needed);
     return result;
+}
+
+std::vector<std::string> installed_subtitle_locales(
+    const ResourceSnapshot& resources) {
+    std::vector<std::string> locales;
+    for (const auto& pack : resources.packs) {
+        if (pack.locale.empty()) {
+            continue;
+        }
+        if (std::find(locales.begin(), locales.end(), pack.locale) ==
+            locales.end()) {
+            locales.push_back(pack.locale);
+        }
+    }
+    std::sort(locales.begin(), locales.end());
+    return locales;
+}
+
+bool locale_installed(
+    const std::vector<std::string>& installed,
+    const std::string& locale) {
+    return !locale.empty() &&
+        std::find(installed.begin(), installed.end(), locale) != installed.end();
+}
+
+// 全局字幕语言的实际取值：手动时取保存的 locale；自动时取系统首选且已安装的语言。
+std::string effective_global_locale(
+    const SettingsState& state,
+    const std::string& system_preferred,
+    const std::vector<std::string>& installed) {
+    if (state.subtitle_language_manual) {
+        return state.subtitle_language;
+    }
+    return locale_installed(installed, system_preferred)
+        ? system_preferred
+        : std::string{};
+}
+
+struct LanguagePageText {
+    std::wstring global_label;
+    std::wstring channel_labels[4];
+    std::wstring auto_label;
+    std::wstring inherit_label;
+    std::wstring none_label;
+    std::wstring installed_prefix;
+    std::wstring no_pack_label;
+    std::wstring cycle_hint;
+};
+
+LanguagePageText language_page_text(UiLanguage language) {
+    if (language == UiLanguage::english) {
+        return LanguagePageText{
+            .global_label = L"Global subtitle language",
+            .channel_labels = {
+                L"Radio captions language",
+                L"Lyrics language",
+                L"Pedestrian dialogue language",
+                L"Police captions language"},
+            .auto_label = L"Auto",
+            .inherit_label = L"Inherit global",
+            .none_label = L"None",
+            .installed_prefix = L"Installed subtitle languages:",
+            .no_pack_label =
+                L"No subtitle language pack is installed. Install one on the Resources page.",
+            .cycle_hint =
+                L"Click a chip on the right to cycle through auto and installed languages."};
+    }
+    if (language == UiLanguage::traditional_chinese) {
+        return LanguagePageText{
+            .global_label = L"全域字幕語言",
+            .channel_labels = {
+                L"汽車電台語言",
+                L"歌詞語言",
+                L"行人對白語言",
+                L"警頻語言"},
+            .auto_label = L"自動",
+            .inherit_label = L"繼承全域",
+            .none_label = L"無",
+            .installed_prefix = L"已安裝字幕語言：",
+            .no_pack_label = L"尚未安裝字幕語言包，請先在資源管理頁安裝。",
+            .cycle_hint = L"點擊右側選項卡可循環切換：自動與已安裝語言。"};
+    }
+    return LanguagePageText{
+        .global_label = L"全局字幕语言",
+        .channel_labels = {
+            L"汽车电台语言",
+            L"歌词语言",
+            L"行人对白语言",
+            L"警频语言"},
+        .auto_label = L"自动",
+        .inherit_label = L"继承全局",
+        .none_label = L"无",
+        .installed_prefix = L"已安装字幕语言：",
+        .no_pack_label = L"尚未安装字幕语言包，请先在资源管理页安装。",
+        .cycle_hint = L"点击右侧选项卡可循环切换：自动与已安装语言。"};
+}
+
+std::wstring global_language_value(
+    const LanguagePageText& text,
+    const SettingsState& state,
+    const std::string& system_preferred,
+    const std::vector<std::string>& installed) {
+    if (state.subtitle_language_manual) {
+        return state.subtitle_language.empty()
+            ? text.none_label
+            : to_wide(state.subtitle_language);
+    }
+    const std::string effective =
+        locale_installed(installed, system_preferred) ? system_preferred : std::string{};
+    return effective.empty()
+        ? text.auto_label
+        : text.auto_label + L" (" + to_wide(effective) + L")";
+}
+
+std::wstring channel_language_value(
+    const LanguagePageText& text,
+    const SettingsState& state,
+    std::size_t channel_index,
+    const std::string& system_preferred,
+    const std::vector<std::string>& installed) {
+    const std::string& override_locale = state.channel_languages[channel_index];
+    if (!override_locale.empty()) {
+        return to_wide(override_locale);
+    }
+    const std::string global =
+        effective_global_locale(state, system_preferred, installed);
+    return global.empty()
+        ? text.inherit_label
+        : text.inherit_label + L" (" + to_wide(global) + L")";
+}
+
+// 全局语言选项的循环顺序：自动 -> 已安装语言依次 -> 自动。
+// 返回空字符串表示回到自动。
+std::string next_global_locale(
+    const SettingsState& state,
+    const std::vector<std::string>& installed) {
+    if (installed.empty()) {
+        return {};
+    }
+    if (!state.subtitle_language_manual) {
+        return installed.front();
+    }
+    const auto found =
+        std::find(installed.begin(), installed.end(), state.subtitle_language);
+    if (found == installed.end()) {
+        return installed.front();
+    }
+    const std::size_t index = static_cast<std::size_t>(found - installed.begin());
+    return index + 1 < installed.size() ? installed[index + 1] : std::string{};
+}
+
+// 通道语言选项的循环顺序：继承全局 -> 已安装语言依次 -> 继承全局。
+// 返回空字符串表示回到继承全局。
+std::string next_channel_locale(
+    const SettingsState& state,
+    std::size_t channel_index,
+    const std::vector<std::string>& installed) {
+    if (installed.empty()) {
+        return {};
+    }
+    const std::string& current = state.channel_languages[channel_index];
+    if (current.empty()) {
+        return installed.front();
+    }
+    const auto found = std::find(installed.begin(), installed.end(), current);
+    if (found == installed.end()) {
+        return installed.front();
+    }
+    const std::size_t index = static_cast<std::size_t>(found - installed.begin());
+    return index + 1 < installed.size() ? installed[index + 1] : std::string{};
 }
 
 std::wstring fit_text(
@@ -998,17 +1193,19 @@ void paint_window(HWND window) noexcept {
             static_cast<LONG>(kPanelX + 1.0), static_cast<LONG>(kPanelY + 67.0),
             static_cast<LONG>(kPanelX + 161.0), d.panel_rect.bottom - 54};
         fill_round(target, brush, nav_bg, 0x20090F15u, 0.65, 0.0f);
-        for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
-            const SettingsPage page = static_cast<SettingsPage>(index);
+        for (std::size_t slot = 0; slot < kNavPages.size(); ++slot) {
+            const SettingsPage page = kNavPages[slot];
+            const RECT& nav_rect =
+                d.nav_rects[static_cast<std::size_t>(page)];
             if (page == active_page) {
-                fill_round(target, brush, d.nav_rects[index], 0x288CE5E8u, 0.42, 7.0f);
+                fill_round(target, brush, nav_rect, 0x288CE5E8u, 0.42, 7.0f);
                 const RECT marker{
-                    d.nav_rects[index].left, d.nav_rects[index].top + 10,
-                    d.nav_rects[index].left + 2, d.nav_rects[index].bottom - 10};
+                    nav_rect.left, nav_rect.top + 10,
+                    nav_rect.left + 2, nav_rect.bottom - 10};
                 fill_round(target, brush, marker, 0xFF8CE5E8u, 1.0, 1.0f);
             }
             draw_ui_text(ui, *resources.ui_layouts, nav_label(language, page), 13.5,
-                d.nav_rects[index].left + 14.0, d.nav_rects[index].top + 25.0,
+                nav_rect.left + 14.0, nav_rect.top + 25.0,
                 page == active_page ? 0xFFC8F5F6u : 0xFFAAB7BFu);
         }
         const RECT content_divider{
@@ -1212,6 +1409,62 @@ void paint_window(HWND window) noexcept {
             SettingsDiagnostics preview_diag = d;
             preview_diag.preview_rect = preview;
             draw_preview_lines(ui, target, control, preview_diag, preview_chinese, preview_english);
+        } else if (active_page == SettingsPage::languages) {
+            // 字幕语言页：与字幕页同卡片、同行距、同字号，只承载语言控件。
+            card(kPanelY + kLanguagesCardTop, kLanguagesCardBottom - kLanguagesCardTop);
+            const LanguagePageText text = language_page_text(language);
+            const std::vector<std::string> installed_locales =
+                installed_subtitle_locales(d.resources);
+            const std::string system_preferred = d.resources.preferred_locale;
+            const RECT* language_selectors[5] = {
+                &d.global_subtitle_selector_rect,
+                &d.channel_language_selector_rects[0],
+                &d.channel_language_selector_rects[1],
+                &d.channel_language_selector_rects[2],
+                &d.channel_language_selector_rects[3]};
+            std::wstring labels[5] = {text.global_label};
+            for (std::size_t index = 0; index < 4; ++index) {
+                labels[index + 1] = text.channel_labels[index];
+            }
+            std::wstring values[5];
+            values[0] = global_language_value(
+                text, state, system_preferred, installed_locales);
+            for (std::size_t index = 0; index < 4; ++index) {
+                values[index + 1] = channel_language_value(
+                    text, state, index, system_preferred, installed_locales);
+            }
+            for (int index = 0; index < 5; ++index) {
+                const RECT& selector = *language_selectors[index];
+                draw_ui_text(ui, *resources.ui_layouts, labels[index].c_str(), 15.0,
+                    kContentX + 16.0, selector.top + 23.0, 0xFFE1E8EDu);
+                fill_round(target, brush, selector, 0xFF161E25u, 1.0, 6.0f);
+                stroke_round(target, brush, selector, 0x28FFFFFFu, 6.0f);
+                draw_ui_centered(ui, *resources.ui_layouts, values[index].c_str(), 13.0,
+                    (selector.left + selector.right) / 2.0 - 6.0,
+                    selector.top + 23.0, 0xFFD9E5EBu);
+            }
+            // 卡片下方给出操作提示与已安装语言清单：语言取自已安装语言包快照。
+            const double hint_top = kPanelY + kLanguagesCardBottom + 24.0;
+            draw_ui_text(ui, *resources.ui_layouts,
+                fit_text(*resources.ui_layouts, text.cycle_hint, 11.5, kContentWidth).c_str(),
+                11.5, kContentX, hint_top, 0xFF8D9BA4u);
+            if (installed_locales.empty()) {
+                draw_ui_text(ui, *resources.ui_layouts,
+                    fit_text(*resources.ui_layouts, text.no_pack_label, 11.5, kContentWidth).c_str(),
+                    11.5, kContentX, hint_top + 22.0, 0xFFB5C3CBu);
+            } else {
+                std::wstring joined;
+                for (const auto& locale : installed_locales) {
+                    if (!joined.empty()) {
+                        joined += L", ";
+                    }
+                    joined += to_wide(locale);
+                }
+                const std::wstring line = text.installed_prefix + L" " + joined;
+                draw_ui_text(ui, *resources.ui_layouts,
+                    fit_text(*resources.ui_layouts, line, 11.5, kContentWidth).c_str(),
+                    11.5, kContentX, hint_top + 22.0, 0xFFB5C3CBu);
+            }
         } else if (active_page == SettingsPage::resources) {
             const ResourceSnapshot& resource_data = d.resources;
             const ResourceUiText text = resource_ui_text(language);
@@ -1583,9 +1836,10 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
         std::lock_guard lock(control.mutex);
         d = control.diagnostics;
     }
-    for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
-        if (hit(d.nav_rects[index], x, y)) {
-            select_page(control, static_cast<SettingsPage>(index));
+    for (std::size_t slot = 0; slot < kNavPages.size(); ++slot) {
+        const SettingsPage page = kNavPages[slot];
+        if (hit(d.nav_rects[static_cast<std::size_t>(page)], x, y)) {
+            select_page(control, page);
             return;
         }
     }
@@ -1684,6 +1938,39 @@ void on_press(SettingsControl& control, LONG x, LONG y) {
                     state.police_caption_mode = next_caption(state.police_caption_mode);
                 },
                 SettingsPage::captions, std::nullopt, true);
+            return;
+        }
+    } else if (d.page == SettingsPage::languages) {
+        const std::vector<std::string> installed =
+            installed_subtitle_locales(d.resources);
+        if (hit(d.global_subtitle_selector_rect, x, y)) {
+            // 全局语言循环：自动 -> 已安装语言 -> 回到自动。
+            if (!installed.empty()) {
+                const std::string next = next_global_locale(d.state, installed);
+                const bool manual = !next.empty();
+                apply_mutation(control,
+                    [next, manual](SettingsState& state) {
+                        state.subtitle_language_manual = manual;
+                        state.subtitle_language = manual ? next : std::string{};
+                    },
+                    SettingsPage::languages, std::nullopt, true);
+            }
+            return;
+        }
+        for (std::size_t index = 0; index < kCaptionChannels.size(); ++index) {
+            if (!hit(d.channel_language_selector_rects[index], x, y)) {
+                continue;
+            }
+            // 通道语言循环：继承全局 -> 已安装语言 -> 回到继承全局。
+            if (!installed.empty()) {
+                const std::string next =
+                    next_channel_locale(d.state, index, installed);
+                apply_mutation(control,
+                    [index, next](SettingsState& state) {
+                        state.channel_languages[index] = next;
+                    },
+                    SettingsPage::languages, std::nullopt, true);
+            }
             return;
         }
     } else if (d.page == SettingsPage::resources) {
@@ -2034,8 +2321,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 if (wparam == VK_ESCAPE) {
                     request_window_close(control, true);
                 } else if (wparam == VK_TAB) {
-                    const SettingsPage next = static_cast<SettingsPage>(
-                        (static_cast<std::size_t>(page) + 1) % 6);
+                    std::size_t slot = 0;
+                    for (std::size_t index = 0; index < kNavPages.size(); ++index) {
+                        if (kNavPages[index] == page) {
+                            slot = index;
+                            break;
+                        }
+                    }
+                    const SettingsPage next =
+                        kNavPages[(slot + 1) % kNavPages.size()];
                     select_page(*control, next);
                 }
                 return 0;
@@ -2178,9 +2472,10 @@ void layout_rects(SettingsControl& control) noexcept {
     d.panel_rect = RECT{
         static_cast<LONG>(kPanelX), static_cast<LONG>(kPanelY),
         static_cast<LONG>(kPanelX + kPanelWidth), static_cast<LONG>(kPanelY + kPanelHeight)};
-    for (std::size_t index = 0; index < d.nav_rects.size(); ++index) {
-        const LONG top = static_cast<LONG>(kPanelY + 92.0 + index * 44.0);
-        d.nav_rects[index] = RECT{
+    for (std::size_t slot = 0; slot < kNavPages.size(); ++slot) {
+        const SettingsPage page = kNavPages[slot];
+        const LONG top = static_cast<LONG>(kPanelY + 92.0 + slot * 44.0);
+        d.nav_rects[static_cast<std::size_t>(page)] = RECT{
             static_cast<LONG>(kPanelX + 10.0), top,
             static_cast<LONG>(kPanelX + 141.0), top + 39};
     }
@@ -2240,6 +2535,26 @@ void layout_rects(SettingsControl& control) noexcept {
     d.order_selector_rect = captions_row_rect(170.0, 2);
     d.missing_selector_rect = captions_row_rect(190.0, 3);
     d.police_selector_rect = captions_row_rect(150.0, 4);
+
+    // 字幕语言页：与字幕页同卡片、同行距的五行语言控件。
+    d.languages_card_rect = RECT{
+        static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + kLanguagesCardTop),
+        static_cast<LONG>(kContentX + kContentWidth),
+        static_cast<LONG>(kPanelY + kLanguagesCardBottom)};
+    const auto language_row_rect = [](double left_inset, std::size_t row) {
+        const double top =
+            kLanguagesRowTop + static_cast<double>(row) * kLanguagesRowPitch;
+        return RECT{
+            static_cast<LONG>(kContentX + kContentWidth - left_inset),
+            static_cast<LONG>(kPanelY + top),
+            static_cast<LONG>(kContentX + kContentWidth - 18.0),
+            static_cast<LONG>(kPanelY + top + kLanguagesRowHeight)};
+    };
+    d.global_subtitle_selector_rect = language_row_rect(kLanguagesRowLeftInset, 0);
+    d.channel_language_selector_rects[0] = language_row_rect(kLanguagesRowLeftInset, 1);
+    d.channel_language_selector_rects[1] = language_row_rect(kLanguagesRowLeftInset, 2);
+    d.channel_language_selector_rects[2] = language_row_rect(kLanguagesRowLeftInset, 3);
+    d.channel_language_selector_rects[3] = language_row_rect(kLanguagesRowLeftInset, 4);
 
     d.resource_list_rect = RECT{
         static_cast<LONG>(kContentX), static_cast<LONG>(kPanelY + 252.0),

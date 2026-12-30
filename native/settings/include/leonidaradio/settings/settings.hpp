@@ -26,6 +26,20 @@ enum class UiLanguage : std::uint8_t {
     english = 2,
 };
 
+enum class CaptionChannel : std::uint8_t {
+    radio = 0,
+    lyrics = 1,
+    pedestrian = 2,
+    police = 3,
+};
+
+inline constexpr std::array<CaptionChannel, 4> kCaptionChannels{{
+    CaptionChannel::radio,
+    CaptionChannel::lyrics,
+    CaptionChannel::pedestrian,
+    CaptionChannel::police,
+}};
+
 enum class CaptionMode : std::uint8_t {
     bilingual = 0,
     original = 1,
@@ -49,12 +63,18 @@ enum class SettingsPage : std::uint8_t {
     tactical = 3,
     resources = 4,
     diagnostics = 5,
+    languages = 6,
 };
 
 struct SettingsState {
     std::uint32_t schema_version = 1;
     UiLanguage ui_language = UiLanguage::simplify_chinese;
     bool ui_language_manual = false;
+    // 全局字幕语言：auto 时随系统；manual 时为已安装有效语言包的 locale。
+    bool subtitle_language_manual = false;
+    std::string subtitle_language;
+    // 四路覆盖：空字符串表示继承全局；仅保存已安装有效语言包的 locale。
+    std::array<std::string, 4> channel_languages{};
     int han_spacing_percent = -40;
     CaptionMode lyrics_mode = CaptionMode::bilingual;
     CaptionMode bottom_caption_mode = CaptionMode::translation;
@@ -150,11 +170,13 @@ struct SettingsDiagnostics {
     bool resource_list_pagination_drawn = false;
     RECT panel_rect{};
     RECT spacing_track_rect{};
-    std::array<RECT, 6> nav_rects{};
+    std::array<RECT, 7> nav_rects{};
     RECT close_rect{};
     RECT preset_compact_rect{};
     RECT preset_standard_rect{};
     RECT ui_selector_rect{};
+    RECT global_subtitle_selector_rect{};
+    RECT channel_language_selector_rects[4]{};
     RECT lyrics_selector_rect{};
     RECT bottom_selector_rect{};
     RECT order_selector_rect{};
@@ -171,6 +193,8 @@ struct SettingsDiagnostics {
     RECT captions_card_rect{};
     // 字幕页实时预览块的布局矩形，与卡片分开，便于核对遮挡关系。
     RECT captions_preview_rect{};
+    // 字幕语言页的选项卡片矩形，与字幕页卡片同风格同几何。
+    RECT languages_card_rect{};
     RECT resource_list_rect{};
     std::array<RECT, 4> resource_action_rects{};
     RECT startup_update_check_rect{};
@@ -269,6 +293,12 @@ public:
     [[nodiscard]] bool select_page(SettingsPage page) noexcept;
     [[nodiscard]] bool set_han_spacing(int percent) noexcept;
     [[nodiscard]] bool set_ui_language(UiLanguage language) noexcept;
+    [[nodiscard]] bool set_global_subtitle_language(const std::string& locale) noexcept;
+    [[nodiscard]] bool set_global_subtitle_language_auto() noexcept;
+    [[nodiscard]] bool set_channel_language(
+        CaptionChannel channel,
+        const std::string& locale) noexcept;
+    [[nodiscard]] bool clear_channel_language(CaptionChannel channel) noexcept;
     [[nodiscard]] bool set_lyrics_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_bottom_caption_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_bilingual_order(BilingualOrder order) noexcept;
