@@ -60,12 +60,37 @@ public:
     [[nodiscard]] ManagerError unassociate_directory(const std::filesystem::path& directory);
     [[nodiscard]] ManagerError select_pack(const std::filesystem::path& directory);
     [[nodiscard]] ManagerError remove_managed_pack(const std::filesystem::path& directory);
+    [[nodiscard]] ManagerError refresh();
     [[nodiscard]] ManagerError query_at_time(
         const std::string& resource_id,
         const std::string& audio_id,
         double seconds,
         QueryResult& result) const;
     [[nodiscard]] ManagerError query_by_cue_id(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        QueryResult& result) const;
+    [[nodiscard]] ManagerError query_at_time_by_locale(
+        const std::string& locale,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        QueryResult& result) const;
+    [[nodiscard]] ManagerError query_by_cue_id_by_locale(
+        const std::string& locale,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        QueryResult& result) const;
+    [[nodiscard]] ManagerError query_at_time_by_path(
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        QueryResult& result) const;
+    [[nodiscard]] ManagerError query_by_cue_id_by_path(
+        const std::filesystem::path& path,
         const std::string& resource_id,
         const std::string& audio_id,
         const std::string& cue_id,

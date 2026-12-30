@@ -291,6 +291,15 @@ bool official_v142_opt_in_enabled() {
     return value != nullptr && std::string(value) == "1";
 }
 
+bool copy_fixture_file(const std::filesystem::path& from,
+                       const std::filesystem::path& to) {
+    std::error_code error;
+    std::filesystem::copy_file(
+        from, to, std::filesystem::copy_options::overwrite_existing, error);
+    expect(!error, "fixture file is restored: " + to.string());
+    return !error;
+}
+
 void pump_messages(std::uint32_t milliseconds = 0) {
     const ULONGLONG start = GetTickCount64();
     do {
@@ -578,6 +587,8 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(associated.availability == ResourceServiceAvailability::ready);
         CHECK(associated.packs.size() == 1);
         const ResourcePackSnapshot* pack = find_pack(associated, external);
+        const std::wstring external_snapshot_path =
+            pack != nullptr ? pack->path : std::wstring{};
         CHECK(pack != nullptr);
         if (pack != nullptr) {
             CHECK(pack->locale == "es-419");
@@ -605,6 +616,130 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(service_at_time.ok() &&
               service_at_time.cue->cue_id == "demo_radio_01_c001");
 
+        const std::filesystem::path second_pack = fixture_directory("directory-explicit");
+        port.submit({ResourceRequestKind::select_directory,
+                     second_pack.wstring(), "es-419"});
+        const ResourceSnapshot second_snapshot = port.snapshot();
+        CHECK(second_snapshot.packs.size() == 2);
+        const ResourcePackSnapshot* initially_selected = find_pack(second_snapshot, second_pack);
+        CHECK(initially_selected != nullptr && initially_selected->selected &&
+              initially_selected->selectable);
+        const std::string state_before = read_file(companion / "language_pack_state.json");
+        const std::string selected_locale_before =
+            *port.snapshot().selected_locale;
+
+        leonidaradio::resources::QueryResult locale_time;
+        CHECK(service.query_at_time_by_locale(
+                  "es-419", "radio", "fictional_demo_radio_01", 1.0,
+                  locale_time) == ManagerError::none);
+        CHECK(locale_time.ok() &&
+              locale_time.cue->translated_text ==
+                  "Estás escuchando el turno nocturno.");
+        leonidaradio::resources::QueryResult locale_cue;
+        CHECK(service.query_by_cue_id_by_locale(
+                  "es-419", "radio", "fictional_demo_radio_01",
+                  "demo_radio_01_c001", locale_cue) == ManagerError::none);
+        CHECK(locale_cue.ok() &&
+              locale_cue.cue->cue_id == "demo_radio_01_c001");
+        leonidaradio::resources::QueryResult path_time;
+        CHECK(service.query_at_time_by_path(
+                  second_pack, "radio", "fictional_demo_radio_01", 1.0,
+                  path_time) == ManagerError::none);
+        CHECK(path_time.ok() &&
+              path_time.cue->translated_text == locale_time.cue->translated_text);
+        leonidaradio::resources::QueryResult path_cue;
+        CHECK(service.query_by_cue_id_by_path(
+                  second_pack, "radio", "fictional_demo_radio_01",
+                  "demo_radio_01_c001", path_cue) == ManagerError::none);
+        CHECK(path_cue.ok() &&
+              path_cue.cue->cue_id == locale_cue.cue->cue_id);
+        leonidaradio::resources::QueryResult missing_locale;
+        CHECK(service.query_at_time_by_locale(
+                  "zh-Hans", "radio", "fictional_demo_radio_01", 1.0,
+                  missing_locale) == ManagerError::pack_not_found &&
+              !missing_locale.cue.has_value());
+        leonidaradio::resources::QueryResult missing_path;
+        CHECK(service.query_by_cue_id_by_path(
+                  output_root() / "never-associated", "radio",
+                  "fictional_demo_radio_01", "demo_radio_01_c001",
+                  missing_path) == ManagerError::pack_not_found &&
+              !missing_path.cue.has_value());
+        CHECK(read_file(companion / "language_pack_state.json") == state_before);
+        CHECK(port.snapshot().selected_locale.has_value() &&
+              *port.snapshot().selected_locale == selected_locale_before);
+        CHECK(read_file(second_pack / "radio.sqlite") == radio_hash_before);
+
+        port.submit({ResourceRequestKind::select_directory, 
+                     external.wstring(), "es-419"});
+        const ResourceSnapshot selected_a = port.snapshot();
+        const ResourcePackSnapshot* selected_a_pack = find_pack(selected_a, external);
+        CHECK(selected_a_pack != nullptr && selected_a_pack->selected &&
+              selected_a_pack->selectable);
+        CHECK(selected_a_pack != nullptr &&
+              selected_a_pack->path == external_snapshot_path);
+        const ResourcePackSnapshot* selectable_b = find_pack(selected_a, second_pack);
+        CHECK(selectable_b != nullptr && !selectable_b->selected &&
+              selectable_b->selectable);
+        const std::string state_before_disappearance =
+            read_file(companion / "language_pack_state.json");
+
+        std::error_code remove_error;
+        std::filesystem::remove(external / "radio.sqlite", remove_error);
+        expect(!remove_error, "selected external resource disappears");
+        port.submit({ResourceRequestKind::refresh, L"", ""});
+        const ResourceSnapshot partial = port.snapshot();
+        const ResourcePackSnapshot* partial_pack = find_pack(partial, external);
+        CHECK(partial_pack != nullptr && partial_pack->selected &&
+              partial_pack->selectable && partial_pack->external_readonly);
+        CHECK(partial_pack != nullptr &&
+              partial_pack->path == external_snapshot_path);
+        CHECK(partial.selected_locale.has_value() &&
+              *partial.selected_locale == selected_locale_before);
+        CHECK(read_file(companion / "language_pack_state.json") ==
+              state_before_disappearance);
+        const ResourcePackSnapshot* partial_selectable_b =
+            find_pack(partial, second_pack);
+        CHECK(partial_selectable_b != nullptr &&
+              !partial_selectable_b->selected &&
+              partial_selectable_b->selectable);
+        leonidaradio::resources::QueryResult partial_missing_radio;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01",
+                  "demo_radio_01_c001", partial_missing_radio) ==
+              ManagerError::pack_incomplete &&
+              !partial_missing_radio.ok());
+
+        write_file(external / "pack.json", "not-json");
+        port.submit({ResourceRequestKind::refresh, L"", ""});
+        const ResourceSnapshot missing = port.snapshot();
+        const ResourcePackSnapshot* preserved = find_pack(missing, external);
+        CHECK(preserved != nullptr && preserved->selected &&
+              preserved->external_readonly && !preserved->selectable);
+        CHECK(preserved != nullptr &&
+              preserved->path == external_snapshot_path);
+        CHECK(missing.selected_locale.has_value() &&
+              *missing.selected_locale == selected_locale_before);
+        CHECK(read_file(companion / "language_pack_state.json") ==
+              state_before_disappearance);
+        const ResourcePackSnapshot* still_selectable = find_pack(missing, second_pack);
+        CHECK(still_selectable != nullptr && !still_selectable->selected &&
+              still_selectable->selectable);
+        CHECK(missing.task.failed_count == 0);
+        leonidaradio::resources::QueryResult disappeared;
+        CHECK(service.query_selected_by_cue_id(
+                  "radio", "fictional_demo_radio_01", "demo_radio_01_c001",
+                  disappeared) == ManagerError::pack_not_found &&
+              !disappeared.cue.has_value());
+        copy_fixture_file(
+            worktree_root() / "native" / "resources" / "tests" / "fixtures" /
+                "official_demo_native_identity.sqlite",
+            external / "radio.sqlite");
+        copy_fixture_file(second_pack / "pack.json",
+                          external / "pack.json");
+        port.submit({ResourceRequestKind::unlink_external,
+                     second_pack.wstring(), "es-419"});
+        CHECK(port.snapshot().packs.size() == 1);
+        CHECK(port.snapshot().task.failed_count == 0);
         port.submit({ResourceRequestKind::select_directory,
                      external.wstring(), "es-419"});
         CHECK(port.snapshot().packs.size() == 1);
@@ -632,6 +767,7 @@ void test_directory_association_selection_unlink_and_persistence() {
         CHECK(reopened.packs.size() == 1);
         const ResourcePackSnapshot* pack = find_pack(reopened, external);
         CHECK(pack != nullptr && pack->selected && pack->external_readonly);
+        CHECK(pack != nullptr && pack->selectable);
         CHECK(reopened.selected_locale.has_value() && *reopened.selected_locale == "es-419");
 
         port.submit({ResourceRequestKind::unlink_external, external.wstring(), ""});
