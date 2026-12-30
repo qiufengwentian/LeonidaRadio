@@ -1,6 +1,7 @@
 #include "runtime/hud_presentation_coordinator.hpp"
 
 #include "runtime/language_resource_service.hpp"
+#include "runtime/plugin_release_source.hpp"
 #include "runtime/supported_resource_identity.hpp"
 
 #include "leonidaradio/resources/subtitle_pack.hpp"
@@ -1435,6 +1436,10 @@ struct HudPresentationCoordinator::Impl {
             options.hold_module_reference = true;
             options.hud_port = std::move(hud_port);
             options.resource_port = std::move(resource_port);
+            options.plugin_version = LEONIDARADIO_PLUGIN_VERSION;
+            options.fetch_plugin_release = [](const std::atomic<bool>& stop) {
+                return fetch_github_latest_release(stop);
+            };
 
             std::unique_ptr<settings::SettingsController> controller;
             const bool controller_started =
@@ -1773,6 +1778,10 @@ bool HudPresentationCoordinator::start(
         options.font_path = font;
         options.hold_module_reference = true;
         options.hud_port = std::move(port);
+        options.plugin_version = LEONIDARADIO_PLUGIN_VERSION;
+        options.fetch_plugin_release = [](const std::atomic<bool>& stop) {
+            return fetch_github_latest_release(stop);
+        };
         std::unique_ptr<settings::SettingsController> unique_controller;
         const bool settings_started =
             settings::SettingsController::start(options, unique_controller) &&

@@ -11,6 +11,19 @@ else()
 endif()
 
 project(LeonidaRadio VERSION 0.1.0 LANGUAGES C CXX)
+add_library(leonidaradio_plugin_release_source OBJECT
+  src/runtime/plugin_release_source.cpp)
+target_include_directories(leonidaradio_plugin_release_source PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/resources/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/include")
+target_link_libraries(leonidaradio_plugin_release_source PUBLIC winhttp)
+target_compile_definitions(leonidaradio_plugin_release_source PRIVATE
+  NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_compile_features(leonidaradio_plugin_release_source PUBLIC cxx_std_20)
+target_compile_options(leonidaradio_plugin_release_source PRIVATE /W4 /WX /utf-8)
+add_compile_definitions(LEONIDARADIO_PLUGIN_VERSION="${PROJECT_VERSION}")
 
 if(MSVC AND CMAKE_VERSION VERSION_LESS 3.25)
   foreach(language C CXX)
@@ -92,13 +105,28 @@ target_link_libraries(LeonidaRadio PRIVATE
   leonidaradio_resources
   leonidaradio_hud
   leonidaradio_timeline
-  leonidaradio_settings)
+  leonidaradio_settings
+  leonidaradio_plugin_release_source)
 target_compile_definitions(LeonidaRadio PRIVATE
   NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
   LEONIDARADIO_PLUGIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(LeonidaRadio PRIVATE /W4 /WX /utf-8)
 
 if(BUILD_TESTING)
+  add_executable(leonidaradio_plugin_release_source_tests
+    tests/plugin_release_source_tests.cpp
+    $<TARGET_OBJECTS:leonidaradio_plugin_release_source>)
+  target_include_directories(leonidaradio_plugin_release_source_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/include")
+  target_link_libraries(leonidaradio_plugin_release_source_tests PRIVATE
+    leonidaradio_plugin_release_source leonidaradio_settings)
+  target_compile_definitions(leonidaradio_plugin_release_source_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(leonidaradio_plugin_release_source_tests PRIVATE /W4 /WX /utf-8)
+  add_test(NAME LeonidaRadio.PluginReleaseSource
+    COMMAND leonidaradio_plugin_release_source_tests)
+  set_tests_properties(LeonidaRadio.PluginReleaseSource PROPERTIES TIMEOUT 30)
+
   add_library(fake_vicehook SHARED
     tests/fake_vicehook.cpp)
   set_target_properties(fake_vicehook PROPERTIES
@@ -224,7 +252,8 @@ if(BUILD_TESTING)
   target_compile_options(leonidaradio_coordinator_fixture_dll PRIVATE
     /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_coordinator_fixture_dll PRIVATE
-    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources
+    leonidaradio_plugin_release_source)
 
   add_executable(leonidaradio_hud_presentation_coordinator_tests
     tests/hud_presentation_coordinator_tests.cpp
@@ -241,7 +270,8 @@ if(BUILD_TESTING)
   target_compile_options(leonidaradio_hud_presentation_coordinator_tests PRIVATE
     /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_hud_presentation_coordinator_tests PRIVATE
-    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources
+    leonidaradio_plugin_release_source)
   add_dependencies(leonidaradio_hud_presentation_coordinator_tests
     LeonidaRadio leonidaradio_coordinator_fixture_dll)
   foreach(coordinator_scenario
@@ -349,7 +379,8 @@ if(BUILD_TESTING)
     NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
   target_compile_options(leonidaradio_production_resource_wiring_tests PRIVATE /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_production_resource_wiring_tests PRIVATE
-    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources)
+    leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources
+    leonidaradio_plugin_release_source)
   add_dependencies(leonidaradio_production_resource_wiring_tests
     LeonidaRadio leonidaradio_coordinator_fixture_dll)
   # CTest ENVIRONMENT 字符串按 CMake 转义解析，Windows 反斜杠路径会触发
