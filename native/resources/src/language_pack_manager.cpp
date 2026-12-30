@@ -719,6 +719,36 @@ struct LanguagePackManager::Impl {
         return operation();
     }
 
+    const ManagedPack* find_explicit_pack_locked(
+        const std::string& locale,
+        const std::filesystem::path& path) const {
+        const ManagedPack* match = nullptr;
+        const ManagedPack* selected_match = nullptr;
+        std::size_t matches = 0;
+        for (const ManagedPack& pack : packs) {
+            if (!pack.selectable) {
+                continue;
+            }
+            const bool locale_matches = !locale.empty() && pack.locale == locale;
+            const bool path_matches = !path.empty() && same_path(pack.path, path);
+            if (!locale_matches && !path_matches) {
+                continue;
+            }
+            if (match == nullptr || pack.path < match->path) {
+                match = &pack;
+            }
+            if (state.selected_path.has_value() &&
+                same_path(pack.path, *state.selected_path)) {
+                selected_match = &pack;
+            }
+            ++matches;
+        }
+        if (matches == 0) {
+            return nullptr;
+        }
+        return selected_match != nullptr ? selected_match : match;
+    }
+
     ManagerError associate(const std::filesystem::path& directory) {
         return with_latest_state([&] {
             LanguagePackCatalog catalog;
@@ -952,6 +982,60 @@ struct LanguagePackManager::Impl {
                                             : ManagerError::query_failed;
     }
 
+    ManagerError query_at_time_explicit_impl(
+        const std::string& locale,
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        QueryResult& result) const {
+        result = QueryResult{};
+        std::lock_guard<std::mutex> guard(mutex);
+        const ManagedPack* selected = find_explicit_pack_locked(locale, path);
+        if (selected == nullptr) {
+            return ManagerError::pack_not_found;
+        }
+        const auto expected = expected_by_resource.find(resource_id);
+        if (expected == expected_by_resource.end()) {
+            return ManagerError::pack_incomplete;
+        }
+        std::optional<SubtitlePack> pack;
+        if (SubtitlePack::open(selected->path / (resource_id + ".sqlite"),
+                               expected->second, pack) != ResourceError::none) {
+            return ManagerError::pack_incomplete;
+        }
+        const ResourceError error = pack->query_at_time(audio_id, seconds, result);
+        return error == ResourceError::none ? ManagerError::none
+                                            : ManagerError::query_failed;
+    }
+
+    ManagerError query_by_cue_id_explicit_impl(
+        const std::string& locale,
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        QueryResult& result) const {
+        result = QueryResult{};
+        std::lock_guard<std::mutex> guard(mutex);
+        const ManagedPack* selected = find_explicit_pack_locked(locale, path);
+        if (selected == nullptr) {
+            return ManagerError::pack_not_found;
+        }
+        const auto expected = expected_by_resource.find(resource_id);
+        if (expected == expected_by_resource.end()) {
+            return ManagerError::pack_incomplete;
+        }
+        std::optional<SubtitlePack> pack;
+        if (SubtitlePack::open(selected->path / (resource_id + ".sqlite"),
+                               expected->second, pack) != ResourceError::none) {
+            return ManagerError::pack_incomplete;
+        }
+        const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
+        return error == ResourceError::none ? ManagerError::none
+                                            : ManagerError::query_failed;
+    }
+
     ManagerSnapshot snapshot_locked() const {
         ManagerSnapshot view;
         view.packs = packs;
@@ -1002,6 +1086,46 @@ ManagerError LanguagePackManager::query_by_cue_id(
     const std::string& cue_id,
     QueryResult& result) const {
     return impl_->query_by_cue_id_impl(resource_id, audio_id, cue_id, result);
+}
+
+ManagerError LanguagePackManager::query_at_time_by_locale(
+    const std::string& locale,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double seconds,
+    QueryResult& result) const {
+    return impl_->query_at_time_explicit_impl(
+        locale, {}, resource_id, audio_id, seconds, result);
+}
+
+ManagerError LanguagePackManager::query_by_cue_id_by_locale(
+    const std::string& locale,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    QueryResult& result) const {
+    return impl_->query_by_cue_id_explicit_impl(
+        locale, {}, resource_id, audio_id, cue_id, result);
+}
+
+ManagerError LanguagePackManager::query_at_time_by_path(
+    const std::filesystem::path& path,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double seconds,
+    QueryResult& result) const {
+    return impl_->query_at_time_explicit_impl(
+        {}, canonical_key(path), resource_id, audio_id, seconds, result);
+}
+
+ManagerError LanguagePackManager::query_by_cue_id_by_path(
+    const std::filesystem::path& path,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    QueryResult& result) const {
+    return impl_->query_by_cue_id_explicit_impl(
+        {}, canonical_key(path), resource_id, audio_id, cue_id, result);
 }
 
 ManagerSnapshot LanguagePackManager::snapshot() const {

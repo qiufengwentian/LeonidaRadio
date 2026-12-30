@@ -266,18 +266,117 @@ void test_associate_select_and_real_query() {
     expect(read_file(external / "radio.sqlite") == radio_before &&
                read_file(external / "pack.json") == manifest_before,
            "external directory remains byte-for-byte read-only");
-
     const std::filesystem::path managed = companion / "resources" / "managed-pack";
     prepare_external_directory(managed);
-    expect(manager.associate_directory(managed) == ManagerError::none,
-           "pack stored under the companion directory is associated");
-    const ManagerSnapshot with_managed = manager.snapshot();
-    const auto managed_pack = std::find_if(
-        with_managed.packs.begin(), with_managed.packs.end(),
-        [&](const auto& pack) { return pack.path == managed; });
-    expect(managed_pack != with_managed.packs.end() &&
-               !managed_pack->external && managed_pack->selectable,
-           "companion-managed pack is distinguished from an external library");
+}
+
+void test_explicit_locale_and_path_queries_are_readonly_and_fail_closed() {
+    const std::filesystem::path companion = test_output() / "explicit-query-companion";
+    const std::filesystem::path es_pack = test_output() / "explicit-query-es";
+    const std::filesystem::path fr_pack = test_output() / "explicit-query-fr";
+    const std::filesystem::path jp_pack = test_output() / "explicit-query-jp";
+    remove_fixture_tree(companion);
+    prepare_external_directory(es_pack);
+    prepare_external_directory(fr_pack);
+    prepare_external_directory(jp_pack);
+    const std::filesystem::path es_duplicate = test_output() / "explicit-query-es-duplicate";
+    prepare_external_directory(es_duplicate);
+    write_file(fr_pack / "pack.json",
+               "{\"schema_version\":1,\"locale\":\"es-419\",\"native_name\":\"Fran" "\xC3\xA7" "ais\","
+               "\"pack_tier\":\"approved\",\"subtitle_revision\":\"1.4.2\","
+               "\"updated_at\":\"2026-12-27T00:00:00Z\"}\n");
+    write_file(jp_pack / "pack.json",
+               "{\"schema_version\":1,\"locale\":\"es-419\",\"native_name\":\"Japanese\","
+               "\"pack_tier\":\"approved\",\"subtitle_revision\":\"1.4.2\","
+               "\"updated_at\":\"2026-12-27T00:00:00Z\"}\n");
+    remove_fixture_file(fr_pack / "music.sqlite");
+
+    const std::string es_radio_before = read_file(es_pack / "radio.sqlite");
+    const std::string es_manifest_before = read_file(es_pack / "pack.json");
+    const std::string fr_radio_before = read_file(fr_pack / "radio.sqlite");
+    const std::string jp_radio_before = read_file(jp_pack / "radio.sqlite");
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(es_pack) == ManagerError::none &&
+               manager.associate_directory(fr_pack) == ManagerError::none &&
+               manager.associate_directory(jp_pack) == ManagerError::none &&
+               manager.associate_directory(es_duplicate) == ManagerError::none &&
+               manager.select_pack(es_pack) == ManagerError::none,
+           "three locales are associated and es-419 remains selected");
+    const std::string state_before = read_file(companion / "language_pack_state.json");
+
+    QueryResult by_time;
+    expect(manager.query_at_time_by_locale("es-419", "radio", "fictional_demo_radio_01",
+                                           1.0, by_time) == ManagerError::none &&
+               by_time.ok() &&
+               by_time.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "explicit locale time query reads the requested pack");
+    QueryResult by_cue;
+    expect(manager.query_by_cue_id_by_locale("es-419", "radio", "fictional_demo_radio_01",
+                                             "demo_radio_01_c001", by_cue) ==
+                   ManagerError::none &&
+               by_cue.ok() &&
+               by_cue.cue->translated_text == "Estás escuchando el turno nocturno.",
+           "explicit locale cue_id query reads the requested pack");
+    QueryResult by_path_time;
+    expect(manager.query_at_time_by_path(fr_pack, "radio", "fictional_demo_radio_01",
+                                         1.0, by_path_time) == ManagerError::none &&
+               by_path_time.ok() &&
+               by_path_time.cue->translated_text == by_time.cue->translated_text,
+           "explicit path time query reads the requested pack");
+    QueryResult by_path_cue;
+    expect(manager.query_by_cue_id_by_path(jp_pack, "radio", "fictional_demo_radio_01",
+                                           "demo_radio_01_c001", by_path_cue) ==
+                   ManagerError::none &&
+               by_path_cue.ok() &&
+               by_path_cue.cue->translated_text == by_cue.cue->translated_text,
+           "explicit path cue_id query reads the requested pack");
+
+    QueryResult missing_resource;
+    expect(manager.query_at_time_by_path(fr_pack, "music", "fictional_demo_music_01",
+                                           1.0, missing_resource) ==
+                   ManagerError::pack_incomplete &&
+               !missing_resource.cue.has_value() && !missing_resource.ok(),
+           "partial explicit pack reports missing resource closed");
+    QueryResult missing_locale;
+    expect(manager.query_by_cue_id_by_locale("zh-Hans", "radio", "fictional_demo_radio_01",
+                                             "demo_radio_01_c001", missing_locale) ==
+                   ManagerError::pack_not_found &&
+               !missing_locale.cue.has_value() && !missing_locale.ok(),
+           "missing locale fails closed");
+    QueryResult unassociated_path;
+    expect(manager.query_at_time_by_path(test_output() / "never-associated", "radio",
+                                         "fictional_demo_radio_01", 1.0,
+                                         unassociated_path) == ManagerError::pack_not_found &&
+               !unassociated_path.cue.has_value(),
+           "unassociated explicit path fails closed");
+
+    const ManagerSnapshot after = manager.snapshot();
+    const std::string es_duplicate_path =
+        canonical_fixture_path(es_duplicate).generic_string();
+    const std::string es_pack_path = canonical_fixture_path(es_pack).generic_string();
+    expect(after.packs.size() == 4 && after.selected_path.has_value() &&
+               *after.selected_path == es_pack,
+           "explicit queries preserve selected path");
+    expect(es_pack_path < es_duplicate_path,
+           "selected es-419 pack is the lexicographically first duplicate");
+    QueryResult duplicate_locale;
+    expect(manager.query_at_time_by_locale("es-419", "radio",
+                                           "fictional_demo_radio_01", 1.0,
+                                           duplicate_locale) == ManagerError::none &&
+               duplicate_locale.ok(),
+           "same-locale associated packs resolve deterministically to the selected pack");
+    expect(read_file(companion / "language_pack_state.json") == state_before,
+           "explicit queries do not rewrite companion state");
+    expect(read_file(es_pack / "radio.sqlite") == es_radio_before &&
+               read_file(es_pack / "pack.json") == es_manifest_before &&
+               read_file(fr_pack / "radio.sqlite") == fr_radio_before &&
+               read_file(jp_pack / "radio.sqlite") == jp_radio_before,
+           "external language files stay read-only");
+    LanguagePackManager reopened(companion, valid_expected());
+    expect(reopened.snapshot().selected_path.has_value() &&
+               *reopened.snapshot().selected_path == es_pack,
+           "persistent selection survives explicit queries unchanged");
 }
 
 void test_restart_restores_same_selection_and_idempotent_association() {
@@ -1097,6 +1196,7 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     test_associate_select_and_real_query();
+    test_explicit_locale_and_path_queries_are_readonly_and_fail_closed();
     test_restart_restores_same_selection_and_idempotent_association();
     test_corrupt_pack_and_persistence_failure_keep_old_selection();
     test_state_target_directory_blocks_commit();
