@@ -45,6 +45,9 @@ using namespace leonidaradio::hud;
 
 namespace {
 
+std::atomic<const HotkeyRegistrationBoundary*> g_hotkey_registration_boundary{
+    nullptr};
+
 constexpr char kRequiredGlyphs[] =
     "海岸公路畅通，在旧餐馆旁会合。"
     "把车窗摇下来吧，让海风陪你走完这一段。"
@@ -130,7 +133,8 @@ void apply_state_locked(
         state.bilingual_order != control.applied_state.bilingual_order ||
         state.missing_translation_policy !=
             control.applied_state.missing_translation_policy ||
-        state.police_caption_mode != control.applied_state.police_caption_mode;
+        state.police_caption_mode != control.applied_state.police_caption_mode ||
+        !same_hotkeys(state, control.applied_state);
     control.state_snapshot = state;
     if (snapshot_changed) {
         control.diagnostics.state_revision += 1;
@@ -263,7 +267,119 @@ bool same_state(
         left.bottom_caption_mode == right.bottom_caption_mode &&
         left.bilingual_order == right.bilingual_order &&
         left.missing_translation_policy == right.missing_translation_policy &&
-        left.police_caption_mode == right.police_caption_mode;
+        left.police_caption_mode == right.police_caption_mode &&
+        same_hotkeys(left, right);
+}
+
+bool same_hotkeys(
+    const SettingsState& left,
+    const SettingsState& right) noexcept {
+    for (const auto action : kHotkeyActions) {
+        const std::size_t index = static_cast<std::size_t>(action);
+        if (left.hotkeys[index] != right.hotkeys[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool detail::is_hotkey_action(HotkeyAction action) noexcept {
+    return action >= HotkeyAction::toggle_settings &&
+        action <= HotkeyAction::toggle_layout_edit;
+}
+
+UINT detail::hotkey_id_for(HotkeyAction action) noexcept {
+    return kHotkeyIdBase + static_cast<UINT>(action);
+}
+
+HotkeyBinding detail::capture_hotkey_binding(WPARAM wparam, LPARAM lparam) noexcept {
+    const UINT key = static_cast<UINT>(wparam);
+    if (key < 0x01 || key > 0xFE) {
+        return {};
+    }
+    switch (key) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+        case VK_LWIN:
+        case VK_RWIN:
+            return {};
+        default:
+            break;
+    }
+    UINT modifiers = MOD_NOREPEAT;
+    constexpr LPARAM kAltContextBit = static_cast<LPARAM>(1) << 29;
+    if ((lparam & kAltContextBit) != 0 ||
+        (GetKeyState(VK_MENU) & 0x8000) != 0) {
+        modifiers |= MOD_ALT;
+    }
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+        modifiers |= MOD_CONTROL;
+    }
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+        modifiers |= MOD_SHIFT;
+    }
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0 ||
+        (GetKeyState(VK_RWIN) & 0x8000) != 0) {
+        modifiers |= MOD_WIN;
+    }
+    return HotkeyBinding{modifiers, key};
+}
+
+void detail::set_hotkey_registration_boundary(
+    const HotkeyRegistrationBoundary* boundary) noexcept {
+    g_hotkey_registration_boundary.store(
+        boundary, std::memory_order_release);
+}
+
+BOOL detail::register_hotkey_boundary(
+    HWND window,
+    int id,
+    UINT modifiers,
+    UINT virtual_key) noexcept {
+    const HotkeyRegistrationBoundary* boundary =
+        g_hotkey_registration_boundary.load(std::memory_order_acquire);
+    if (boundary != nullptr && boundary->register_hotkey != nullptr) {
+        return boundary->register_hotkey(
+            boundary->context, window, id, modifiers, virtual_key);
+    }
+    return RegisterHotKey(window, id, modifiers, virtual_key);
+}
+
+BOOL detail::unregister_hotkey_boundary(HWND window, int id) noexcept {
+    const HotkeyRegistrationBoundary* boundary =
+        g_hotkey_registration_boundary.load(std::memory_order_acquire);
+    if (boundary != nullptr && boundary->unregister_hotkey != nullptr) {
+        return boundary->unregister_hotkey(boundary->context, window, id);
+    }
+    return UnregisterHotKey(window, id);
+}
+
+void detail::sync_hotkey_registrations(SettingsControl& control) noexcept {
+    const HWND window = control.window.load(std::memory_order_acquire);
+    if (window == nullptr || !control.options.register_hotkey) {
+        return;
+    }
+    for (const auto action : kHotkeyActions) {
+        const UINT id = hotkey_id_for(action);
+        const HotkeyBinding binding =
+            control.state_snapshot.hotkeys[static_cast<std::size_t>(action)];
+        (void)unregister_hotkey_boundary(window, id);
+        if (binding == HotkeyBinding{}) {
+            continue;
+        }
+        const bool registered = register_hotkey_boundary(
+            window, id, binding.modifiers, binding.virtual_key) != FALSE;
+        if (action == HotkeyAction::toggle_settings) {
+            control.diagnostics.hotkey_registered = registered;
+        }
+    }
 }
 
 HudScene make_hud_scene(
@@ -322,6 +438,8 @@ void publish_locked(SettingsControl& control) noexcept {
     diag.page = control.page;
     diag.focused = control.focused;
     diag.capture_active = control.capture_active;
+    diag.hotkey_capture_active = control.hotkey_capture_active;
+    diag.hotkey_capture_action = control.hotkey_capture_action;
     diag.state = control.state_snapshot;
     diag.resources = control.resource_snapshot_value;
     diag.resource_guidance_deferred = control.resource_guidance_deferred;
@@ -1192,6 +1310,23 @@ void select_page(SettingsControl& control, SettingsPage page) noexcept {
 }
 
 bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept {
+    if (page == SettingsPage::hotkeys) {
+        const HWND window = control.window.load(std::memory_order_acquire);
+        if (window == nullptr) {
+            return false;
+        }
+        {
+            std::lock_guard lock(control.mutex);
+            if (control.shutting_down) {
+                return false;
+            }
+        }
+        if (PostMessageW(window, kMessageHotkeyReset, 0, 0) == FALSE) {
+            return false;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
     bool succeeded = false;
     try {
         std::lock_guard lock(control.mutex);
@@ -1238,6 +1373,7 @@ void reset_page_state(SettingsControl& control, SettingsPage page) noexcept {
 bool try_reset_all_state(SettingsControl& control) noexcept {
     bool succeeded = false;
     try {
+        const HWND window = control.window.load(std::memory_order_acquire);
         std::lock_guard lock(control.mutex);
         if (control.shutting_down) {
             return false;
@@ -1250,8 +1386,18 @@ bool try_reset_all_state(SettingsControl& control) noexcept {
         defaults.subtitle_language_manual = false;
         defaults.subtitle_language.clear();
         defaults.channel_languages = {};
+        if (window != nullptr) {
+            defaults.hotkeys = control.state_snapshot.hotkeys;
+        }
         apply_state_locked(control, defaults, true);
-        succeeded = true;
+        if (window == nullptr) {
+            succeeded = true;
+        } else if (PostMessageW(window, kMessageHotkeyReset, 0, 0) != FALSE) {
+            succeeded = true;
+        } else {
+            control.diagnostics.last_error = "hotkey reset dispatch failed";
+            publish_locked(control);
+        }
     } catch (...) {
         std::lock_guard lock(control.mutex);
         control.diagnostics.last_error = "settings reset failed";
@@ -1954,6 +2100,96 @@ bool SettingsController::set_startup_update_check(bool enabled) noexcept {
         SettingsPage::resources,
         std::nullopt,
         true);
+}
+
+bool SettingsController::set_hotkey(
+    HotkeyAction action,
+    const HotkeyBinding& binding) noexcept {
+    if (control_ == nullptr || !detail::is_hotkey_action(action)) {
+        return false;
+    }
+    HWND window = nullptr;
+    {
+        std::lock_guard lock(control_->mutex);
+        if (control_->shutting_down) {
+            return false;
+        }
+        window = control_->window.load(std::memory_order_acquire);
+    }
+    if (window == nullptr) {
+        return false;
+    }
+    return PostMessageW(
+        window,
+        detail::kMessageHotkeySet,
+        MAKEWPARAM(static_cast<WORD>(action), 0),
+        MAKELPARAM(binding.modifiers, binding.virtual_key)) != FALSE;
+}
+
+bool SettingsController::clear_hotkey(HotkeyAction action) noexcept {
+    return set_hotkey(action, HotkeyBinding{});
+}
+
+bool SettingsController::reset_hotkeys() noexcept {
+    if (control_ == nullptr) {
+        return false;
+    }
+    HWND window = nullptr;
+    {
+        std::lock_guard lock(control_->mutex);
+        if (control_->shutting_down) {
+            return false;
+        }
+        window = control_->window.load(std::memory_order_acquire);
+    }
+    if (window == nullptr) {
+        return false;
+    }
+    return PostMessageW(window, detail::kMessageHotkeyReset, 0, 0) != FALSE;
+}
+
+bool SettingsController::begin_hotkey_capture(HotkeyAction action) noexcept {
+    if (control_ == nullptr || !detail::is_hotkey_action(action)) {
+        return false;
+    }
+    HWND window = nullptr;
+    {
+        std::lock_guard lock(control_->mutex);
+        if (control_->shutting_down || !control_->options.register_hotkey) {
+            return false;
+        }
+        window = control_->window.load(std::memory_order_acquire);
+    }
+    if (window == nullptr) {
+        return false;
+    }
+    return PostMessageW(
+        window,
+        detail::kMessageHotkeyCapture,
+        MAKEWPARAM(static_cast<WORD>(action), 0),
+        0) != FALSE;
+}
+
+bool SettingsController::cancel_hotkey_capture() noexcept {
+    if (control_ == nullptr) {
+        return false;
+    }
+    HWND window = nullptr;
+    {
+        std::lock_guard lock(control_->mutex);
+        if (control_->shutting_down) {
+            return false;
+        }
+        window = control_->window.load(std::memory_order_acquire);
+    }
+    if (window == nullptr) {
+        return false;
+    }
+    return PostMessageW(
+        window,
+        detail::kMessageHotkeyCapture,
+        MAKEWPARAM(0, 1),
+        0) != FALSE;
 }
 
 bool SettingsController::check_plugin_update() noexcept {

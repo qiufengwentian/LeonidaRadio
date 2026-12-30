@@ -66,7 +66,43 @@ enum class SettingsPage : std::uint8_t {
     resources = 4,
     diagnostics = 5,
     languages = 6,
+    hotkeys = 7,
 };
+
+enum class HotkeyAction : std::uint8_t {
+    toggle_settings = 0,
+    toggle_hud_visibility = 1,
+    toggle_lyrics = 2,
+    toggle_tactical_board = 3,
+    toggle_pedestrian_captions = 4,
+    switch_profile = 5,
+    toggle_layout_edit = 6,
+};
+
+inline constexpr std::array<HotkeyAction, 7> kHotkeyActions{{
+    HotkeyAction::toggle_settings,
+    HotkeyAction::toggle_hud_visibility,
+    HotkeyAction::toggle_lyrics,
+    HotkeyAction::toggle_tactical_board,
+    HotkeyAction::toggle_pedestrian_captions,
+    HotkeyAction::switch_profile,
+    HotkeyAction::toggle_layout_edit,
+}};
+
+struct HotkeyBinding {
+    UINT modifiers = 0;
+    UINT virtual_key = 0;
+
+    [[nodiscard]] bool operator==(const HotkeyBinding& other) const noexcept {
+        return modifiers == other.modifiers && virtual_key == other.virtual_key;
+    }
+    [[nodiscard]] bool operator!=(const HotkeyBinding& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+[[nodiscard]] HotkeyBinding default_hotkey(HotkeyAction action) noexcept;
+[[nodiscard]] std::string_view hotkey_action_key(HotkeyAction action) noexcept;
 
 struct SettingsState {
     std::uint32_t schema_version = 1;
@@ -86,6 +122,7 @@ struct SettingsState {
     CaptionMode police_caption_mode = CaptionMode::translation;
     bool lyrics_mode_explicit = false;
     bool startup_update_check = false;
+    std::array<HotkeyBinding, 7> hotkeys{};
 };
 
 [[nodiscard]] SettingsState default_settings() noexcept;
@@ -192,7 +229,14 @@ struct SettingsDiagnostics {
     bool resource_list_pagination_drawn = false;
     RECT panel_rect{};
     RECT spacing_track_rect{};
-    std::array<RECT, 7> nav_rects{};
+    std::array<RECT, 8> nav_rects{};
+    std::array<RECT, 7> hotkey_bind_rects{};
+    std::array<RECT, 7> hotkey_clear_rects{};
+    RECT hotkey_reset_rect{};
+    bool hotkey_capture_active = false;
+    HotkeyAction hotkey_capture_action = HotkeyAction::toggle_settings;
+    std::wstring hotkey_feedback;
+    bool hotkey_feedback_error = false;
     RECT close_rect{};
     RECT preset_compact_rect{};
     RECT preset_standard_rect{};
@@ -285,6 +329,9 @@ struct SettingsOptions {
     std::wstring adapter_name;
     bool allow_warp_fallback = true;
     bool register_hotkey = true;
+    // 非设置动作的通用派发边界，在设置窗口线程调用；
+    // 返回 false 或缺省时窗口显示本地化不可用反馈。
+    std::function<bool(HotkeyAction)> dispatch_hotkey;
     bool hold_module_reference = false;
     void (*exit_observer)(void*) noexcept = nullptr;
     void* exit_observer_context = nullptr;
@@ -352,6 +399,11 @@ public:
         MissingTranslationPolicy policy) noexcept;
     [[nodiscard]] bool set_police_caption_mode(CaptionMode mode) noexcept;
     [[nodiscard]] bool set_startup_update_check(bool enabled) noexcept;
+    [[nodiscard]] bool set_hotkey(HotkeyAction action, const HotkeyBinding& binding) noexcept;
+    [[nodiscard]] bool clear_hotkey(HotkeyAction action) noexcept;
+    [[nodiscard]] bool reset_hotkeys() noexcept;
+    [[nodiscard]] bool begin_hotkey_capture(HotkeyAction action) noexcept;
+    [[nodiscard]] bool cancel_hotkey_capture() noexcept;
     [[nodiscard]] bool check_plugin_update() noexcept;
     [[nodiscard]] bool reset_page(SettingsPage page) noexcept;
     [[nodiscard]] bool reset_all() noexcept;

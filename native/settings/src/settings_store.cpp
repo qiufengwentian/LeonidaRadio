@@ -35,6 +35,16 @@ constexpr std::string_view kUiLanguageManual = "manual";
 constexpr std::string_view kSubtitleLanguageMode = "subtitle_language_mode";
 constexpr std::string_view kSubtitleLanguage = "subtitle_language";
 constexpr std::string_view kChannelLanguages = "channel_languages";
+constexpr std::string_view kHotkeys = "hotkeys";
+constexpr std::string_view kHotkeyActionKeys[7] = {
+    "toggle_settings",
+    "toggle_hud_visibility",
+    "toggle_lyrics",
+    "toggle_tactical_board",
+    "toggle_pedestrian_captions",
+    "switch_profile",
+    "toggle_layout_edit",
+};
 
 std::string_view tag(UiLanguage value) noexcept {
     switch (value) {
@@ -56,6 +66,34 @@ std::string_view channel_key(CaptionChannel channel) noexcept {
         case CaptionChannel::police: return "police";
     }
     return "radio";
+}
+
+std::size_t hotkey_index(HotkeyAction action) noexcept {
+    return static_cast<std::size_t>(action);
+}
+
+std::string_view hotkey_action_key_impl(HotkeyAction action) noexcept {
+    const std::size_t index = hotkey_index(action);
+    return index < 7
+        ? kHotkeyActionKeys[index]
+        : kHotkeyActionKeys[0];
+}
+
+HotkeyBinding default_hotkey_impl(HotkeyAction action) noexcept {
+    return action == HotkeyAction::toggle_settings
+        ? HotkeyBinding{MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '0'}
+        : HotkeyBinding{};
+}
+
+bool valid_hotkey_binding_impl(const HotkeyBinding& binding) noexcept {
+    constexpr UINT kAllowedModifiers =
+        MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT;
+    if (binding.virtual_key == 0) {
+        return binding.modifiers == 0u;
+    }
+    return (binding.modifiers & ~kAllowedModifiers) == 0u &&
+        (binding.modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)) != 0 &&
+        binding.virtual_key >= 0x01 && binding.virtual_key <= 0xFE;
 }
 
 std::string_view tag(CaptionMode value) noexcept {
@@ -189,7 +227,23 @@ std::string serialize(const SettingsState& state) {
     text += "  \"lyrics_mode_explicit\": " +
         std::string(state.lyrics_mode_explicit ? kStartupCheckTrue : kStartupCheckFalse) + ",\n";
     text += "  \"startup_update_check\": " +
-        std::string(state.startup_update_check ? kStartupCheckTrue : kStartupCheckFalse) + "\n";
+        std::string(state.startup_update_check ? kStartupCheckTrue : kStartupCheckFalse) + ",\n";
+    text += "  \"hotkeys\": {\n";
+    for (const auto action : kHotkeyActions) {
+        text += "    \"" + std::string(hotkey_action_key_impl(action)) + "\": ";
+        const HotkeyBinding& binding = state.hotkeys[hotkey_index(action)];
+        if (binding == HotkeyBinding{}) {
+            text += "null";
+        } else {
+            text += "{\"modifiers\":" + std::to_string(binding.modifiers) +
+                ",\"virtual_key\":" + std::to_string(binding.virtual_key) + "}";
+        }
+        if (action != kHotkeyActions.back()) {
+            text.push_back(',');
+        }
+        text.push_back('\n');
+    }
+    text += "  }\n";
     text += "}\n";
     return text;
 }
@@ -206,6 +260,7 @@ public:
         has_subtitle_language_mode_ = false;
         has_subtitle_language_ = false;
         has_channel_languages_ = false;
+        has_hotkeys_ = false;
         skip_space();
         if (!consume('{')) {
             return false;
@@ -235,6 +290,11 @@ public:
                 }
             } else if (key == kChannelLanguages) {
                 if (!parse_channel_languages(raw)) {
+                    return false;
+                }
+            } else if (key == kHotkeys) {
+                has_hotkeys_ = true;
+                if (!parse_hotkeys(raw)) {
                     return false;
                 }
             } else if (key == "startup_update_check" || key == "lyrics_mode_explicit") {
@@ -305,6 +365,95 @@ public:
             }
             if (!consume(',')) {
                 return false;
+            }
+            skip_space();
+        }
+    }
+
+    bool parse_hotkeys(SettingsState& raw) noexcept {
+        if (!consume('{')) {
+            return false;
+        }
+        skip_space();
+        if (consume('}')) {
+            return true;
+        }
+        for (;;) {
+            std::string key;
+            if (!parse_string(key)) {
+                return false;
+            }
+            skip_space();
+            if (!consume(':')) {
+                return false;
+            }
+            skip_space();
+            if (consume('n') && input_.substr(position_, 3) == "ull") {
+                position_ += 3;
+            } else if (!consume('{')) {
+                return false;
+            } else {
+                bool matched = false;
+                for (const auto action : kHotkeyActions) {
+                    if (key == hotkey_action_key_impl(action)) {
+                        raw.hotkeys[hotkey_index(action)] =
+                            parse_hotkey_binding();
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    return false;
+                }
+            }
+            skip_space();
+            if (consume('}')) {
+                return true;
+            }
+            if (!consume(',')) {
+                return false;
+            }
+            skip_space();
+        }
+    }
+
+    HotkeyBinding parse_hotkey_binding() noexcept {
+        HotkeyBinding binding{};
+        bool has_modifiers = false;
+        bool has_virtual_key = false;
+        skip_space();
+        if (consume('}')) {
+            return {};
+        }
+        for (;;) {
+            std::string key;
+            if (!parse_string(key)) {
+                return {};
+            }
+            skip_space();
+            if (!consume(':')) {
+                return {};
+            }
+            skip_space();
+            std::int64_t number = 0;
+            if (!parse_integer(number) || number < 0 || number > 0xFFFFFFFFLL) {
+                return {};
+            }
+            if (key == "modifiers") {
+                binding.modifiers = static_cast<UINT>(number);
+                has_modifiers = true;
+            } else if (key == "virtual_key") {
+                binding.virtual_key = static_cast<UINT>(number);
+                has_virtual_key = true;
+            } else {
+                return {};
+            }
+            skip_space();
+            if (consume('}')) {
+                return has_modifiers && has_virtual_key ? binding : HotkeyBinding{};
+            }
+            if (!consume(',')) {
+                return {};
             }
             skip_space();
         }
@@ -434,6 +583,8 @@ private:
         } else if (key == kSubtitleLanguage) {
             raw.subtitle_language = value;
             has_subtitle_language_ = true;
+        } else if (key == kHotkeys) {
+            return false;
         }
         return true;
     }
@@ -488,6 +639,11 @@ private:
         if (!has_channel_languages_) {
             raw.channel_languages = {};
         }
+        if (!has_hotkeys_) {
+            for (const auto action : kHotkeyActions) {
+                raw.hotkeys[hotkey_index(action)] = default_hotkey_impl(action);
+            }
+        }
         return true;
     }
 
@@ -508,6 +664,7 @@ private:
     bool has_subtitle_language_mode_ = false;
     bool has_subtitle_language_ = false;
     bool has_channel_languages_ = false;
+    bool has_hotkeys_ = false;
 };
 
 bool read_file(const std::filesystem::path& path, std::string& text) {
@@ -580,6 +737,14 @@ bool write_atomic(const std::filesystem::path& path, const std::string& text) no
 
 }  // namespace
 
+HotkeyBinding default_hotkey(HotkeyAction action) noexcept {
+    return default_hotkey_impl(action);
+}
+
+std::string_view hotkey_action_key(HotkeyAction action) noexcept {
+    return hotkey_action_key_impl(action);
+}
+
 SettingsState default_settings() noexcept {
     SettingsState state;
     state.schema_version = 1;
@@ -595,6 +760,9 @@ SettingsState default_settings() noexcept {
     state.missing_translation_policy = MissingTranslationPolicy::fallback_original;
     state.police_caption_mode = CaptionMode::translation;
     state.lyrics_mode_explicit = false;
+    for (const auto action : kHotkeyActions) {
+        state.hotkeys[hotkey_index(action)] = default_hotkey_impl(action);
+    }
     return state;
 }
 
@@ -614,7 +782,11 @@ bool valid(const SettingsState& state) noexcept {
         state.missing_translation_policy >= MissingTranslationPolicy::fallback_original &&
         state.missing_translation_policy <= MissingTranslationPolicy::hide &&
         state.police_caption_mode >= CaptionMode::bilingual &&
-        state.police_caption_mode <= CaptionMode::translation;
+        state.police_caption_mode <= CaptionMode::translation &&
+        std::all_of(kHotkeyActions.begin(), kHotkeyActions.end(),
+            [&](HotkeyAction action) {
+                return valid_hotkey_binding_impl(state.hotkeys[hotkey_index(action)]);
+            });
 }
 
 SettingsState sanitize(SettingsState state) noexcept {
@@ -648,6 +820,14 @@ SettingsState sanitize(SettingsState state) noexcept {
     if (state.police_caption_mode < CaptionMode::bilingual ||
         state.police_caption_mode > CaptionMode::translation) {
         state.police_caption_mode = defaults.police_caption_mode;
+    }
+    for (const auto action : kHotkeyActions) {
+        const std::size_t index = hotkey_index(action);
+        if (!valid_hotkey_binding_impl(state.hotkeys[index])) {
+            state.hotkeys[index] = defaults.hotkeys[index];
+        } else if (state.hotkeys[index] != HotkeyBinding{}) {
+            state.hotkeys[index].modifiers |= MOD_NOREPEAT;
+        }
     }
     return state;
 }
