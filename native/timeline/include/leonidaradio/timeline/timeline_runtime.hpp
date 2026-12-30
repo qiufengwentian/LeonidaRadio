@@ -43,6 +43,9 @@ enum class TimelineCaptionChannel : std::uint8_t {
     bottom_caption = 0,
     police = 1,
     lyrics = 2,
+    // 汽车电台与回落的行人对白共用中下显示区域，语言解析仍使用各自独立通道。
+    radio = bottom_caption,
+    pedestrian = 3,
 };
 
 struct TimelineDisplayPolicy {
@@ -51,13 +54,18 @@ struct TimelineDisplayPolicy {
     settings::MissingTranslationPolicy missing =
         settings::MissingTranslationPolicy::fallback_original;
     TimelineCaptionChannel channel = TimelineCaptionChannel::bottom_caption;
+    // Effective caption locale used by localized query ports. Formatting keeps
+    // using the cue text, while the runtime treats a locale change as a new
+    // query revision so an in-flight older-language result cannot publish.
+    std::string locale;
 };
 
 [[nodiscard]] inline bool operator==(
     const TimelineDisplayPolicy& left,
     const TimelineDisplayPolicy& right) noexcept {
     return left.mode == right.mode && left.order == right.order &&
-           left.missing == right.missing && left.channel == right.channel;
+           left.missing == right.missing && left.channel == right.channel &&
+           left.locale == right.locale;
 }
 
 // Pure caption formatting result for one raw timeline cue under a display
@@ -101,9 +109,84 @@ struct TimelineStatus {
     }
 };
 
+using TimelineDisplayPolicyListener =
+    std::function<void(std::uint64_t, const TimelineDisplayPolicy&)>;
+
 struct TimelineQueryPort {
+    // Keep the loader reference alive until after the std::function members have
+    // destroyed the DLL-side PortLease and its callback managers.
+    hud::detail::PortModulePin module_pin;
     std::function<resources::QueryResult(const std::string& audio_id, double position_seconds)>
         query_at_seconds;
+    // Backward-compatible localized seam. Query implementations receive the
+    // runtime's verified resource identity, playback position and complete
+    // display policy. The policy carries the effective locale and caption
+    // channel, allowing the runtime to re-query the same cue after a language
+    // change and reject results tied to an older policy revision.
+    std::function<resources::QueryResult(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double position_seconds,
+        const TimelineDisplayPolicy& policy)>
+        query_at_seconds_for_policy;
+    // Optional backward-compatible display-policy binding. The provider keeps
+    // only the weak lifetime token plus an invoker; a runtime owns the strong
+    // token and therefore remains alive for every accepted invocation.
+    std::function<void(
+        std::weak_ptr<void>,
+        TimelineDisplayPolicyListener)>
+        bind_display_policy;
+
+    TimelineQueryPort() = default;
+    TimelineQueryPort(const TimelineQueryPort& other) {
+        if (!module_pin.retain_from(other.module_pin)) {
+            throw std::runtime_error("module pin retain failed");
+        }
+        query_at_seconds = other.query_at_seconds;
+        query_at_seconds_for_policy = other.query_at_seconds_for_policy;
+        bind_display_policy = other.bind_display_policy;
+    }
+    TimelineQueryPort(TimelineQueryPort&& other) noexcept
+        : module_pin(std::move(other.module_pin)),
+          query_at_seconds(std::move(other.query_at_seconds)),
+          query_at_seconds_for_policy(
+              std::move(other.query_at_seconds_for_policy)),
+          bind_display_policy(std::move(other.bind_display_policy)) {}
+    TimelineQueryPort& operator=(const TimelineQueryPort& other) {
+        if (this != &other) {
+            TimelineQueryPort temp(other);
+            swap(temp);
+        }
+        return *this;
+    }
+    TimelineQueryPort& operator=(TimelineQueryPort&& other) noexcept {
+        if (this != &other) {
+            clear_callbacks();
+            module_pin = std::move(other.module_pin);
+            query_at_seconds = std::move(other.query_at_seconds);
+            query_at_seconds_for_policy =
+                std::move(other.query_at_seconds_for_policy);
+            bind_display_policy = std::move(other.bind_display_policy);
+        }
+        return *this;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return static_cast<bool>(query_at_seconds) ||
+               static_cast<bool>(query_at_seconds_for_policy);
+    }
+    void swap(TimelineQueryPort& other) noexcept {
+        query_at_seconds.swap(other.query_at_seconds);
+        query_at_seconds_for_policy.swap(
+            other.query_at_seconds_for_policy);
+        bind_display_policy.swap(other.bind_display_policy);
+        std::swap(module_pin.handle, other.module_pin.handle);
+    }
+    void clear_callbacks() noexcept {
+        query_at_seconds = {};
+        query_at_seconds_for_policy = {};
+        bind_display_policy = {};
+        module_pin.release_handle();
+    }
 };
 
 struct TimelinePresentationObservation {

@@ -35,18 +35,93 @@ bool is_english_subtitle_locale(std::string_view locale) noexcept {
            (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
 }
 
-std::string effective_subtitle_locale(
-    const settings::ResourceSnapshot& snapshot,
-    const std::string& system_preferred) noexcept {
-    if (snapshot.selected_locale.has_value() &&
-        !snapshot.selected_locale->empty()) {
-        return *snapshot.selected_locale;
+std::string canonical_caption_locale(std::string_view locale) {
+    if (locale.empty()) {
+        return {};
     }
-    if (!snapshot.preferred_locale.empty()) {
-        return snapshot.preferred_locale;
+    std::wstring wide;
+    wide.reserve(locale.size());
+    for (const unsigned char character : locale) {
+        if (character >= 0x80u) {
+            return {};
+        }
+        wide.push_back(static_cast<wchar_t>(character));
     }
-    return system_preferred;
+    return preferred_locale_from_locale_name(wide);
 }
+
+}  // namespace
+
+std::vector<std::string> installed_caption_locales(
+    const settings::ResourceSnapshot& resources) {
+    std::vector<std::string> locales;
+    if (resources.availability !=
+        settings::ResourceServiceAvailability::ready) {
+        return locales;
+    }
+    for (const settings::ResourcePackSnapshot& pack : resources.packs) {
+        if (!pack.selectable || pack.locale.empty() ||
+            std::find(locales.begin(), locales.end(), pack.locale) !=
+                locales.end()) {
+            continue;
+        }
+        locales.push_back(pack.locale);
+    }
+    return locales;
+}
+
+std::string auto_global_caption_locale(
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred) {
+    const std::vector<std::string> installed =
+        installed_caption_locales(resources);
+    if (installed.empty()) {
+        return {};
+    }
+    const std::string preferred =
+        canonical_caption_locale(system_preferred);
+    if (!preferred.empty()) {
+        for (const std::string& locale : installed) {
+            if (canonical_caption_locale(locale) == preferred) {
+                return locale;
+            }
+        }
+    }
+    for (const std::string& locale : installed) {
+        if (is_english_subtitle_locale(locale)) {
+            return locale;
+        }
+    }
+    return {};
+}
+
+std::string effective_caption_locale(
+    const settings::SettingsState& state,
+    timeline::TimelineCaptionChannel channel,
+    const settings::ResourceSnapshot& resources,
+    const std::string& system_preferred) noexcept {
+    settings::CaptionChannel settings_channel;
+    if (channel == timeline::TimelineCaptionChannel::police) {
+        settings_channel = settings::CaptionChannel::police;
+    } else if (channel == timeline::TimelineCaptionChannel::lyrics) {
+        settings_channel = settings::CaptionChannel::lyrics;
+    } else if (channel == timeline::TimelineCaptionChannel::pedestrian) {
+        settings_channel = settings::CaptionChannel::pedestrian;
+    } else {
+        settings_channel = settings::CaptionChannel::radio;
+    }
+    const auto& inherited = state.channel_languages[static_cast<std::size_t>(
+        settings_channel)];
+    if (!inherited.empty()) {
+        return inherited;
+    }
+    if (state.subtitle_language_manual && !state.subtitle_language.empty()) {
+        return state.subtitle_language;
+    }
+    return auto_global_caption_locale(resources, system_preferred);
+}
+
+namespace {
 
 timeline::TimelineDisplayPolicy display_policy_for(
     const settings::SettingsState& state,
@@ -64,6 +139,7 @@ timeline::TimelineDisplayPolicy display_policy_for(
                 : state.lyrics_mode;
             break;
         case timeline::TimelineCaptionChannel::bottom_caption:
+        case timeline::TimelineCaptionChannel::pedestrian:
         default:
             mode = state.bottom_caption_mode;
             break;
@@ -219,7 +295,14 @@ std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
     std::vector<std::wstring> tokens;
     std::size_t start = 0;
     while (start <= locale_name.size()) {
-        const std::size_t separator = locale_name.find(L'-', start);
+        const std::size_t dash = locale_name.find(L'-', start);
+        const std::size_t underscore = locale_name.find(L'_', start);
+        const std::size_t separator =
+            dash == std::wstring_view::npos
+                ? underscore
+                : underscore == std::wstring_view::npos
+                    ? dash
+                    : std::min(dash, underscore);
         const std::size_t end =
             separator == std::wstring_view::npos ? locale_name.size() : separator;
         if (end > start) {
@@ -237,53 +320,84 @@ std::vector<std::wstring> split_locale_name(std::wstring_view locale_name) {
 
 std::string preferred_locale_from_locale_name(
     std::wstring_view locale_name) noexcept {
-    if (locale_name.empty()) {
-        return {};
-    }
-    const std::vector<std::wstring> tokens = split_locale_name(locale_name);
-    if (tokens.empty()) {
-        return {};
-    }
-    const std::wstring language = lowercase_wide(tokens.front());
-    std::wstring script;
-    std::wstring region;
-    for (std::size_t index = 1; index < tokens.size(); ++index) {
-        const std::wstring token = tokens[index];
-        const bool alpha = !token.empty() &&
-            std::all_of(token.begin(), token.end(), [](wchar_t character) {
-                return (character >= L'a' && character <= L'z') ||
-                    (character >= L'A' && character <= L'Z');
-            });
-        if (alpha && token.size() == 4 && script.empty()) {
-            script = uppercase_wide(token);
-            continue;
+    try {
+        if (locale_name.empty()) {
+            return {};
         }
-        if (alpha && token.size() == 2 && region.empty()) {
-            region = uppercase_wide(token);
-            continue;
+        const std::vector<std::wstring> tokens =
+            split_locale_name(locale_name);
+        if (tokens.empty()) {
+            return {};
         }
-    }
-    if (language == L"zh") {
-        // script 与 region 都按全大写归一，判定必须使用同一形式，
-        // 否则显式 script 会被忽略（例如 zh-Hant-CN 会落到 zh-Hans）。
-        if (script == L"HANT") {
-            return "zh-Hant";
+        const std::wstring language =
+            lowercase_wide(tokens.front());
+        const bool valid_language =
+            language.size() >= 2 && language.size() <= 3 &&
+            std::all_of(
+                language.begin(), language.end(),
+                [](wchar_t character) {
+                    return character >= L'a' && character <= L'z';
+                });
+        if (!valid_language) {
+            return {};
         }
-        if (script == L"HANS") {
+        std::wstring script;
+        std::wstring region;
+        bool numeric_region = false;
+        for (std::size_t index = 1; index < tokens.size(); ++index) {
+            const std::wstring token = tokens[index];
+            const bool alpha = !token.empty() &&
+                std::all_of(
+                    token.begin(), token.end(), [](wchar_t character) {
+                        return (character >= L'a' && character <= L'z') ||
+                               (character >= L'A' && character <= L'Z');
+                    });
+            const bool digits = !token.empty() &&
+                std::all_of(
+                    token.begin(), token.end(), [](wchar_t character) {
+                        return character >= L'0' && character <= L'9';
+                    });
+            if (alpha && token.size() == 4 && script.empty()) {
+                script = uppercase_wide(token);
+                continue;
+            }
+            if (alpha && token.size() == 2 && region.empty()) {
+                region = uppercase_wide(token);
+                continue;
+            }
+            if (digits && token.size() == 3 && region.empty()) {
+                region = token;
+                numeric_region = true;
+                continue;
+            }
+        }
+        if (language == L"zh") {
+            // script 与 region 都按全大写归一，判定必须使用同一形式，
+            // 否则显式 script 会被忽略（例如 zh-Hant-CN 会落到 zh-Hans）。
+            if (script == L"HANT") {
+                return "zh-Hant";
+            }
+            if (script == L"HANS") {
+                return "zh-Hans";
+            }
+            if (region == L"TW" || region == L"HK" ||
+                region == L"MO") {
+                return "zh-Hant";
+            }
             return "zh-Hans";
         }
-        if (region == L"TW" || region == L"HK" || region == L"MO") {
-            return "zh-Hant";
+        std::wstring normalized = language;
+        if (!script.empty()) {
+            normalized += L"-";
+            normalized += script;
+        } else if (numeric_region && !region.empty()) {
+            normalized += L"-";
+            normalized += region;
         }
-        return "zh-Hans";
+        return wide_to_utf8(normalized);
+    } catch (...) {
+        return {};
     }
-    if (language == L"ko") {
-        return "ko";
-    }
-    if (language == L"ru") {
-        return "ru";
-    }
-    return {};
 }
 
 std::string preferred_locale_from_system() noexcept {
@@ -301,19 +415,6 @@ std::string preferred_locale_from_system() noexcept {
 bool is_english_subtitle_locale(std::string_view locale) noexcept {
     return locale.rfind("en", 0) == 0 &&
            (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
-}
-
-std::string effective_subtitle_locale(
-    const settings::ResourceSnapshot& snapshot,
-    const std::string& system_preferred) noexcept {
-    if (snapshot.selected_locale.has_value() &&
-        !snapshot.selected_locale->empty()) {
-        return *snapshot.selected_locale;
-    }
-    if (!snapshot.preferred_locale.empty()) {
-        return snapshot.preferred_locale;
-    }
-    return system_preferred;
 }
 
 namespace {
@@ -372,6 +473,11 @@ bool same_settings_state(
     const settings::SettingsState& right) noexcept {
     return left.schema_version == right.schema_version &&
            left.ui_language == right.ui_language &&
+           left.ui_language_manual == right.ui_language_manual &&
+           left.subtitle_language_manual ==
+               right.subtitle_language_manual &&
+           left.subtitle_language == right.subtitle_language &&
+           left.channel_languages == right.channel_languages &&
            left.han_spacing_percent == right.han_spacing_percent &&
            left.lyrics_mode == right.lyrics_mode &&
            left.bottom_caption_mode == right.bottom_caption_mode &&
@@ -379,7 +485,8 @@ bool same_settings_state(
            left.missing_translation_policy ==
                right.missing_translation_policy &&
            left.police_caption_mode == right.police_caption_mode &&
-           left.lyrics_mode_explicit == right.lyrics_mode_explicit;
+           left.lyrics_mode_explicit == right.lyrics_mode_explicit &&
+           left.startup_update_check == right.startup_update_check;
 }
 
 // Owns the loader reference that keeps the module mapped while callback
@@ -484,10 +591,17 @@ struct HudPresentationCoordinator::Impl {
     bool last_cue_visible = false;
     timeline::TimelineCaptionChannel cached_cue_channel =
         timeline::TimelineCaptionChannel::bottom_caption;
+    std::string cached_cue_locale;
     std::atomic<HANDLE> stop_event{nullptr};
     HMODULE worker_module = nullptr;
     std::atomic<HANDLE> worker_thread{nullptr};
     std::size_t external_port_references = 0;
+    struct TimelinePolicyBinding {
+        std::weak_ptr<void> lifetime;
+        timeline::TimelineDisplayPolicyListener listener;
+    };
+    std::vector<TimelinePolicyBinding> timeline_policy_bindings;
+    std::uint64_t timeline_policy_sequence = 0;
 
     ~Impl() noexcept {
         const HANDLE stop_handle = stop_event.exchange(nullptr, std::memory_order_acq_rel);
@@ -666,11 +780,105 @@ struct HudPresentationCoordinator::Impl {
         commit_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
 
+    void bind_timeline_display_policy(
+        std::weak_ptr<void> lifetime,
+        timeline::TimelineDisplayPolicyListener listener) noexcept {
+        if (!listener) {
+            return;
+        }
+        try {
+            std::lock_guard lock(mutex);
+            if (stop_signal.load(std::memory_order_acquire) || exited) {
+                return;
+            }
+            timeline_policy_bindings.erase(
+                std::remove_if(
+                    timeline_policy_bindings.begin(),
+                    timeline_policy_bindings.end(),
+                    [](const TimelinePolicyBinding& binding) {
+                        return binding.lifetime.expired();
+                    }),
+                timeline_policy_bindings.end());
+            timeline_policy_bindings.push_back(
+                TimelinePolicyBinding{
+                    std::move(lifetime),
+                    std::move(listener),
+                });
+        } catch (...) {
+        }
+    }
+
+    void dispatch_timeline_policy_update(
+        std::uint64_t sequence,
+        const settings::SettingsState& state) noexcept {
+        try {
+            std::string system_preferred;
+            std::shared_ptr<settings::SettingsController> controller;
+            std::shared_ptr<LanguageResourceService> service;
+            std::vector<TimelinePolicyBinding> bindings;
+            {
+                std::lock_guard lock(mutex);
+                if (stop_signal.load(std::memory_order_acquire) ||
+                    exited) {
+                    return;
+                }
+                timeline_policy_bindings.erase(
+                    std::remove_if(
+                        timeline_policy_bindings.begin(),
+                        timeline_policy_bindings.end(),
+                        [](const TimelinePolicyBinding& binding) {
+                            return binding.lifetime.expired();
+                        }),
+                    timeline_policy_bindings.end());
+                if (timeline_policy_bindings.empty()) {
+                    return;
+                }
+                system_preferred = system_subtitle_preferred;
+                controller = settings_controller;
+                service = resource_service;
+                bindings = timeline_policy_bindings;
+            }
+
+            settings::ResourceSnapshot resources;
+            if (service != nullptr) {
+                resources = service->snapshot();
+            } else if (controller != nullptr) {
+                resources = controller->resource_snapshot();
+            }
+
+            const timeline::TimelineCaptionChannel channels[] = {
+                timeline::TimelineCaptionChannel::bottom_caption,
+                timeline::TimelineCaptionChannel::police,
+                timeline::TimelineCaptionChannel::lyrics,
+                timeline::TimelineCaptionChannel::pedestrian,
+            };
+            for (const TimelinePolicyBinding& binding : bindings) {
+                const std::shared_ptr<void> lifetime =
+                    binding.lifetime.lock();
+                if (!lifetime) {
+                    continue;
+                }
+                for (const auto channel : channels) {
+                    const std::string locale = effective_caption_locale(
+                        state, channel, resources, system_preferred);
+                    timeline::TimelineDisplayPolicy policy =
+                        display_policy_for(state, locale, channel);
+                    policy.locale = locale;
+                    try {
+                        binding.listener(sequence, policy);
+                    } catch (...) {
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     bool apply_settings(
         const settings::SettingsState& state,
         hud::HudScene& applied_scene) noexcept {
         try {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             if (stop_signal.load(std::memory_order_acquire) || overlay == nullptr) {
                 return false;
             }
@@ -678,11 +886,18 @@ struct HudPresentationCoordinator::Impl {
                 diagnostics.last_error = "HUD overlay is unavailable";
                 return false;
             }
+            const auto finish_apply = [&]() {
+                const std::uint64_t sequence =
+                    ++timeline_policy_sequence;
+                lock.unlock();
+                dispatch_timeline_policy_update(sequence, state);
+                return true;
+            };
             if (settings_accepted && has_published_scene &&
                 same_settings_state(settings_state, state)) {
                 applied_scene = published_scene;
                 diagnostics.settings_active = true;
-                return true;
+                return finish_apply();
             }
             if (has_timeline_scene && has_cached_cue_commit &&
                 cached_cue.has_value() &&
@@ -690,8 +905,12 @@ struct HudPresentationCoordinator::Impl {
                     commit_epoch.load(std::memory_order_acquire)) {
                 const hud::HudScene previous_timeline_scene = timeline_scene;
                 const bool previous_visible = last_cue_visible;
+                const std::string& cue_locale =
+                    !cached_cue_locale.empty()
+                        ? cached_cue_locale
+                        : effective_subtitle_locale;
                 const auto policy = display_policy_for(
-                    state, effective_subtitle_locale, cached_cue_channel);
+                    state, cue_locale, cached_cue_channel);
                 const auto formatted =
                     timeline::format_caption(*cached_cue, policy);
                 timeline_scene = formatted.visible
@@ -718,7 +937,7 @@ struct HudPresentationCoordinator::Impl {
                 settings_accepted = true;
                 diagnostics.settings_active = true;
                 applied_scene = published_scene;
-                return true;
+                return finish_apply();
             }
             if (!publish_locked(false, state)) {
                 diagnostics.last_error = "HUD settings port rejected state";
@@ -728,7 +947,7 @@ struct HudPresentationCoordinator::Impl {
             settings_accepted = true;
             diagnostics.settings_active = true;
             applied_scene = published_scene;
-            return true;
+            return finish_apply();
         } catch (...) {
             try {
                 std::lock_guard lock(mutex);
@@ -757,6 +976,7 @@ struct HudPresentationCoordinator::Impl {
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
             const auto previous_channel = cached_cue_channel;
+            const std::string previous_locale = cached_cue_locale;
             timeline_scene = scene;
             has_timeline_scene = true;
             cached_cue.reset();
@@ -764,6 +984,7 @@ struct HudPresentationCoordinator::Impl {
             has_cached_cue_commit = false;
             cached_cue_channel =
                 timeline::TimelineCaptionChannel::bottom_caption;
+            cached_cue_locale.clear();
             last_cue_visible = scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
@@ -773,6 +994,7 @@ struct HudPresentationCoordinator::Impl {
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
                 cached_cue_channel = previous_channel;
+                cached_cue_locale = previous_locale;
                 return false;
             }
             return true;
@@ -807,8 +1029,12 @@ struct HudPresentationCoordinator::Impl {
             template_scene.font_path = font_path;
             template_scene.spacing_percent = settings_state.han_spacing_percent;
             const auto channel = policy.channel;
+            const std::string cue_locale =
+                !policy.locale.empty()
+                    ? policy.locale
+                    : effective_subtitle_locale;
             const auto effective_policy = display_policy_for(
-                settings_state, effective_subtitle_locale, channel);
+                settings_state, cue_locale, channel);
             const auto formatted =
                 timeline::format_caption(cue, effective_policy);
             const hud::HudScene previous_scene = timeline_scene;
@@ -818,6 +1044,7 @@ struct HudPresentationCoordinator::Impl {
             const bool had_cached_commit = has_cached_cue_commit;
             const bool previous_visible = last_cue_visible;
             const auto previous_channel = cached_cue_channel;
+            const std::string previous_locale = cached_cue_locale;
             timeline_scene = scene.visible && formatted.visible
                 ? visible_scene(
                       template_scene, formatted.first_line,
@@ -828,6 +1055,7 @@ struct HudPresentationCoordinator::Impl {
             cached_cue_epoch = publish_epoch;
             has_cached_cue_commit = true;
             cached_cue_channel = channel;
+            cached_cue_locale = cue_locale;
             last_cue_visible = timeline_scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
@@ -837,6 +1065,7 @@ struct HudPresentationCoordinator::Impl {
                 has_cached_cue_commit = had_cached_commit;
                 last_cue_visible = previous_visible;
                 cached_cue_channel = previous_channel;
+                cached_cue_locale = previous_locale;
                 return false;
             }
             return true;
@@ -888,6 +1117,78 @@ struct HudPresentationCoordinator::Impl {
         } catch (...) {
         }
         return observation;
+    }
+
+    std::string active_caption_locale(
+        timeline::TimelineCaptionChannel channel) const noexcept {
+        try {
+            settings::SettingsState state;
+            std::string system_preferred;
+            std::shared_ptr<settings::SettingsController> controller;
+            std::shared_ptr<LanguageResourceService> service;
+            {
+                std::lock_guard lock(mutex);
+                if (stop_signal.load(std::memory_order_acquire) ||
+                    exited) {
+                    return {};
+                }
+                state = settings_state;
+                system_preferred = system_subtitle_preferred;
+                controller = settings_controller;
+                service = resource_service;
+            }
+            settings::ResourceSnapshot resources;
+            if (controller != nullptr) {
+                resources = controller->resource_snapshot();
+            } else if (service != nullptr) {
+                resources = service->snapshot();
+            }
+            return effective_caption_locale(
+                state, channel, resources, system_preferred);
+        } catch (...) {
+            return {};
+        }
+    }
+
+    resources::QueryResult query_at_time_for_policy(
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double position_seconds,
+        const timeline::TimelineDisplayPolicy& policy) const noexcept {
+        resources::QueryResult result;
+        try {
+            std::shared_ptr<LanguageResourceService> service;
+            {
+                std::lock_guard lock(mutex);
+                if (stop_signal.load(std::memory_order_acquire) ||
+                    !production_resources || !started || exited) {
+                    result.error = resources::ResourceError::query_failed;
+                    return result;
+                }
+                service = resource_service;
+            }
+            const std::string locale = !policy.locale.empty()
+                ? policy.locale
+                : active_caption_locale(policy.channel);
+            if (service == nullptr || locale.empty()) {
+                result.error = resources::ResourceError::query_failed;
+                return result;
+            }
+            const resources::ManagerError error =
+                service->query_at_time_by_locale(
+                    locale, resource_id, audio_id, position_seconds,
+                    result);
+            if (error != resources::ManagerError::none &&
+                result.error == resources::ResourceError::none) {
+                result.cue.reset();
+                result.error = resources::ResourceError::query_failed;
+            }
+            return result;
+        } catch (...) {
+            result = {};
+            result.error = resources::ResourceError::query_failed;
+            return result;
+        }
     }
 
     void release_external_references() noexcept {
@@ -1176,9 +1477,8 @@ struct HudPresentationCoordinator::Impl {
                 shared_controller->resource_snapshot();
             {
                 std::lock_guard lock(mutex);
-                effective_subtitle_locale = ::leonidaradio::runtime::
-                    effective_subtitle_locale(
-                        resources, system_subtitle_preferred);
+                effective_subtitle_locale = auto_global_caption_locale(
+                    resources, system_subtitle_preferred);
             }
             bool selected = false;
             for (const auto& pack : resources.packs) {
@@ -1419,6 +1719,7 @@ bool HudPresentationCoordinator::start(
             impl->template_scene = {};
             impl->timeline_scene = {};
             impl->cached_cue.reset();
+            impl->cached_cue_locale.clear();
             impl->commit_epoch.store(0, std::memory_order_release);
             impl->cached_cue_epoch = 0;
             impl->has_cached_cue_commit = false;
@@ -1633,6 +1934,7 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->template_scene = {};
             impl->timeline_scene = {};
             impl->cached_cue.reset();
+            impl->cached_cue_locale.clear();
             impl->commit_epoch.store(0, std::memory_order_release);
             impl->cached_cue_epoch = 0;
             impl->has_cached_cue_commit = false;
@@ -1703,6 +2005,55 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
         return {};
     }
     return port;
+}
+
+timeline::TimelineQueryPort
+HudPresentationCoordinator::timeline_query_port() noexcept {
+    timeline::TimelineQueryPort port;
+    if (impl_ == nullptr) {
+        return port;
+    }
+    try {
+        auto lease = impl_->acquire_port_lease(true);
+        if (lease == nullptr) {
+            return port;
+        }
+        HMODULE module_pin = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
+                &module_pin)) {
+            return port;
+        }
+        port.module_pin = hud::detail::PortModulePin(module_pin);
+        port.query_at_seconds_for_policy = [lease, impl = impl_](
+                                               const std::string& resource_id,
+                                               const std::string& audio_id,
+                                               double position_seconds,
+                                               const timeline::TimelineDisplayPolicy& policy) {
+            (void)lease;
+            return impl->query_at_time_for_policy(
+                resource_id, audio_id, position_seconds, policy);
+        };
+        port.bind_display_policy = [lease, impl = impl_](
+                                       std::weak_ptr<void> lifetime,
+                                       timeline::TimelineDisplayPolicyListener listener) {
+            (void)lease;
+            impl->bind_timeline_display_policy(
+                std::move(lifetime), std::move(listener));
+        };
+    } catch (...) {
+        return {};
+    }
+    return port;
+}
+
+std::string HudPresentationCoordinator::active_caption_locale(
+    timeline::TimelineCaptionChannel channel) const noexcept {
+    if (impl_ == nullptr) {
+        return {};
+    }
+    return impl_->active_caption_locale(channel);
 }
 
 settings::HudApplyPort HudPresentationCoordinator::settings_port() noexcept {
@@ -1806,6 +2157,134 @@ resources::ManagerError HudPresentationCoordinator::query_selected_at_time(
     }
 }
 
+resources::ManagerError HudPresentationCoordinator::query_at_time_by_locale(
+    const std::string& locale,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double position_seconds,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || locale.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_at_time_by_locale(
+            locale, resource_id, audio_id, position_seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_by_cue_id_by_locale(
+    const std::string& locale,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || locale.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_by_cue_id_by_locale(
+            locale, resource_id, audio_id, cue_id, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_at_time_by_path(
+    const std::filesystem::path& path,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    double position_seconds,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || path.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_at_time_by_path(
+            path, resource_id, audio_id, position_seconds, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
+resources::ManagerError HudPresentationCoordinator::query_by_cue_id_by_path(
+    const std::filesystem::path& path,
+    const std::string& resource_id,
+    const std::string& audio_id,
+    const std::string& cue_id,
+    resources::QueryResult& result) const noexcept {
+    result = {};
+    if (impl_ == nullptr || path.empty()) {
+        return resources::ManagerError::invalid_state;
+    }
+    try {
+        std::shared_ptr<LanguageResourceService> service;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stop_signal.load(std::memory_order_acquire) ||
+                !impl_->production_resources || !impl_->started ||
+                impl_->exited) {
+                return resources::ManagerError::invalid_state;
+            }
+            service = impl_->resource_service;
+        }
+        if (service == nullptr) {
+            return resources::ManagerError::invalid_state;
+        }
+        return service->query_by_cue_id_by_path(
+            path, resource_id, audio_id, cue_id, result);
+    } catch (...) {
+        result = {};
+        return resources::ManagerError::query_failed;
+    }
+}
+
 CoordinatorDiagnostics HudPresentationCoordinator::diagnostics() const noexcept {
     if (impl_ == nullptr) {
         return {};
@@ -1820,6 +2299,19 @@ hud::HudScene HudPresentationCoordinator::current_scene() const noexcept {
     }
     std::lock_guard lock(impl_->mutex);
     return impl_->current_scene;
+}
+
+std::weak_ptr<settings::SettingsController>
+HudPresentationCoordinator::settings_controller() const noexcept {
+    if (impl_ == nullptr) {
+        return {};
+    }
+    try {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->settings_controller;
+    } catch (...) {
+        return {};
+    }
 }
 
 void HudPresentationCoordinator::request_stop() noexcept {
