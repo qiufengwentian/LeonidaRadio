@@ -131,6 +131,9 @@ public:
         resources::QueryResult& result) const noexcept;
     [[nodiscard]] CoordinatorDiagnostics diagnostics() const noexcept;
     [[nodiscard]] hud::HudScene current_scene() const noexcept;
+    // 返回内部唯一控制器的弱引用，不延长其生命周期。
+    [[nodiscard]] std::weak_ptr<settings::SettingsController>
+    settings_controller() const noexcept;
 
     void request_stop() noexcept;
     [[nodiscard]] bool wait_until_ready(std::uint32_t timeout_ms) noexcept;

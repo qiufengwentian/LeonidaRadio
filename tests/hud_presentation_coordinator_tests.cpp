@@ -2421,6 +2421,134 @@ void test_locale_caption_query_switch() {
     CHECK(guard.coordinator->wait_until_exited(5000));
 }
 
+void test_settings_controller_locale_refresh() {
+    require_desktop_environment();
+    LocaleCaptionPackFixture packs;
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start_with_production_resources(
+        GetModuleHandleW(nullptr),
+        overlay.overlay,
+        &capture_log,
+        &logs));
+    CHECK(guard.coordinator->wait_until_ready(30000));
+
+    std::shared_ptr<leonidaradio::settings::SettingsController> controller =
+        guard.coordinator->settings_controller().lock();
+    CHECK(controller != nullptr);
+    if (controller == nullptr) {
+        return;
+    }
+    const auto request_and_wait = [&](const fs::path& directory,
+                                      std::size_t expected_packs) {
+        CHECK(guard.coordinator->request_resource(
+            leonidaradio::settings::ResourceRequest{
+                leonidaradio::settings::ResourceRequestKind::select_directory,
+                directory.wstring(),
+                "",
+            }));
+        CHECK(wait_until([&]() {
+            const auto service =
+                guard.coordinator->resource_snapshot();
+            const auto settings = controller->resource_snapshot();
+            return !service.task.running &&
+                   service.packs.size() == expected_packs &&
+                   settings.packs.size() == expected_packs;
+        }, 15000));
+    };
+    request_and_wait(packs.zh_hans(), 1);
+    request_and_wait(packs.russian(), 2);
+
+    using leonidaradio::settings::CaptionChannel;
+    using leonidaradio::timeline::TimelineCaptionChannel;
+    using leonidaradio::timeline::TimelineDisplayPolicy;
+    CHECK(controller->set_global_subtitle_language("zh-Hans"));
+    CHECK(controller->set_channel_language(
+        CaptionChannel::police, "zh-Hans"));
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::bottom_caption) == "zh-Hans");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::police) == "zh-Hans");
+
+    auto scenes = guard.coordinator->timeline_port();
+    auto query = guard.coordinator->timeline_query_port();
+    const leonidaradio::resources::ExpectedIdentity expected{
+        "radio",
+        kOfficialRadioAudioRevision,
+    };
+    std::unique_ptr<leonidaradio::timeline::TimelineRuntime> runtime;
+    CHECK(leonidaradio::timeline::TimelineRuntime::start(
+              expected,
+              std::move(query),
+              std::move(scenes),
+              timeline_scene(fixture.font_path(), L"TEMPLATE"),
+              runtime) ==
+          leonidaradio::timeline::TimelineStartError::none);
+    CHECK(runtime != nullptr);
+    if (runtime == nullptr) {
+        return;
+    }
+
+    TimelineDisplayPolicy policy;
+    policy.channel = TimelineCaptionChannel::bottom_caption;
+    policy.locale =
+        guard.coordinator->active_caption_locale(policy.channel);
+    CHECK(policy.locale == "zh-Hans");
+    CHECK(runtime->set_display_policy(policy));
+    runtime->submit_playback(leonidaradio::timeline::PlaybackSnapshot{
+        .audio_id = "fictional_demo_radio_01",
+        .audio_revision = kOfficialRadioAudioRevision,
+        .position_ms = 1000,
+        .playing = true,
+    });
+    CHECK(runtime->wait_until_applied(5000));
+    CHECK(wait_until([&]() {
+        const auto scene = guard.coordinator->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines.front().text == L"ZH-CURRENT-01";
+    }, 3000));
+
+    CHECK(controller->set_global_subtitle_language("ru"));
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::bottom_caption) == "ru");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::police) == "zh-Hans");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::lyrics) == "ru");
+    CHECK(guard.coordinator->active_caption_locale(
+              TimelineCaptionChannel::pedestrian) == "ru");
+    CHECK(wait_until([&]() {
+        const auto scene = guard.coordinator->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines.front().text == L"RU-CURRENT-01";
+    }, 3000));
+
+    runtime->submit_playback(leonidaradio::timeline::PlaybackSnapshot{
+        .audio_id = "fictional_demo_radio_01",
+        .audio_revision = kOfficialRadioAudioRevision,
+        .position_ms = 3000,
+        .playing = true,
+    });
+    CHECK(runtime->wait_until_applied(5000));
+    CHECK(wait_until([&]() {
+        const auto scene = guard.coordinator->current_scene();
+        return scene.visible && scene.lines.size() == 1 &&
+               scene.lines.front().text == L"RU-NEXT-02";
+    }, 3000));
+
+    runtime->request_stop();
+    (void)runtime->wait_until_stopped(5000);
+    runtime.reset();
+    controller.reset();
+    guard.coordinator->request_stop();
+    CHECK(guard.coordinator->wait_until_exited(5000));
+}
+
 void test_start_failure_cleanup(const std::string& dll_argument) {
     require_desktop_environment();
     InstalledFixture fixture(-40);
@@ -2718,6 +2846,8 @@ int main(int argc, char** argv) {
             test_channel_language_resolution();
         } else if (scenario == "locale-caption-query-switch") {
             test_locale_caption_query_switch();
+        } else if (scenario == "controller-locale-refresh") {
+            test_settings_controller_locale_refresh();
         } else if (scenario == "start-failure-cleanup") {
             test_start_failure_cleanup(dll_argument);
         } else if (scenario == "timeline-query-port-pin-order") {

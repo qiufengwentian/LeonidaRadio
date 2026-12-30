@@ -840,10 +840,10 @@ struct HudPresentationCoordinator::Impl {
             }
 
             settings::ResourceSnapshot resources;
-            if (controller != nullptr) {
-                resources = controller->resource_snapshot();
-            } else if (service != nullptr) {
+            if (service != nullptr) {
                 resources = service->snapshot();
+            } else if (controller != nullptr) {
+                resources = controller->resource_snapshot();
             }
 
             const timeline::TimelineCaptionChannel channels[] = {
@@ -2299,6 +2299,19 @@ hud::HudScene HudPresentationCoordinator::current_scene() const noexcept {
     }
     std::lock_guard lock(impl_->mutex);
     return impl_->current_scene;
+}
+
+std::weak_ptr<settings::SettingsController>
+HudPresentationCoordinator::settings_controller() const noexcept {
+    if (impl_ == nullptr) {
+        return {};
+    }
+    try {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->settings_controller;
+    } catch (...) {
+        return {};
+    }
 }
 
 void HudPresentationCoordinator::request_stop() noexcept {

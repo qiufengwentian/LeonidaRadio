@@ -264,6 +264,7 @@ if(BUILD_TESTING)
       caption-policy-police-channel
       channel-language-resolution
       locale-caption-query-switch
+      controller-locale-refresh
       start-failure-cleanup
       timeline-query-port-pin-order
       preferred-locale
