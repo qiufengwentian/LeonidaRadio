@@ -80,6 +80,31 @@ public:
         const std::string& cue_id,
         resources::QueryResult& result) const noexcept;
 
+    [[nodiscard]] resources::ManagerError query_at_time_by_locale(
+        const std::string& locale,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_by_cue_id_by_locale(
+        const std::string& locale,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_at_time_by_path(
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        double seconds,
+        resources::QueryResult& result) const noexcept;
+    [[nodiscard]] resources::ManagerError query_by_cue_id_by_path(
+        const std::filesystem::path& path,
+        const std::string& resource_id,
+        const std::string& audio_id,
+        const std::string& cue_id,
+        resources::QueryResult& result) const noexcept;
+
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
