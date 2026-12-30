@@ -68,6 +68,7 @@ if(BUILD_TESTING)
         defaults
         caption-policy
         caption-policy-ui
+        channel-languages
         persistence
         hotkey
         captions

@@ -117,6 +117,10 @@ void apply_state_locked(
     const bool changed =
         !control.has_applied_state ||
         state.ui_language != control.applied_state.ui_language ||
+        state.subtitle_language_manual !=
+            control.applied_state.subtitle_language_manual ||
+        state.subtitle_language != control.applied_state.subtitle_language ||
+        state.channel_languages != control.applied_state.channel_languages ||
         state.han_spacing_percent != control.applied_state.han_spacing_percent ||
         state.lyrics_mode != control.applied_state.lyrics_mode ||
         state.lyrics_mode_explicit != control.applied_state.lyrics_mode_explicit ||
@@ -248,6 +252,9 @@ bool same_state(
     const SettingsState& right) noexcept {
     return left.schema_version == right.schema_version &&
         left.ui_language == right.ui_language &&
+        left.subtitle_language_manual == right.subtitle_language_manual &&
+        left.subtitle_language == right.subtitle_language &&
+        left.channel_languages == right.channel_languages &&
         left.han_spacing_percent == right.han_spacing_percent &&
         left.lyrics_mode == right.lyrics_mode &&
         left.lyrics_mode_explicit == right.lyrics_mode_explicit &&
@@ -858,12 +865,19 @@ bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept 
             state.ui_language = redetect_ui_language(control);
             state.ui_language_manual = false;
         } else if (page == SettingsPage::captions) {
+            // 字幕页只重置本页显示字段：全局与四路语言属于语言页，不在此清空。
             state.lyrics_mode = defaults.lyrics_mode;
+            state.lyrics_mode_explicit = defaults.lyrics_mode_explicit;
             state.bottom_caption_mode = defaults.bottom_caption_mode;
             state.bilingual_order = defaults.bilingual_order;
             state.missing_translation_policy = defaults.missing_translation_policy;
             state.police_caption_mode = defaults.police_caption_mode;
             control.preview_channel = PreviewChannel::lyrics;
+        } else if (page == SettingsPage::languages) {
+            // 语言页只重置语言相关字段：全局字幕语言与四路通道覆盖。
+            state.subtitle_language_manual = defaults.subtitle_language_manual;
+            state.subtitle_language = defaults.subtitle_language;
+            state.channel_languages = defaults.channel_languages;
         }
         control.diagnostics.reset_count += 1;
         apply_state_locked(control, state, true);
@@ -893,6 +907,9 @@ bool try_reset_all_state(SettingsControl& control) noexcept {
         SettingsState defaults = default_settings();
         defaults.ui_language = redetect_ui_language(control);
         defaults.ui_language_manual = false;
+        defaults.subtitle_language_manual = false;
+        defaults.subtitle_language.clear();
+        defaults.channel_languages = {};
         apply_state_locked(control, defaults, true);
         succeeded = true;
     } catch (...) {
@@ -1353,6 +1370,126 @@ bool SettingsController::set_ui_language(UiLanguage language) noexcept {
             state.ui_language_manual = true;
         },
         SettingsPage::appearance,
+        std::nullopt,
+        true);
+}
+
+namespace {
+
+// 新选择只允许当前 ready 资源快照里已装可选的语言：
+// 失联占位（selectable=false）与未安装语言一律拒绝。
+bool locale_selectable(
+    const ResourceSnapshot& snapshot,
+    const std::string& locale) noexcept {
+    if (snapshot.availability != ResourceServiceAvailability::ready) {
+        return false;
+    }
+    for (const auto& pack : snapshot.packs) {
+        if (pack.selectable && pack.locale == locale) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 读取控制器当前持有的资源快照：写入与读取都在同一把锁下。
+bool current_locale_selectable(
+    const detail::SettingsControl& control,
+    const std::string& locale) {
+    std::lock_guard lock(control.mutex);
+    return locale_selectable(control.resource_snapshot_value, locale);
+}
+
+}  // namespace
+
+bool SettingsController::set_global_subtitle_language(
+    const std::string& locale) noexcept {
+    if (control_ == nullptr || locale.empty() || locale.size() > 64) {
+        return false;
+    }
+    for (const char character : locale) {
+        const bool allowed =
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '-' || character == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    if (!current_locale_selectable(*control_, locale)) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [locale](SettingsState& state) {
+            state.subtitle_language_manual = true;
+            state.subtitle_language = locale;
+        },
+        SettingsPage::captions,
+        std::nullopt,
+        true);
+}
+
+bool SettingsController::set_global_subtitle_language_auto() noexcept {
+    if (control_ == nullptr) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [](SettingsState& state) {
+            state.subtitle_language_manual = false;
+            state.subtitle_language.clear();
+        },
+        SettingsPage::captions,
+        std::nullopt,
+        true);
+}
+
+bool SettingsController::set_channel_language(
+    CaptionChannel channel,
+    const std::string& locale) noexcept {
+    if (control_ == nullptr ||
+        channel < CaptionChannel::radio ||
+        channel > CaptionChannel::police ||
+        locale.empty() || locale.size() > 64) {
+        return false;
+    }
+    for (const char character : locale) {
+        const bool allowed =
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '-' || character == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    if (!current_locale_selectable(*control_, locale)) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [channel, locale](SettingsState& state) {
+            state.channel_languages[static_cast<std::size_t>(channel)] = locale;
+        },
+        SettingsPage::captions,
+        std::nullopt,
+        true);
+}
+
+bool SettingsController::clear_channel_language(CaptionChannel channel) noexcept {
+    if (control_ == nullptr ||
+        channel < CaptionChannel::radio ||
+        channel > CaptionChannel::police) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [channel](SettingsState& state) {
+            state.channel_languages[static_cast<std::size_t>(channel)].clear();
+        },
+        SettingsPage::captions,
         std::nullopt,
         true);
 }

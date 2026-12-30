@@ -93,6 +93,9 @@ void check(bool condition, const char* expression, int line) {
 bool same_state_values(const SettingsState& left, const SettingsState& right) noexcept {
     return left.schema_version == right.schema_version &&
         left.ui_language == right.ui_language &&
+        left.subtitle_language_manual == right.subtitle_language_manual &&
+        left.subtitle_language == right.subtitle_language &&
+        left.channel_languages == right.channel_languages &&
         left.han_spacing_percent == right.han_spacing_percent &&
         left.lyrics_mode == right.lyrics_mode &&
         left.bottom_caption_mode == right.bottom_caption_mode &&
@@ -2096,6 +2099,183 @@ void test_caption_policy_defaults_persistence_and_runtime_updates() {
     }
 }
 
+void test_channel_language_inheritance_persistence_and_restart() {
+    const std::filesystem::path path = test_config(L"channel-languages");
+    SettingsState defaults;
+    CHECK(load_settings_file(path, defaults) == LoadStatus::defaults);
+    CHECK(!defaults.subtitle_language_manual);
+    CHECK(defaults.subtitle_language.empty());
+    for (const auto channel : leonidaradio::settings::kCaptionChannels) {
+        CHECK(defaults.channel_languages[
+            static_cast<std::size_t>(channel)].empty());
+    }
+
+    const std::string legacy =
+        "{\"schema_version\":1,\"ui_language\":\"en\","
+        "\"ui_language_mode\":\"manual\","
+        "\"lyrics_mode\":\"original\"}\n";
+    write_utf8(path, legacy);
+    SettingsState legacy_state;
+    CHECK(load_settings_file(path, legacy_state) == LoadStatus::loaded);
+    CHECK(legacy_state.ui_language == UiLanguage::english);
+    CHECK(!legacy_state.subtitle_language_manual);
+    CHECK(legacy_state.subtitle_language.empty());
+    for (const auto channel : leonidaradio::settings::kCaptionChannels) {
+        CHECK(legacy_state.channel_languages[
+            static_cast<std::size_t>(channel)].empty());
+    }
+
+    SettingsOptions options;
+    options.config_path = path;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.preferred_ui_languages = [] { return std::vector<std::wstring>{L"zh-CN"}; };
+    // 资源快照：en 已装可选，zh-Hans 失联不可选，ru 根本没装。
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = []() {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::ready;
+        snapshot.packs.push_back(ResourcePackSnapshot{.locale = "en"});
+        snapshot.packs.push_back(
+            ResourcePackSnapshot{.locale = "zh-Hans", .selectable = false});
+        snapshot.preferred_locale = "en";
+        return snapshot;
+    };
+    options.resource_port.observe = [](std::function<void()> wake) {
+        struct State {
+            std::function<void()> wake;
+        };
+        return leonidaradio::settings::ResourceObserverLease(
+            std::make_shared<State>(State{std::move(wake)}));
+    };
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(wait_until(2500, [&]() {
+        return controller->resource_snapshot().availability ==
+            ResourceServiceAvailability::ready;
+    }));
+    CHECK(controller->set_ui_language(UiLanguage::english));
+
+    // 交互只允许已装可选语言：失联的 zh-Hans 与未装的 ru 一律拒绝，
+    // 拒绝后状态与磁盘都不变。
+    const std::string before_reject = read_utf8(path);
+    CHECK(!controller->set_global_subtitle_language("zh-Hans"));
+    CHECK(!controller->set_channel_language(CaptionChannel::lyrics, "ru"));
+    const SettingsState rejected = controller->state();
+    CHECK(!rejected.subtitle_language_manual);
+    CHECK(rejected.subtitle_language.empty());
+    for (const auto channel : leonidaradio::settings::kCaptionChannels) {
+        CHECK(rejected.channel_languages[
+            static_cast<std::size_t>(channel)].empty());
+    }
+    CHECK(read_utf8(path) == before_reject);
+
+    // 已装可选的 en 可以选择。
+    CHECK(controller->set_global_subtitle_language("en"));
+    CHECK(controller->set_channel_language(CaptionChannel::lyrics, "en"));
+    SettingsState updated = controller->state();
+    CHECK(updated.ui_language == UiLanguage::english);
+    CHECK(updated.subtitle_language_manual);
+    CHECK(updated.subtitle_language == "en");
+    CHECK(updated.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)] ==
+          "en");
+    for (const auto channel : leonidaradio::settings::kCaptionChannels) {
+        if (channel != CaptionChannel::lyrics) {
+            CHECK(updated.channel_languages[
+                static_cast<std::size_t>(channel)].empty());
+        }
+    }
+    // 恢复本页按页面隔离：字幕页恢复只重置本页显示字段，
+    // 不得清空语言页的全局与四路语言（状态与磁盘都不变）。
+    // 手设歌词显示模式会置 explicit；恢复本页必须连同该标志回到默认，
+    // 否则英语歌词仍按双语显示，而不是默认原文。
+    CHECK(controller->set_lyrics_mode(CaptionMode::bilingual));
+    CHECK(controller->state().lyrics_mode_explicit);
+    CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
+    CHECK(controller->reset_page(SettingsPage::captions));
+    const SettingsState after_captions_reset = controller->state();
+    CHECK(after_captions_reset.lyrics_mode == CaptionMode::bilingual);
+    CHECK(!after_captions_reset.lyrics_mode_explicit);
+    CHECK(after_captions_reset.bilingual_order ==
+          BilingualOrder::translation_first);
+    CHECK(after_captions_reset.bottom_caption_mode == CaptionMode::translation);
+    CHECK(after_captions_reset.police_caption_mode == CaptionMode::translation);
+    CHECK(after_captions_reset.missing_translation_policy ==
+          MissingTranslationPolicy::fallback_original);
+    CHECK(after_captions_reset.subtitle_language_manual);
+    CHECK(after_captions_reset.subtitle_language == "en");
+    CHECK(after_captions_reset.channel_languages[
+              static_cast<std::size_t>(CaptionChannel::lyrics)] == "en");
+    const std::string saved_after_reset = read_utf8(path);
+    CHECK(saved_after_reset.find("\"lyrics_mode_explicit\": false") !=
+          std::string::npos);
+    CHECK(saved_after_reset.find("\"subtitle_language\": \"en\"") !=
+          std::string::npos);
+    CHECK(saved_after_reset.find("\"lyrics\": \"en\"") != std::string::npos);
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    if (!restarted) {
+        return;
+    }
+    const SettingsState restored = restarted->state();
+    // 重启后应与字幕页恢复后的状态一致：语言偏好仍在，显示字段已复位。
+    CHECK(same_state_values(restored, after_captions_reset));
+    CHECK(!restored.lyrics_mode_explicit);
+    CHECK(restored.ui_language == UiLanguage::english);
+    CHECK(restored.subtitle_language_manual);
+    CHECK(restored.subtitle_language == "en");
+    CHECK(restored.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)] ==
+          "en");
+    restarted->request_stop();
+    CHECK(restarted->wait_until_exited(3000));
+    pump_messages(60);
+
+    // 合法但当前缺包的偏好：读取只做语法校验，必须原样保留。
+    std::string saved = read_utf8(path);
+    const std::string marker = "\"subtitle_language\": \"en\"";
+    const std::size_t marker_at = saved.find(marker);
+    CHECK(marker_at != std::string::npos);
+    if (marker_at != std::string::npos) {
+        saved.replace(marker_at, marker.size(), "\"subtitle_language\": \"ru\"");
+        write_utf8(path, saved);
+    }
+
+    std::unique_ptr<SettingsController> missing_pack;
+    CHECK(SettingsController::start(options, missing_pack));
+    if (!missing_pack) {
+        return;
+    }
+    const SettingsState kept = missing_pack->state();
+    CHECK(kept.subtitle_language_manual);
+    CHECK(kept.subtitle_language == "ru");
+    CHECK(read_utf8(path).find("\"subtitle_language\": \"ru\"") !=
+          std::string::npos);
+    // 回到自动与清除覆盖始终允许，不受当前已装语言限制。
+    CHECK(missing_pack->clear_channel_language(CaptionChannel::lyrics));
+    CHECK(missing_pack->set_global_subtitle_language_auto());
+    const SettingsState reverted = missing_pack->state();
+    CHECK(!reverted.subtitle_language_manual);
+    CHECK(reverted.subtitle_language.empty());
+    CHECK(reverted.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)]
+              .empty());
+    missing_pack->request_stop();
+    CHECK(missing_pack->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 template <typename Predicate>
 bool wait_for_caption_ui(
     SettingsController& controller,
@@ -2273,6 +2453,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "RUN %s\n", only.c_str());
     if (only == "defaults") test_defaults_and_spacing_endpoints();
     else if (only == "caption-policy") test_caption_policy_defaults_persistence_and_runtime_updates();
+    else if (only == "channel-languages") test_channel_language_inheritance_persistence_and_restart();
     else if (only == "caption-policy-ui") test_caption_policy_ui_controls_and_preview();
     else if (only == "persistence") test_persistence_and_recovery_contract();
     else if (only == "hotkey") test_hotkey_controls_live_hud_autosave_and_restart();

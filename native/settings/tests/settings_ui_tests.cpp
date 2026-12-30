@@ -604,6 +604,499 @@ bool click_resource_point(
     return click_point(window, x, y);
 }
 
+void test_channel_language_ui_controls() {
+    const std::filesystem::path config = test_config(L"channel-language-ui");
+    const std::vector<std::wstring> installed_locales = {
+        L"zh-Hans", L"zh-Hant", L"ru"};
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.preferred_ui_languages = [] { return std::vector<std::wstring>{L"zh-CN"}; };
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = [&]() {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::ready;
+        for (const auto& locale : installed_locales) {
+            std::string narrow;
+            narrow.reserve(locale.size());
+            for (const wchar_t character : locale) {
+                narrow.push_back(static_cast<char>(character));
+            }
+            snapshot.packs.push_back(ResourcePackSnapshot{.locale = narrow});
+        }
+        snapshot.preferred_locale = "zh-Hans";
+        return snapshot;
+    };
+    options.resource_port.observe = [](std::function<void()> wake) {
+        struct State {
+            std::function<void()> wake;
+        };
+        return leonidaradio::settings::ResourceObserverLease(
+            std::make_shared<State>(State{std::move(wake)}));
+    };
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    // 导航列新增“字幕语言”入口：先在外观页看到该入口，再点击切到语言页。
+    CHECK(wait_until(2500, [&]() {
+        return controller->diagnostics().visible_ui_text.find(L"字幕语言") !=
+            std::wstring::npos;
+    }));
+    const RECT languages_nav =
+        controller->diagnostics().nav_rects[
+            static_cast<std::size_t>(SettingsPage::languages)];
+    CHECK(languages_nav.bottom > languages_nav.top);
+    CHECK(click(window, languages_nav));
+    CHECK(wait_until(2500, [&]() {
+        return controller->diagnostics().page == SettingsPage::languages;
+    }));
+    CHECK(controller->select_page(SettingsPage::languages));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::languages, 2500, [&]() {
+            const auto diag = controller->diagnostics();
+            return diag.page == SettingsPage::languages &&
+                diag.languages_card_rect.bottom > 0 &&
+                diag.global_subtitle_selector_rect.right > 0 &&
+                diag.channel_language_selector_rects[3].right > 0 &&
+                diag.visible_ui_text.find(L"全局字幕语言") != std::wstring::npos &&
+                diag.visible_ui_text.find(L"汽车电台语言") != std::wstring::npos &&
+                diag.visible_ui_text.find(L"歌词语言") != std::wstring::npos &&
+                diag.visible_ui_text.find(L"行人对白语言") != std::wstring::npos &&
+                diag.visible_ui_text.find(L"警频语言") != std::wstring::npos;
+        }));
+    const auto initial = controller->diagnostics();
+    // 五个语言控件都留在语言页卡片内，且彼此不重叠。
+    CHECK(initial.languages_card_rect.top <=
+          initial.global_subtitle_selector_rect.top);
+    CHECK(initial.languages_card_rect.bottom >=
+          initial.global_subtitle_selector_rect.bottom);
+    CHECK(initial.languages_card_rect.bottom >=
+          initial.channel_language_selector_rects[3].bottom);
+    for (const auto& rect : initial.channel_language_selector_rects) {
+        CHECK(rect.top > initial.global_subtitle_selector_rect.top);
+        CHECK(rect.bottom <= initial.languages_card_rect.bottom);
+    }
+    CHECK(initial.channel_language_selector_rects[0].top >
+          initial.global_subtitle_selector_rect.bottom);
+    CHECK(initial.channel_language_selector_rects[1].top >
+          initial.channel_language_selector_rects[0].bottom);
+    CHECK(initial.channel_language_selector_rects[2].top >
+          initial.channel_language_selector_rects[1].bottom);
+    CHECK(initial.channel_language_selector_rects[3].top >
+          initial.channel_language_selector_rects[2].bottom);
+    // 语言取值取自已安装语言包快照：清单包含非界面三语的 ru。
+    CHECK(initial.visible_ui_text.find(L"ru") != std::wstring::npos);
+    CHECK(initial.visible_ui_text.find(L"自动") != std::wstring::npos);
+    CHECK(initial.visible_ui_text.find(L"继承全局") != std::wstring::npos);
+
+    const auto click_global = [&]() {
+        CHECK(ensure_settings_window(
+            *controller, window, SettingsPage::languages));
+        const RECT rect =
+            controller->diagnostics().global_subtitle_selector_rect;
+        CHECK(click(window, rect));
+        pump_messages(60);
+    };
+    const auto click_channel = [&](std::size_t index) {
+        CHECK(ensure_settings_window(
+            *controller, window, SettingsPage::languages));
+        const RECT rect =
+            controller->diagnostics().channel_language_selector_rects[index];
+        CHECK(click(window, rect));
+        pump_messages(60);
+    };
+    const auto global_locale = [&]() {
+        const auto state = controller->state();
+        return state.subtitle_language_manual
+            ? state.subtitle_language
+            : std::string{};
+    };
+    const auto channel_locale = [&](CaptionChannel channel) {
+        return controller->state().channel_languages[
+            static_cast<std::size_t>(channel)];
+    };
+
+    // 全局语言循环：自动 -> ru -> zh-Hans -> zh-Hant -> 自动（已安装语言按字母序）。
+    click_global();
+    CHECK(wait_until(2500, [&]() { return global_locale() == "ru"; }));
+    click_global();
+    CHECK(wait_until(2500, [&]() { return global_locale() == "zh-Hans"; }));
+    click_global();
+    CHECK(wait_until(2500, [&]() { return global_locale() == "zh-Hant"; }));
+    click_global();
+    CHECK(wait_until(2500, [&]() {
+        return !controller->state().subtitle_language_manual &&
+            controller->state().subtitle_language.empty();
+    }));
+
+    // 通道语言循环：继承全局 -> ru -> zh-Hans -> zh-Hant -> 继承全局。
+    click_channel(1);
+    CHECK(wait_until(2500, [&]() {
+        return channel_locale(CaptionChannel::lyrics) == "ru";
+    }));
+    click_channel(1);
+    CHECK(wait_until(2500, [&]() {
+        return channel_locale(CaptionChannel::lyrics) == "zh-Hans";
+    }));
+    click_channel(1);
+    CHECK(wait_until(2500, [&]() {
+        return channel_locale(CaptionChannel::lyrics) == "zh-Hant";
+    }));
+    click_channel(1);
+    CHECK(wait_until(2500, [&]() {
+        return channel_locale(CaptionChannel::lyrics).empty();
+    }));
+    // 其他三路保持继承全局，不因点击被改动。
+    CHECK(channel_locale(CaptionChannel::radio).empty());
+    CHECK(channel_locale(CaptionChannel::pedestrian).empty());
+    CHECK(channel_locale(CaptionChannel::police).empty());
+
+    // 落盘用的取值：全局手选 ru，歌词通道覆盖 ru，其余通道仍继承全局。
+    click_global();
+    CHECK(wait_until(2500, [&]() { return global_locale() == "ru"; }));
+    click_channel(1);
+    CHECK(wait_until(2500, [&]() {
+        return channel_locale(CaptionChannel::lyrics) == "ru";
+    }));
+
+    // 界面语言独立：切换界面语言只改文案，字幕语言取值不变。
+    CHECK(controller->set_ui_language(UiLanguage::english));
+    CHECK(wait_until(2500, [&]() {
+        return controller->diagnostics().visible_ui_text.find(
+            L"Global subtitle language") != std::wstring::npos;
+    }));
+    CHECK(controller->diagnostics().visible_ui_text.find(
+        L"Pedestrian dialogue language") != std::wstring::npos);
+    CHECK(controller->diagnostics().visible_ui_text.find(L"Inherit global") !=
+          std::wstring::npos);
+    CHECK(global_locale() == "ru");
+    CHECK(channel_locale(CaptionChannel::lyrics) == "ru");
+    CHECK(controller->set_ui_language(UiLanguage::traditional_chinese));
+    CHECK(wait_until(2500, [&]() {
+        return controller->diagnostics().visible_ui_text.find(
+            L"全域字幕語言") != std::wstring::npos &&
+            controller->diagnostics().visible_ui_text.find(
+                L"繼承全域") != std::wstring::npos;
+    }));
+    CHECK(global_locale() == "ru");
+    CHECK(channel_locale(CaptionChannel::lyrics) == "ru");
+
+    // 字幕页保持原样：仍是五行显示策略，预览块仍在卡片下方。
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::captions, 2500, [&]() {
+            const auto diag = controller->diagnostics();
+            return diag.captions_preview_rect.bottom > 0 &&
+                diag.visible_ui_text.find(L"缺譯策略") != std::wstring::npos &&
+                diag.visible_ui_text.find(L"警頻字幕") != std::wstring::npos;
+        }));
+    const auto captions = controller->diagnostics();
+    CHECK(captions.captions_card_rect.top <= captions.lyrics_selector_rect.top);
+    CHECK(captions.captions_card_rect.bottom >=
+          captions.police_selector_rect.bottom);
+    CHECK(captions.captions_preview_rect.top >=
+          captions.police_selector_rect.bottom);
+    CHECK(captions.visible_ui_text.find(L"全域字幕語言") == std::wstring::npos);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+
+    std::unique_ptr<SettingsController> restarted;
+    CHECK(SettingsController::start(options, restarted));
+    if (!restarted) {
+        return;
+    }
+    CHECK(restarted->state().ui_language == UiLanguage::traditional_chinese);
+    CHECK(restarted->state().subtitle_language_manual);
+    CHECK(restarted->state().subtitle_language == "ru");
+    CHECK(restarted->state().channel_languages[
+        static_cast<std::size_t>(CaptionChannel::lyrics)] == "ru");
+    CHECK(restarted->state().channel_languages[
+        static_cast<std::size_t>(CaptionChannel::radio)].empty());
+    restarted->request_stop();
+    CHECK(restarted->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 语言页在自动模式下的有效字幕语言观察结果。
+struct LanguagePageObservation {
+    std::wstring visible_text;
+    SettingsState state;
+};
+
+// 打开语言页并读取可见文案与当前状态：只经公开 SettingsController seam 驱动。
+LanguagePageObservation observe_language_page(
+    const std::wstring& config_name,
+    const std::vector<ResourcePackSnapshot>& packs,
+    const std::string& preferred_locale) {
+    const std::filesystem::path config = test_config(config_name);
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.preferred_ui_languages = [] { return std::vector<std::wstring>{L"zh-CN"}; };
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = [packs, preferred_locale]() {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::ready;
+        snapshot.packs = packs;
+        snapshot.preferred_locale = preferred_locale;
+        return snapshot;
+    };
+    options.resource_port.observe = [](std::function<void()> wake) {
+        struct State {
+            std::function<void()> wake;
+        };
+        return leonidaradio::settings::ResourceObserverLease(
+            std::make_shared<State>(State{std::move(wake)}));
+    };
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return LanguagePageObservation{};
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::languages, 2500, [&]() {
+            const auto diag = controller->diagnostics();
+            return diag.global_subtitle_selector_rect.right > 0 &&
+                diag.visible_ui_text.find(L"全局字幕语言") != std::wstring::npos;
+        }));
+    LanguagePageObservation observation;
+    observation.visible_text = controller->diagnostics().visible_ui_text;
+    observation.state = controller->state();
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+    return observation;
+}
+
+// 自动模式的有效字幕语言：系统首选已装则首选，否则英语，都没有则空。
+void test_global_language_effective_value_falls_back_to_english() {
+    // 系统首选语言没有对应发行包、但已装可选英语包时，有效值是英语。
+    const auto fallback = observe_language_page(
+        L"language-english-fallback",
+        {ResourcePackSnapshot{.locale = "en"}},
+        std::string{});
+    CHECK(fallback.visible_text.find(L"自动 (en)") != std::wstring::npos);
+    // 四路通道继承全局时显示同一个有效值。
+    CHECK(fallback.visible_text.find(L"继承全局 (en)") != std::wstring::npos);
+    // 只显示有效值，不改写持久化的用户偏好。
+    CHECK(!fallback.state.subtitle_language_manual);
+    CHECK(fallback.state.subtitle_language.empty());
+
+    // 系统首选未命中已装语言时同样回退英语。
+    const auto unmatched = observe_language_page(
+        L"language-english-unmatched",
+        {ResourcePackSnapshot{.locale = "en"}},
+        "ja");
+    CHECK(unmatched.visible_text.find(L"自动 (en)") != std::wstring::npos);
+
+    // 系统首选已装时优先使用系统首选。
+    const auto preferred = observe_language_page(
+        L"language-preferred-installed",
+        {ResourcePackSnapshot{.locale = "en"}, ResourcePackSnapshot{.locale = "ja"}},
+        "ja");
+    CHECK(preferred.visible_text.find(L"自动 (ja)") != std::wstring::npos);
+
+    // 失联占位包不可选：既不进已装清单，也不作为英语回退来源。
+    const auto unselectable = observe_language_page(
+        L"language-english-unselectable",
+        {ResourcePackSnapshot{.locale = "en", .selectable = false},
+         ResourcePackSnapshot{.locale = "ja"}},
+        std::string{});
+    CHECK(unselectable.visible_text.find(L"自动 (") == std::wstring::npos);
+    CHECK(unselectable.visible_text.find(L"继承全局 (") == std::wstring::npos);
+}
+
+// 字幕页“恢复本页”只重置本页显示字段，不得清空语言页的全局与四路语言。
+void test_captions_page_restore_keeps_language_settings() {
+    const std::filesystem::path config = test_config(L"captions-restore-language");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.preferred_ui_languages = [] { return std::vector<std::wstring>{L"zh-CN"}; };
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = []() {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::ready;
+        snapshot.packs.push_back(ResourcePackSnapshot{.locale = "ru"});
+        snapshot.packs.push_back(ResourcePackSnapshot{.locale = "zh-Hans"});
+        snapshot.preferred_locale = "zh-Hans";
+        return snapshot;
+    };
+    options.resource_port.observe = [](std::function<void()> wake) {
+        struct State {
+            std::function<void()> wake;
+        };
+        return leonidaradio::settings::ResourceObserverLease(
+            std::make_shared<State>(State{std::move(wake)}));
+    };
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    // 资源快照就绪后才允许交互选择字幕语言。
+    CHECK(wait_until(2500, [&]() {
+        return controller->resource_snapshot().availability ==
+            ResourceServiceAvailability::ready;
+    }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+
+    // 语言页设值：全局手选 ru，歌词通道覆盖 ru，其余通道继承全局。
+    CHECK(controller->set_global_subtitle_language("ru"));
+    CHECK(controller->set_channel_language(CaptionChannel::lyrics, "ru"));
+    CHECK(wait_until(2500, [&]() {
+        const auto state = controller->state();
+        return state.subtitle_language_manual &&
+            state.subtitle_language == "ru" &&
+            state.channel_languages[
+                static_cast<std::size_t>(CaptionChannel::lyrics)] == "ru";
+    }));
+
+    // 字幕页改一个显示字段，再点“恢复本页”。
+    CHECK(controller->set_bilingual_order(BilingualOrder::original_first));
+    CHECK(controller->set_lyrics_mode(CaptionMode::original));
+    CHECK(controller->select_page(SettingsPage::captions));
+    CHECK(ensure_settings_window(*controller, window, SettingsPage::captions));
+    const RECT reset_rect = controller->diagnostics().reset_page_rect;
+    CHECK(reset_rect.right > reset_rect.left);
+    CHECK(click(window, reset_rect));
+    CHECK(wait_until(2500, [&]() {
+        const auto state = controller->state();
+        return state.bilingual_order == BilingualOrder::translation_first &&
+            state.lyrics_mode == CaptionMode::bilingual;
+    }));
+
+    // 语言页字段保持不变：字幕页恢复不跨页清空全局与四路语言。
+    const auto state = controller->state();
+    CHECK(state.subtitle_language_manual);
+    CHECK(state.subtitle_language == "ru");
+    CHECK(state.channel_languages[
+        static_cast<std::size_t>(CaptionChannel::lyrics)] == "ru");
+    CHECK(state.channel_languages[
+        static_cast<std::size_t>(CaptionChannel::radio)].empty());
+    CHECK(state.channel_languages[
+        static_cast<std::size_t>(CaptionChannel::pedestrian)].empty());
+    CHECK(state.channel_languages[
+        static_cast<std::size_t>(CaptionChannel::police)].empty());
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
+// 资源服务未就绪时无法确认语言包是否可用：两条入口都不得产生新选择，
+// 已有的失联偏好仍保留在设置里。
+void test_language_selection_refused_when_resources_not_ready() {
+    const std::filesystem::path config = test_config(L"language-not-ready");
+    SettingsOptions options;
+    options.config_path = config;
+    options.font_path = font_path();
+    options.register_hotkey = false;
+    options.preferred_ui_languages = [] { return std::vector<std::wstring>{L"zh-CN"}; };
+    options.resource_port.submit = [](const ResourceRequest&) {};
+    options.resource_port.snapshot = []() {
+        ResourceSnapshot snapshot;
+        snapshot.availability = ResourceServiceAvailability::failed;
+        snapshot.packs.push_back(ResourcePackSnapshot{.locale = "en"});
+        snapshot.preferred_locale = "en";
+        return snapshot;
+    };
+    options.resource_port.observe = [](std::function<void()> wake) {
+        struct State {
+            std::function<void()> wake;
+        };
+        return leonidaradio::settings::ResourceObserverLease(
+            std::make_shared<State>(State{std::move(wake)}));
+    };
+    options.hud_port.apply =
+        [](const SettingsState&, leonidaradio::hud::HudScene& scene) {
+            scene.visible = false;
+            return true;
+        };
+
+    std::unique_ptr<SettingsController> controller;
+    CHECK(SettingsController::start(options, controller));
+    if (!controller) {
+        return;
+    }
+    CHECK(wait_until(2500, [&]() { return controller->diagnostics().running; }));
+    CHECK(wait_until(2500, [&]() {
+        return controller->resource_snapshot().availability ==
+            ResourceServiceAvailability::failed;
+    }));
+    const HWND window = own_settings_window();
+    CHECK(window != nullptr);
+    open_settings_window(*controller);
+    CHECK(wait_for_settings_window(
+        *controller, window, SettingsPage::languages, 2500, [&]() {
+            return controller->diagnostics().global_subtitle_selector_rect.right > 0;
+        }));
+
+    // 公共入口：资源状态未就绪时拒绝新选择。
+    CHECK(!controller->set_global_subtitle_language("en"));
+    CHECK(!controller->set_channel_language(CaptionChannel::lyrics, "en"));
+
+    // 真实 UI 入口：芯片点击同样不得产生新选择。
+    const RECT global_rect =
+        controller->diagnostics().global_subtitle_selector_rect;
+    CHECK(click(window, global_rect));
+    pump_messages(60);
+    const RECT channel_rect =
+        controller->diagnostics().channel_language_selector_rects[0];
+    CHECK(click(window, channel_rect));
+    pump_messages(60);
+
+    const auto state = controller->state();
+    CHECK(!state.subtitle_language_manual);
+    CHECK(state.subtitle_language.empty());
+    for (const auto channel : kCaptionChannels) {
+        CHECK(state.channel_languages[
+            static_cast<std::size_t>(channel)].empty());
+    }
+    const std::string saved = read_utf8(config);
+    CHECK(saved.find("\"subtitle_language\": \"en\"") == std::string::npos);
+
+    controller->request_stop();
+    CHECK(controller->wait_until_exited(3000));
+    pump_messages(60);
+}
+
 void test_resource_page_rects_and_list_requests() {
     std::mutex picker_mutex;
     std::vector<bool> picker_folders;
@@ -2929,6 +3422,10 @@ int main() {
         {"resource_guidance_card_replaces_list", test_resource_guidance_card_replaces_resource_list},
         {"resource_rows_drawn_without_guidance", test_resource_list_rows_drawn_without_guidance},
         {"resource_page_ui_language", test_resource_page_ui_language_texts},
+        {"channel_language_ui_controls", test_channel_language_ui_controls},
+        {"global_language_english_fallback", test_global_language_effective_value_falls_back_to_english},
+        {"captions_restore_keeps_languages", test_captions_page_restore_keeps_language_settings},
+        {"language_selection_refused_when_not_ready", test_language_selection_refused_when_resources_not_ready},
         {"resource_status_localization", test_resource_status_localizes_runtime_service_messages},
         {"focus_loss_recovery", test_settings_window_recovers_after_focus_loss_during_open},
         {"close_publishes_after_hidden", test_close_publishes_open_false_only_after_window_hidden},
