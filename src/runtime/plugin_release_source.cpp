@@ -207,12 +207,14 @@ bool parse_github_latest_release(
     const auto assets = root.object.find("assets");
     if (tag == root.object.end() || tag->second.kind != JsonKind::string ||
         tag->second.string.empty() || tag->second.string.size() > 64 ||
-        html == root.object.end() || html->second.kind != JsonKind::string ||
         assets == root.object.end() || assets->second.kind != JsonKind::array) {
         return false;
     }
     out.tag_name = tag->second.string;
-    out.html_url = html->second.string;
+    if (html != root.object.end() && html->second.kind == JsonKind::string &&
+        is_allowed_web_url(widen_utf8(html->second.string))) {
+        out.html_url = html->second.string;
+    }
     for (const JsonValue& asset : assets->second.array) {
         if (asset.kind != JsonKind::object) {
             continue;
@@ -242,13 +244,15 @@ settings::SettingsOptions::PluginUpdateResponse fetch_github_latest_release(
         !http.transport_ok || http.status_code != 200) {
         return response;
     }
+    // 收到并保持 HTTP 200 响应后即标记传输成功：后续结构错误应被
+    // SettingsController 判为 invalid_response，而不是 offline。
+    response.transport_ok = true;
     GitHubLatestRelease release;
-    if (!parse_github_latest_release(http.body, release)) {
+    if (!parse_github_latest_release(http.body, release) ||
+        (release.zip_download_url.empty() && release.html_url.empty())) {
         return response;
     }
     response.latest_tag = release.tag_name;
-    // 200 + 合法 release JSON 是一次成功查询，必须让上层区分“无新版”与离线/无效响应。
-    response.transport_ok = true;
     const std::string& target =
         release.zip_download_url.empty() ? release.html_url
                                          : release.zip_download_url;

@@ -5,6 +5,7 @@
 #include <string>
 
 using namespace leonidaradio::runtime;
+using leonidaradio::settings::SettingsDiagnostics;
 
 namespace {
 
@@ -73,8 +74,14 @@ void test_fetch_scenarios() {
 
     body = "not json";
     response = fetch_github_latest_release(stop, controlled);
-    CHECK(!response.transport_ok);
+    CHECK(response.transport_ok);
     CHECK(response.latest_tag.empty());
+
+    body = R"({"tag_name":"v0.2.0","html_url":"ftp://example.invalid/release","assets":[]})";
+    response = fetch_github_latest_release(stop, controlled);
+    CHECK(response.transport_ok);
+    CHECK(response.latest_tag.empty());
+    CHECK(response.releases_url.empty());
 
     status = 404;
     body = R"({"message":"Not Found"})";
@@ -87,12 +94,58 @@ void test_fetch_scenarios() {
     CHECK(!response.transport_ok);
 }
 
+void test_consumer_classifies_fetch_responses() {
+    std::atomic<bool> stop{false};
+    int status = 200;
+    std::string body = kNewReleaseJson;
+    bool transport_ok = true;
+    const auto controlled = [&](const std::string&,
+                                const std::atomic<bool>&) {
+        PluginReleaseHttpResult result;
+        result.transport_ok = transport_ok;
+        result.status_code = status;
+        result.body = body;
+        return result;
+    };
+    const auto classify = [&]() {
+        const auto response = fetch_github_latest_release(stop, controlled);
+        if (!response.transport_ok) {
+            return SettingsDiagnostics::PluginUpdateState::offline;
+        }
+        if (!response.latest_tag.empty() && response.latest_tag.size() <= 64 &&
+            response.latest_tag != "v0.1.0") {
+            return SettingsDiagnostics::PluginUpdateState::update_available;
+        }
+        if (response.latest_tag == "v0.1.0") {
+            return SettingsDiagnostics::PluginUpdateState::up_to_date;
+        }
+        return SettingsDiagnostics::PluginUpdateState::invalid_response;
+    };
+    CHECK(classify() ==
+          SettingsDiagnostics::PluginUpdateState::update_available);
+    body = kSameReleaseJson;
+    CHECK(classify() == SettingsDiagnostics::PluginUpdateState::up_to_date);
+    body = "not json";
+    CHECK(classify() ==
+          SettingsDiagnostics::PluginUpdateState::invalid_response);
+    body = R"({"tag_name":"v0.2.0","html_url":"ftp://example.invalid/release","assets":[]})";
+    CHECK(classify() ==
+          SettingsDiagnostics::PluginUpdateState::invalid_response);
+    status = 404;
+    body = R"({"message":"Not Found"})";
+    CHECK(classify() == SettingsDiagnostics::PluginUpdateState::offline);
+    status = 200;
+    transport_ok = false;
+    CHECK(classify() == SettingsDiagnostics::PluginUpdateState::offline);
+}
+
 }  // namespace
 
 int main() {
     test_parser_new_release_zip();
     test_parser_rejects_invalid_and_source_archive();
     test_fetch_scenarios();
+    test_consumer_classifies_fetch_responses();
     if (failures != 0) {
         std::fprintf(stderr, "%d plugin release source checks failed\n", failures);
         return 1;

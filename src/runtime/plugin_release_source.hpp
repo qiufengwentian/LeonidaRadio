@@ -10,8 +10,6 @@ namespace leonidaradio::runtime {
 
 constexpr char kPluginReleaseApiUrl[] =
     "https://api.github.com/repos/qiufengwentian/LeonidaRadio/releases/latest";
-constexpr char kPluginReleasesPageUrl[] =
-    "https://github.com/qiufengwentian/LeonidaRadio/releases/latest";
 
 struct PluginReleaseHttpResult {
     bool transport_ok = false;
