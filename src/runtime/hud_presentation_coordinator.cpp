@@ -20,13 +20,96 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace leonidaradio::runtime {
 
 namespace {
+
+bool is_english_subtitle_locale(std::string_view locale) noexcept {
+    return locale.rfind("en", 0) == 0 &&
+           (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
+}
+
+std::string effective_subtitle_locale(
+    const settings::ResourceSnapshot& snapshot,
+    const std::string& system_preferred) noexcept {
+    if (snapshot.selected_locale.has_value() &&
+        !snapshot.selected_locale->empty()) {
+        return *snapshot.selected_locale;
+    }
+    if (!snapshot.preferred_locale.empty()) {
+        return snapshot.preferred_locale;
+    }
+    return system_preferred;
+}
+
+timeline::TimelineDisplayPolicy display_policy_for(
+    const settings::SettingsState& state,
+    std::string_view subtitle_locale,
+    timeline::TimelineCaptionChannel channel) {
+    settings::CaptionMode mode = settings::CaptionMode::translation;
+    switch (channel) {
+        case timeline::TimelineCaptionChannel::police:
+            mode = state.police_caption_mode;
+            break;
+        case timeline::TimelineCaptionChannel::lyrics:
+            mode = is_english_subtitle_locale(subtitle_locale) &&
+                       !state.lyrics_mode_explicit
+                ? settings::CaptionMode::original
+                : state.lyrics_mode;
+            break;
+        case timeline::TimelineCaptionChannel::bottom_caption:
+        default:
+            mode = state.bottom_caption_mode;
+            break;
+    }
+    return timeline::TimelineDisplayPolicy{
+        .mode = mode,
+        .order = state.bilingual_order,
+        .missing = state.missing_translation_policy,
+        .channel = channel,
+    };
+}
+
+hud::HudScene hidden_scene(const hud::HudScene& base) {
+    hud::HudScene scene = base;
+    scene.visible = false;
+    scene.lines.clear();
+    return scene;
+}
+
+hud::HudScene visible_scene(
+    const hud::HudScene& base,
+    const std::wstring& first_text,
+    const std::wstring* second_text) {
+    hud::HudScene scene = base;
+    scene.visible = true;
+    scene.lines.clear();
+    hud::HudLineSpec line;
+    line.text = first_text;
+    line.design_font_size = 25.0;
+    line.design_center_x = 960.0;
+    line.design_baseline_y = second_text == nullptr ? 934.0 : 909.0;
+    line.color = 0xFFFFFEF5u;
+    line.opacity = 1.0;
+    scene.lines.push_back(std::move(line));
+    if (second_text != nullptr) {
+        hud::HudLineSpec second;
+        second.text = *second_text;
+        second.design_font_size = 18.0;
+        second.design_center_x = 960.0;
+        second.design_baseline_y = 940.0;
+        second.color = 0xFFE8E7DFu;
+        second.opacity = 0.78;
+        scene.lines.push_back(std::move(second));
+    }
+    return scene;
+}
 
 constexpr wchar_t kCompanionDirectory[] = L"LeonidaRadio";
 constexpr wchar_t kConfigDirectory[] = L"config";
@@ -215,6 +298,24 @@ std::string preferred_locale_from_system() noexcept {
         std::wstring_view(buffer, static_cast<std::size_t>(length - 1)));
 }
 
+bool is_english_subtitle_locale(std::string_view locale) noexcept {
+    return locale.rfind("en", 0) == 0 &&
+           (locale.size() == 2 || locale[2] == '-' || locale[2] == '_');
+}
+
+std::string effective_subtitle_locale(
+    const settings::ResourceSnapshot& snapshot,
+    const std::string& system_preferred) noexcept {
+    if (snapshot.selected_locale.has_value() &&
+        !snapshot.selected_locale->empty()) {
+        return *snapshot.selected_locale;
+    }
+    if (!snapshot.preferred_locale.empty()) {
+        return snapshot.preferred_locale;
+    }
+    return system_preferred;
+}
+
 namespace {
 
 std::string quoted_log_value(std::string_view value) {
@@ -274,7 +375,11 @@ bool same_settings_state(
            left.han_spacing_percent == right.han_spacing_percent &&
            left.lyrics_mode == right.lyrics_mode &&
            left.bottom_caption_mode == right.bottom_caption_mode &&
-           left.bilingual_order == right.bilingual_order;
+           left.bilingual_order == right.bilingual_order &&
+           left.missing_translation_policy ==
+               right.missing_translation_policy &&
+           left.police_caption_mode == right.police_caption_mode &&
+           left.lyrics_mode_explicit == right.lyrics_mode_explicit;
 }
 
 // Owns the loader reference that keeps the module mapped while callback
@@ -362,13 +467,23 @@ struct HudPresentationCoordinator::Impl {
     hud::HudScene published_scene;
     bool has_published_scene = false;
     std::uint64_t expected_scene_revision = 0;
+    hud::HudScene template_scene;
     settings::SettingsState settings_state = settings::default_settings();
     bool settings_accepted = false;
+    std::string system_subtitle_preferred;
+    std::string effective_subtitle_locale = preferred_locale_from_system();
     bool has_timeline_scene = false;
     bool use_owner_sample_scene = false;
     bool use_hidden_scene = false;
     bool production_resources = false;
     hud::HudScene timeline_scene;
+    std::optional<resources::SubtitleCue> cached_cue;
+    std::atomic<std::uint64_t> commit_epoch{0};
+    std::uint64_t cached_cue_epoch = 0;
+    bool has_cached_cue_commit = false;
+    bool last_cue_visible = false;
+    timeline::TimelineCaptionChannel cached_cue_channel =
+        timeline::TimelineCaptionChannel::bottom_caption;
     std::atomic<HANDLE> stop_event{nullptr};
     HMODULE worker_module = nullptr;
     std::atomic<HANDLE> worker_thread{nullptr};
@@ -535,6 +650,22 @@ struct HudPresentationCoordinator::Impl {
         }
     }
 
+    struct RefreshCommitContext {
+        const Impl* impl = nullptr;
+        std::uint64_t epoch = 0;
+    };
+
+    static bool refresh_commit_is_current(const void* raw) noexcept {
+        const auto* context = static_cast<const RefreshCommitContext*>(raw);
+        return context != nullptr && context->impl != nullptr &&
+               context->impl->commit_epoch.load(std::memory_order_acquire) ==
+                   context->epoch;
+    }
+
+    void invalidate_commit() noexcept {
+        commit_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     bool apply_settings(
         const settings::SettingsState& state,
         hud::HudScene& applied_scene) noexcept {
@@ -551,6 +682,42 @@ struct HudPresentationCoordinator::Impl {
                 same_settings_state(settings_state, state)) {
                 applied_scene = published_scene;
                 diagnostics.settings_active = true;
+                return true;
+            }
+            if (has_timeline_scene && has_cached_cue_commit &&
+                cached_cue.has_value() &&
+                cached_cue_epoch ==
+                    commit_epoch.load(std::memory_order_acquire)) {
+                const hud::HudScene previous_timeline_scene = timeline_scene;
+                const bool previous_visible = last_cue_visible;
+                const auto policy = display_policy_for(
+                    state, effective_subtitle_locale, cached_cue_channel);
+                const auto formatted =
+                    timeline::format_caption(*cached_cue, policy);
+                timeline_scene = formatted.visible
+                    ? visible_scene(
+                          template_scene, formatted.first_line,
+                          formatted.bilingual ? &formatted.second_line : nullptr)
+                    : hidden_scene(template_scene);
+                last_cue_visible = formatted.visible;
+                RefreshCommitContext refresh_context{
+                    this,
+                    cached_cue_epoch,
+                };
+                const hud::HudSceneCommitToken refresh_commit{
+                    &refresh_context,
+                    &Impl::refresh_commit_is_current,
+                };
+                if (!publish_locked(false, state, refresh_commit)) {
+                    timeline_scene = previous_timeline_scene;
+                    last_cue_visible = previous_visible;
+                    diagnostics.last_error = "HUD settings port rejected state";
+                    return false;
+                }
+                settings_state = state;
+                settings_accepted = true;
+                diagnostics.settings_active = true;
+                applied_scene = published_scene;
                 return true;
             }
             if (!publish_locked(false, state)) {
@@ -585,11 +752,27 @@ struct HudPresentationCoordinator::Impl {
             }
             const hud::HudScene previous_scene = timeline_scene;
             const bool had_timeline_scene = has_timeline_scene;
+            const std::optional<resources::SubtitleCue> previous_cue = cached_cue;
+            const std::uint64_t previous_epoch = cached_cue_epoch;
+            const bool had_cached_commit = has_cached_cue_commit;
+            const bool previous_visible = last_cue_visible;
+            const auto previous_channel = cached_cue_channel;
             timeline_scene = scene;
             has_timeline_scene = true;
+            cached_cue.reset();
+            cached_cue_epoch = 0;
+            has_cached_cue_commit = false;
+            cached_cue_channel =
+                timeline::TimelineCaptionChannel::bottom_caption;
+            last_cue_visible = scene.visible;
             if (!publish_locked(true, settings_state, commit)) {
                 timeline_scene = previous_scene;
                 has_timeline_scene = had_timeline_scene;
+                cached_cue = previous_cue;
+                cached_cue_epoch = previous_epoch;
+                has_cached_cue_commit = had_cached_commit;
+                last_cue_visible = previous_visible;
+                cached_cue_channel = previous_channel;
                 return false;
             }
             return true;
@@ -597,6 +780,70 @@ struct HudPresentationCoordinator::Impl {
             try {
                 std::lock_guard lock(mutex);
                 diagnostics.last_error = "timeline publish exception";
+            } catch (...) {
+            }
+            return false;
+        }
+    }
+
+    bool publish_cue(
+        const resources::SubtitleCue& cue,
+        timeline::TimelineDisplayPolicy policy,
+        const hud::HudScene& scene,
+        hud::HudSceneCommitToken commit) noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            if (stop_signal.load(std::memory_order_acquire) || overlay == nullptr) {
+                return false;
+            }
+            const std::uint64_t publish_epoch =
+                commit_epoch.load(std::memory_order_acquire);
+            if (!commit.current()) {
+                return false;
+            }
+            template_scene = scene;
+            template_scene.visible = true;
+            template_scene.lines.clear();
+            template_scene.font_path = font_path;
+            template_scene.spacing_percent = settings_state.han_spacing_percent;
+            const auto channel = policy.channel;
+            const auto effective_policy = display_policy_for(
+                settings_state, effective_subtitle_locale, channel);
+            const auto formatted =
+                timeline::format_caption(cue, effective_policy);
+            const hud::HudScene previous_scene = timeline_scene;
+            const bool had_timeline_scene = has_timeline_scene;
+            const std::optional<resources::SubtitleCue> previous_cue = cached_cue;
+            const std::uint64_t previous_epoch = cached_cue_epoch;
+            const bool had_cached_commit = has_cached_cue_commit;
+            const bool previous_visible = last_cue_visible;
+            const auto previous_channel = cached_cue_channel;
+            timeline_scene = scene.visible && formatted.visible
+                ? visible_scene(
+                      template_scene, formatted.first_line,
+                      formatted.bilingual ? &formatted.second_line : nullptr)
+                : hidden_scene(template_scene);
+            has_timeline_scene = true;
+            cached_cue = cue;
+            cached_cue_epoch = publish_epoch;
+            has_cached_cue_commit = true;
+            cached_cue_channel = channel;
+            last_cue_visible = timeline_scene.visible;
+            if (!publish_locked(true, settings_state, commit)) {
+                timeline_scene = previous_scene;
+                has_timeline_scene = had_timeline_scene;
+                cached_cue = previous_cue;
+                cached_cue_epoch = previous_epoch;
+                has_cached_cue_commit = had_cached_commit;
+                last_cue_visible = previous_visible;
+                cached_cue_channel = previous_channel;
+                return false;
+            }
+            return true;
+        } catch (...) {
+            try {
+                std::lock_guard lock(mutex);
+                diagnostics.last_error = "timeline cue publish exception";
             } catch (...) {
             }
             return false;
@@ -865,6 +1112,15 @@ struct HudPresentationCoordinator::Impl {
                 return false;
             }
             settings::HudApplyPort hud_port;
+            HMODULE hud_port_pin = nullptr;
+            if (!GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
+                    &hud_port_pin)) {
+                internal_lease.reset();
+                return false;
+            }
+            hud_port.module_pin = hud::detail::PortModulePin(hud_port_pin);
             hud_port.apply = [lease = internal_lease, this](
                                  const settings::SettingsState& state,
                                  hud::HudScene& applied_scene) {
@@ -918,6 +1174,12 @@ struct HudPresentationCoordinator::Impl {
 
             const settings::ResourceSnapshot resources =
                 shared_controller->resource_snapshot();
+            {
+                std::lock_guard lock(mutex);
+                effective_subtitle_locale = ::leonidaradio::runtime::
+                    effective_subtitle_locale(
+                        resources, system_subtitle_preferred);
+            }
             bool selected = false;
             for (const auto& pack : resources.packs) {
                 if (pack.selected) {
@@ -1145,6 +1407,8 @@ bool HudPresentationCoordinator::start(
             impl->expected_scene_revision = 0;
             impl->settings_state = settings::default_settings();
             impl->settings_accepted = false;
+            impl->system_subtitle_preferred = preferred_locale_from_system();
+            impl->effective_subtitle_locale = impl->system_subtitle_preferred;
             impl->has_timeline_scene = false;
             impl->use_owner_sample_scene = true;
             impl->use_hidden_scene = false;
@@ -1152,7 +1416,15 @@ bool HudPresentationCoordinator::start(
             impl->resource_service.reset();
             impl->resource_callback_owner.reset();
             impl->callback_gate.reset();
+            impl->template_scene = {};
             impl->timeline_scene = {};
+            impl->cached_cue.reset();
+            impl->commit_epoch.store(0, std::memory_order_release);
+            impl->cached_cue_epoch = 0;
+            impl->has_cached_cue_commit = false;
+            impl->last_cue_visible = false;
+            impl->cached_cue_channel =
+                timeline::TimelineCaptionChannel::bottom_caption;
             impl->exited = false;
         }
 
@@ -1161,6 +1433,14 @@ bool HudPresentationCoordinator::start(
             return cleanup_failed_start_without_worker();
         }
         settings::HudApplyPort port;
+        HMODULE port_pin = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
+                &port_pin)) {
+            return cleanup_failed_start_without_worker();
+        }
+        port.module_pin = hud::detail::PortModulePin(port_pin);
         port.apply = [lease = internal_lease, impl](
                          const settings::SettingsState& state,
                          hud::HudScene& applied_scene) {
@@ -1344,11 +1624,21 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->expected_scene_revision = 0;
             impl->settings_state = settings::default_settings();
             impl->settings_accepted = false;
+            impl->system_subtitle_preferred = preferred_locale_from_system();
+            impl->effective_subtitle_locale = impl->system_subtitle_preferred;
             impl->has_timeline_scene = false;
             impl->use_owner_sample_scene = false;
             impl->use_hidden_scene = true;
             impl->production_resources = true;
+            impl->template_scene = {};
             impl->timeline_scene = {};
+            impl->cached_cue.reset();
+            impl->commit_epoch.store(0, std::memory_order_release);
+            impl->cached_cue_epoch = 0;
+            impl->has_cached_cue_commit = false;
+            impl->last_cue_visible = false;
+            impl->cached_cue_channel =
+                timeline::TimelineCaptionChannel::bottom_caption;
             impl->exited = false;
         }
 
@@ -1387,6 +1677,14 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
             return port;
         }
         port.module_pin = hud::detail::PortModulePin(module_pin);
+        port.publish_cue = [lease, impl = impl_](
+                               const resources::SubtitleCue& cue,
+                               timeline::TimelineDisplayPolicy policy,
+                               const hud::HudScene& scene,
+                               hud::HudSceneCommitToken commit) {
+            (void)lease;
+            return impl->publish_cue(cue, policy, scene, commit);
+        };
         port.publish = [lease, impl = impl_](
                            const hud::HudScene& scene,
                            hud::HudSceneCommitToken commit) {
@@ -1396,6 +1694,10 @@ timeline::TimelineScenePort HudPresentationCoordinator::timeline_port() noexcept
         port.observe = [lease, impl = impl_]() {
             (void)lease;
             return impl->observe_timeline();
+        };
+        port.invalidate_commit = [lease, impl = impl_]() {
+            (void)lease;
+            impl->invalidate_commit();
         };
     } catch (...) {
         return {};

@@ -257,6 +257,11 @@ if(BUILD_TESTING)
       port-copy-pin-retain-failure
       slow-settings-stop
       timeline-runtime-port
+      timeline-cue-settings-lifetime
+      caption-policy-startup-loaded
+      caption-policy-future-cues
+      caption-policy-bottom-bilingual
+      caption-policy-police-channel
       start-failure-cleanup
       preferred-locale
       resource-guidance-semantics)

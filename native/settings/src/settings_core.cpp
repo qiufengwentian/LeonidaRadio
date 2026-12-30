@@ -76,16 +76,20 @@ PreviewLines preview_for(
             ? state.bottom_caption_mode
             : state.lyrics_mode;
     }
+    if (mode == CaptionMode::bilingual) {
+        const bool chinese_first =
+            state.bilingual_order == BilingualOrder::translation_first;
+        result.first = chinese_first ? kPreviewChinese : kPreviewEnglish;
+        result.second = chinese_first ? kPreviewEnglish : kPreviewChinese;
+        result.chinese_visible = true;
+        result.english_visible = true;
+        return result;
+    }
     bool show_chinese = mode != CaptionMode::original;
     bool show_english = mode != CaptionMode::translation;
     result.chinese_visible = show_chinese;
     result.english_visible = show_english;
-    const bool chinese_first =
-        state.bilingual_order == BilingualOrder::translation_first;
-    if (show_chinese && show_english) {
-        result.first = chinese_first ? kPreviewChinese : kPreviewEnglish;
-        result.second = chinese_first ? kPreviewEnglish : kPreviewChinese;
-    } else if (show_chinese) {
+    if (show_chinese) {
         result.first = kPreviewChinese;
     } else if (show_english) {
         result.first = kPreviewEnglish;
@@ -116,7 +120,10 @@ void apply_state_locked(
         state.han_spacing_percent != control.applied_state.han_spacing_percent ||
         state.lyrics_mode != control.applied_state.lyrics_mode ||
         state.bottom_caption_mode != control.applied_state.bottom_caption_mode ||
-        state.bilingual_order != control.applied_state.bilingual_order;
+        state.bilingual_order != control.applied_state.bilingual_order ||
+        state.missing_translation_policy !=
+            control.applied_state.missing_translation_policy ||
+        state.police_caption_mode != control.applied_state.police_caption_mode;
     control.state_snapshot = state;
     if (snapshot_changed) {
         control.diagnostics.state_revision += 1;
@@ -243,7 +250,9 @@ bool same_state(
         left.han_spacing_percent == right.han_spacing_percent &&
         left.lyrics_mode == right.lyrics_mode &&
         left.bottom_caption_mode == right.bottom_caption_mode &&
-        left.bilingual_order == right.bilingual_order;
+        left.bilingual_order == right.bilingual_order &&
+        left.missing_translation_policy == right.missing_translation_policy &&
+        left.police_caption_mode == right.police_caption_mode;
 }
 
 HudScene make_hud_scene(
@@ -850,6 +859,8 @@ bool try_reset_page_state(SettingsControl& control, SettingsPage page) noexcept 
             state.lyrics_mode = defaults.lyrics_mode;
             state.bottom_caption_mode = defaults.bottom_caption_mode;
             state.bilingual_order = defaults.bilingual_order;
+            state.missing_translation_policy = defaults.missing_translation_policy;
+            state.police_caption_mode = defaults.police_caption_mode;
             control.preview_channel = PreviewChannel::lyrics;
         }
         control.diagnostics.reset_count += 1;
@@ -1352,7 +1363,10 @@ bool SettingsController::set_lyrics_mode(CaptionMode mode) noexcept {
     }
     return detail::try_apply_mutation(
         *control_,
-        [mode](SettingsState& state) { state.lyrics_mode = mode; },
+        [mode](SettingsState& state) {
+            state.lyrics_mode = mode;
+            state.lyrics_mode_explicit = true;
+        },
         SettingsPage::captions,
         detail::PreviewChannel::lyrics,
         true);
@@ -1381,6 +1395,35 @@ bool SettingsController::set_bilingual_order(BilingualOrder order) noexcept {
     return detail::try_apply_mutation(
         *control_,
         [order](SettingsState& state) { state.bilingual_order = order; },
+        SettingsPage::captions,
+        std::nullopt,
+        true);
+}
+
+bool SettingsController::set_missing_translation_policy(
+    MissingTranslationPolicy policy) noexcept {
+    if (control_ == nullptr ||
+        policy < MissingTranslationPolicy::fallback_original ||
+        policy > MissingTranslationPolicy::hide) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [policy](SettingsState& state) { state.missing_translation_policy = policy; },
+        SettingsPage::captions,
+        std::nullopt,
+        true);
+}
+
+bool SettingsController::set_police_caption_mode(CaptionMode mode) noexcept {
+    if (control_ == nullptr ||
+        mode < CaptionMode::bilingual ||
+        mode > CaptionMode::translation) {
+        return false;
+    }
+    return detail::try_apply_mutation(
+        *control_,
+        [mode](SettingsState& state) { state.police_caption_mode = mode; },
         SettingsPage::captions,
         std::nullopt,
         true);

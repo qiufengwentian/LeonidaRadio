@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,7 +63,8 @@ bool timeline_port_is_empty(
     const leonidaradio::timeline::TimelineScenePort& port) {
     return port.module_pin.handle == nullptr &&
            !port.publish &&
-           !port.observe;
+           !port.observe &&
+           !port.invalidate_commit;
 }
 
 bool hud_apply_port_is_empty(
@@ -297,7 +299,9 @@ private:
 
 class InstalledFixture final {
 public:
-    explicit InstalledFixture(int spacing_percent) {
+    explicit InstalledFixture(
+        int spacing_percent,
+        const char* bottom_caption_mode = "translation") {
         wchar_t source_root[32768]{};
         const DWORD length = GetEnvironmentVariableW(
             L"LEONIDARADIO_SOURCE_DIR",
@@ -325,7 +329,7 @@ public:
                << "  \"ui_language\": \"zh-CN\",\n"
                << "  \"han_spacing_percent\": " << spacing_percent << ",\n"
                << "  \"lyrics_mode\": \"bilingual\",\n"
-               << "  \"bottom_caption_mode\": \"translation\",\n"
+               << "  \"bottom_caption_mode\": \"" << bottom_caption_mode << "\",\n"
                << "  \"bilingual_order\": \"translation_first\"\n"
                << "}\n";
         CHECK(output.good());
@@ -391,6 +395,24 @@ public:
 };
 
 bool always_current(const void*) noexcept {
+    return true;
+}
+
+struct BorrowedCommitProbe {
+    std::atomic<bool> active{true};
+    std::atomic<int> calls_after_return{0};
+};
+
+bool borrowed_commit_is_current(const void* raw) noexcept {
+    auto* probe = const_cast<BorrowedCommitProbe*>(
+        static_cast<const BorrowedCommitProbe*>(raw));
+    if (probe == nullptr) {
+        return false;
+    }
+    if (!probe->active.load(std::memory_order_acquire)) {
+        probe->calls_after_return.fetch_add(1, std::memory_order_acq_rel);
+        return false;
+    }
     return true;
 }
 
@@ -1372,6 +1394,425 @@ void test_timeline_runtime_port() {
     CHECK(guard.coordinator->wait_until_exited(5000));
 }
 
+void test_timeline_cue_settings_lifetime() {
+    require_desktop_environment();
+    InstalledFixture fixture(-25);
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
+
+    {
+        LogCapture logs;
+        CoordinatorGuard guard;
+        guard.coordinator =
+            std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+        CHECK(guard.coordinator->start(
+            GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+        auto timeline_port = guard.coordinator->timeline_port();
+        auto settings_port = guard.coordinator->settings_port();
+        CHECK(static_cast<bool>(timeline_port.publish_cue));
+        CHECK(static_cast<bool>(settings_port.apply));
+
+        const leonidaradio::resources::SubtitleCue cue{
+            "lifetime_audio",
+            0.0,
+            5.0,
+            "Original line",
+            "Translation line",
+            "host",
+            "lifetime_c001",
+            1,
+        };
+        BorrowedCommitProbe probe;
+        {
+            const leonidaradio::hud::HudSceneCommitToken borrowed{
+                &probe,
+                &borrowed_commit_is_current,
+            };
+            CHECK(timeline_port.publish_cue(
+                cue,
+                leonidaradio::timeline::TimelineDisplayPolicy{},
+                timeline_scene(fixture.font_path(), L"TEMPLATE"),
+                borrowed));
+        }
+        probe.active.store(false, std::memory_order_release);
+
+        leonidaradio::settings::SettingsState state =
+            leonidaradio::settings::default_settings();
+        state.han_spacing_percent = -30;
+        state.bottom_caption_mode =
+            leonidaradio::settings::CaptionMode::original;
+        leonidaradio::hud::HudScene applied_scene;
+        CHECK(settings_port.apply(state, applied_scene));
+        CHECK(probe.calls_after_return.load(std::memory_order_acquire) == 0);
+        CHECK(applied_scene.visible);
+        CHECK(applied_scene.lines.size() == 1);
+        CHECK(applied_scene.lines[0].text == L"Original line");
+
+        leonidaradio::settings::SettingsState rejected_state = state;
+        rejected_state.han_spacing_percent = -60;
+        leonidaradio::hud::HudScene rejected_scene;
+        CHECK(!settings_port.apply(rejected_state, rejected_scene));
+        CHECK(guard.coordinator->current_scene().spacing_percent == -30);
+        CHECK(guard.coordinator->current_scene().lines.size() == 1);
+        CHECK(guard.coordinator->current_scene().lines[0].text ==
+              L"Original line");
+        CHECK(!settings_port.apply(rejected_state, rejected_scene));
+        CHECK(guard.coordinator->current_scene().spacing_percent == -30);
+        CHECK(probe.calls_after_return.load(std::memory_order_acquire) == 0);
+
+        timeline_port = {};
+        settings_port = {};
+        guard.coordinator->request_stop();
+        CHECK(guard.coordinator->wait_until_exited(5000));
+        guard.coordinator.reset();
+    }
+
+    {
+        LogCapture logs;
+        CoordinatorGuard guard;
+        guard.coordinator =
+            std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+        CHECK(guard.coordinator->start(
+            GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+        leonidaradio::timeline::TimelineScenePort scenes =
+            guard.coordinator->timeline_port();
+        CHECK(static_cast<bool>(scenes.publish_cue));
+
+        struct QueryGate {
+            std::mutex mutex;
+            std::condition_variable changed;
+            bool second_entered = false;
+            bool release_second = false;
+        };
+        auto gate = std::make_shared<QueryGate>();
+        leonidaradio::timeline::TimelineQueryPort query;
+        query.query_at_seconds = [gate](
+                                     const std::string& audio_id,
+                                     double position_seconds) {
+            leonidaradio::resources::QueryResult result;
+            if (audio_id == "lifetime_a" &&
+                position_seconds >= 0.0 && position_seconds < 10.0) {
+                result.cue = leonidaradio::resources::SubtitleCue{
+                    "lifetime_a",
+                    0.0,
+                    10.0,
+                    "Runtime source",
+                    "Runtime translation",
+                    "host",
+                    "lifetime_a_c001",
+                    1,
+                };
+                return result;
+            }
+            if (audio_id == "lifetime_b") {
+                std::unique_lock lock(gate->mutex);
+                gate->second_entered = true;
+                gate->changed.notify_all();
+                gate->changed.wait(
+                    lock, [gate]() { return gate->release_second; });
+                result.error =
+                    leonidaradio::resources::ResourceError::query_failed;
+                return result;
+            }
+            result.error =
+                leonidaradio::resources::ResourceError::query_failed;
+            return result;
+        };
+
+        const leonidaradio::resources::ExpectedIdentity expected{
+            "lifetime_radio",
+            "lifetime_rev",
+        };
+        std::unique_ptr<leonidaradio::timeline::TimelineRuntime> runtime;
+        CHECK(leonidaradio::timeline::TimelineRuntime::start(
+                  expected,
+                  std::move(query),
+                  std::move(scenes),
+                  timeline_scene(fixture.font_path(), L"TEMPLATE"),
+                  runtime) == leonidaradio::timeline::TimelineStartError::none);
+        CHECK(runtime != nullptr);
+
+        runtime->submit_playback(
+            leonidaradio::timeline::PlaybackSnapshot{
+                "lifetime_a",
+                "lifetime_rev",
+                1000,
+                true,
+            });
+        CHECK(runtime->wait_until_applied(5000));
+        CHECK(runtime->status().cue_id == "lifetime_a_c001");
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        auto settings_port = guard.coordinator->settings_port();
+        leonidaradio::settings::SettingsState state =
+            leonidaradio::settings::default_settings();
+        state.han_spacing_percent = -30;
+        state.bottom_caption_mode =
+            leonidaradio::settings::CaptionMode::original;
+        leonidaradio::hud::HudScene applied_scene;
+        CHECK(settings_port.apply(state, applied_scene));
+        CHECK(applied_scene.visible);
+        CHECK(applied_scene.lines.size() == 1);
+        CHECK(applied_scene.lines[0].text == L"Runtime source");
+
+        runtime->submit_playback(
+            leonidaradio::timeline::PlaybackSnapshot{
+                "lifetime_b",
+                "lifetime_rev",
+                1000,
+                true,
+            });
+        {
+            std::unique_lock lock(gate->mutex);
+            CHECK(gate->changed.wait_for(
+                lock,
+                std::chrono::seconds(2),
+                [gate]() { return gate->second_entered; }));
+        }
+        CHECK(wait_until([&]() {
+            return !guard.coordinator->current_scene().visible;
+        }, 3000));
+
+        state.han_spacing_percent = -20;
+        CHECK(settings_port.apply(state, applied_scene));
+        CHECK(!applied_scene.visible);
+        CHECK(applied_scene.lines.empty());
+        CHECK(!guard.coordinator->current_scene().visible);
+
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->release_second = true;
+        }
+        gate->changed.notify_all();
+        CHECK(runtime->wait_until_settled(5000));
+
+        runtime->submit_playback(
+            leonidaradio::timeline::PlaybackSnapshot{
+                "lifetime_a",
+                "lifetime_rev",
+                1000,
+                true,
+            });
+        CHECK(runtime->wait_until_applied(5000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        runtime->request_stop();
+        CHECK(runtime->wait_until_stopped(5000));
+        state.han_spacing_percent = -15;
+        CHECK(settings_port.apply(state, applied_scene));
+        CHECK(!applied_scene.visible);
+        CHECK(applied_scene.lines.empty());
+
+        runtime.reset();
+        settings_port = {};
+        guard.coordinator->request_stop();
+        CHECK(guard.coordinator->wait_until_exited(5000));
+    }
+}
+
+leonidaradio::resources::SubtitleCue policy_test_cue(
+    const char* cue_id,
+    const char* source,
+    const char* translation) {
+    return leonidaradio::resources::SubtitleCue{
+        "policy_audio",
+        0.0,
+        5.0,
+        source,
+        translation,
+        "host",
+        cue_id,
+        1,
+    };
+}
+
+void test_caption_policy_startup_loaded() {
+    require_desktop_environment();
+    InstalledFixture fixture(-25, "original");
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    auto timeline_port = guard.coordinator->timeline_port();
+    CHECK(static_cast<bool>(timeline_port.publish_cue));
+    const leonidaradio::hud::HudSceneCommitToken commit{
+        reinterpret_cast<const void*>(0x5), &always_current};
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_startup_c001", "Policy source", "Policy translation"),
+        leonidaradio::timeline::TimelineDisplayPolicy{},
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    const auto scene = guard.coordinator->current_scene();
+    CHECK(scene.visible);
+    CHECK(scene.lines.size() == 1);
+    CHECK(scene.lines[0].text == L"Policy source");
+}
+
+void test_caption_policy_future_cues() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    auto timeline_port = guard.coordinator->timeline_port();
+    auto settings_port = guard.coordinator->settings_port();
+    CHECK(static_cast<bool>(timeline_port.publish_cue));
+    CHECK(static_cast<bool>(settings_port.apply));
+    const leonidaradio::hud::HudSceneCommitToken commit{
+        reinterpret_cast<const void*>(0x6), &always_current};
+
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_future_c001", "Policy source", "Policy translation"),
+        leonidaradio::timeline::TimelineDisplayPolicy{},
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    CHECK(guard.coordinator->current_scene().visible);
+    CHECK(guard.coordinator->current_scene().lines.size() == 1);
+    CHECK(guard.coordinator->current_scene().lines[0].text ==
+          L"Policy translation");
+
+    leonidaradio::settings::SettingsState state =
+        leonidaradio::settings::default_settings();
+    state.bottom_caption_mode =
+        leonidaradio::settings::CaptionMode::original;
+    leonidaradio::hud::HudScene applied_scene;
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(applied_scene.visible && applied_scene.lines.size() == 1);
+    CHECK(applied_scene.lines[0].text == L"Policy source");
+
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_future_c002", "Next source", "Next translation"),
+        leonidaradio::timeline::TimelineDisplayPolicy{},
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    const auto next_scene = guard.coordinator->current_scene();
+    CHECK(next_scene.visible);
+    CHECK(next_scene.lines.size() == 1);
+    CHECK(next_scene.lines[0].text == L"Next source");
+
+    state.bottom_caption_mode =
+        leonidaradio::settings::CaptionMode::bilingual;
+    state.bilingual_order =
+        leonidaradio::settings::BilingualOrder::original_first;
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(applied_scene.visible && applied_scene.lines.size() == 2);
+    CHECK(applied_scene.lines[0].text == L"Next source");
+    CHECK(applied_scene.lines[1].text == L"Next translation");
+
+    state.bottom_caption_mode =
+        leonidaradio::settings::CaptionMode::translation;
+    state.bilingual_order =
+        leonidaradio::settings::BilingualOrder::translation_first;
+    state.missing_translation_policy =
+        leonidaradio::settings::MissingTranslationPolicy::hide;
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_future_c003", "Missing source", ""),
+        leonidaradio::timeline::TimelineDisplayPolicy{},
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    CHECK(!guard.coordinator->current_scene().visible);
+}
+
+void test_caption_policy_bottom_bilingual() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    auto timeline_port = guard.coordinator->timeline_port();
+    auto settings_port = guard.coordinator->settings_port();
+    CHECK(static_cast<bool>(timeline_port.publish_cue));
+    CHECK(static_cast<bool>(settings_port.apply));
+    const leonidaradio::hud::HudSceneCommitToken commit{
+        reinterpret_cast<const void*>(0x7), &always_current};
+
+    leonidaradio::settings::SettingsState state =
+        leonidaradio::settings::default_settings();
+    state.bottom_caption_mode =
+        leonidaradio::settings::CaptionMode::bilingual;
+    state.lyrics_mode = leonidaradio::settings::CaptionMode::original;
+    state.lyrics_mode_explicit = true;
+    state.bilingual_order =
+        leonidaradio::settings::BilingualOrder::translation_first;
+    leonidaradio::hud::HudScene applied_scene;
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_bottom_c001", "Bottom source", "Bottom translation"),
+        leonidaradio::timeline::TimelineDisplayPolicy{},
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    const auto scene = guard.coordinator->current_scene();
+    CHECK(scene.visible && scene.lines.size() == 2);
+    CHECK(scene.lines[0].text == L"Bottom translation");
+    CHECK(scene.lines[1].text == L"Bottom source");
+}
+
+void test_caption_policy_police_channel() {
+    require_desktop_environment();
+    InstalledFixture fixture(-40);
+    HostWindow host(true);
+    OverlayFixture overlay = start_overlay(host, fixture.font_path(), true);
+    LogCapture logs;
+    CoordinatorGuard guard;
+    guard.coordinator =
+        std::make_unique<leonidaradio::runtime::HudPresentationCoordinator>();
+    CHECK(guard.coordinator->start(
+        GetModuleHandleW(nullptr), overlay.overlay, &capture_log, &logs));
+    auto timeline_port = guard.coordinator->timeline_port();
+    auto settings_port = guard.coordinator->settings_port();
+    CHECK(static_cast<bool>(timeline_port.publish_cue));
+    CHECK(static_cast<bool>(settings_port.apply));
+    const leonidaradio::hud::HudSceneCommitToken commit{
+        reinterpret_cast<const void*>(0x8), &always_current};
+    leonidaradio::timeline::TimelineDisplayPolicy police_policy;
+    police_policy.channel =
+        leonidaradio::timeline::TimelineCaptionChannel::police;
+
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_police_c001", "Police source", "Police translation"),
+        police_policy,
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    CHECK(guard.coordinator->current_scene().visible);
+    CHECK(guard.coordinator->current_scene().lines.size() == 1);
+    CHECK(guard.coordinator->current_scene().lines[0].text ==
+          L"Police translation");
+
+    leonidaradio::settings::SettingsState state =
+        leonidaradio::settings::default_settings();
+    state.police_caption_mode =
+        leonidaradio::settings::CaptionMode::bilingual;
+    leonidaradio::hud::HudScene applied_scene;
+    CHECK(settings_port.apply(state, applied_scene));
+    CHECK(applied_scene.visible && applied_scene.lines.size() == 2);
+    CHECK(applied_scene.lines[0].text == L"Police translation");
+    CHECK(applied_scene.lines[1].text == L"Police source");
+
+    CHECK(timeline_port.publish_cue(
+        policy_test_cue("policy_police_c002", "Next police source", "Next police translation"),
+        police_policy,
+        timeline_scene(fixture.font_path(), L"TEMPLATE"),
+        commit));
+    const auto police_scene = guard.coordinator->current_scene();
+    CHECK(police_scene.visible && police_scene.lines.size() == 2);
+    CHECK(police_scene.lines[0].text == L"Next police translation");
+    CHECK(police_scene.lines[1].text == L"Next police source");
+}
+
 void test_start_failure_cleanup(const std::string& dll_argument) {
     require_desktop_environment();
     InstalledFixture fixture(-40);
@@ -1566,6 +2007,16 @@ int main(int argc, char** argv) {
             test_slow_settings_stop();
         } else if (scenario == "timeline-runtime-port") {
             test_timeline_runtime_port();
+        } else if (scenario == "timeline-cue-settings-lifetime") {
+            test_timeline_cue_settings_lifetime();
+        } else if (scenario == "caption-policy-startup-loaded") {
+            test_caption_policy_startup_loaded();
+        } else if (scenario == "caption-policy-future-cues") {
+            test_caption_policy_future_cues();
+        } else if (scenario == "caption-policy-bottom-bilingual") {
+            test_caption_policy_bottom_bilingual();
+        } else if (scenario == "caption-policy-police-channel") {
+            test_caption_policy_police_channel();
         } else if (scenario == "start-failure-cleanup") {
             test_start_failure_cleanup(dll_argument);
         } else if (scenario == "preferred-locale") {

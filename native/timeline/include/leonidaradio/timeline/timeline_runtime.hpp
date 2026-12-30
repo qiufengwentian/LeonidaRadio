@@ -3,6 +3,7 @@
 #include "leonidaradio/hud/overlay.hpp"
 #include "leonidaradio/hud/port_module_pin.hpp"
 #include "leonidaradio/resources/subtitle_pack.hpp"
+#include "leonidaradio/settings/settings.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -37,6 +38,42 @@ enum class TimelineHiddenReason {
     presentation_unavailable,
     stopped,
 };
+
+enum class TimelineCaptionChannel : std::uint8_t {
+    bottom_caption = 0,
+    police = 1,
+    lyrics = 2,
+};
+
+struct TimelineDisplayPolicy {
+    settings::CaptionMode mode = settings::CaptionMode::translation;
+    settings::BilingualOrder order = settings::BilingualOrder::translation_first;
+    settings::MissingTranslationPolicy missing =
+        settings::MissingTranslationPolicy::fallback_original;
+    TimelineCaptionChannel channel = TimelineCaptionChannel::bottom_caption;
+};
+
+[[nodiscard]] inline bool operator==(
+    const TimelineDisplayPolicy& left,
+    const TimelineDisplayPolicy& right) noexcept {
+    return left.mode == right.mode && left.order == right.order &&
+           left.missing == right.missing && left.channel == right.channel;
+}
+
+// Pure caption formatting result for one raw timeline cue under a display
+// policy. The runtime and host-side coordinators share this policy so modes,
+// missing-translation fallback, bilingual order, and identical-line
+// deduplication exist in one place.
+struct TimelineCaption {
+    bool visible = false;
+    bool bilingual = false;
+    std::wstring first_line;
+    std::wstring second_line;
+};
+
+[[nodiscard]] TimelineCaption format_caption(
+    const resources::SubtitleCue& cue,
+    TimelineDisplayPolicy policy);
 
 struct TimelineStatus {
     std::uint64_t generation = 0;
@@ -83,21 +120,35 @@ struct TimelineScenePort {
     // Keep the loader reference alive until after the std::function members have
     // destroyed the DLL-side PortLease and its callback managers.
     hud::detail::PortModulePin module_pin;
+    std::function<bool(
+        const resources::SubtitleCue& cue,
+        TimelineDisplayPolicy policy,
+        const hud::HudScene& scene,
+        hud::HudSceneCommitToken commit)> publish_cue;
     std::function<bool(const hud::HudScene& scene, hud::HudSceneCommitToken commit)> publish;
     std::function<TimelinePresentationObservation()> observe;
+    // Invoked after a new playback generation or stop supersedes the last
+    // submitted generation. Implementations may use it to drop any cached
+    // caption state; the callback must be short and must not call back into
+    // the timeline runtime.
+    std::function<void()> invalidate_commit;
 
     TimelineScenePort() = default;
     TimelineScenePort(const TimelineScenePort& other) {
         if (!module_pin.retain_from(other.module_pin)) {
             throw std::runtime_error("module pin retain failed");
         }
+        publish_cue = other.publish_cue;
         publish = other.publish;
         observe = other.observe;
+        invalidate_commit = other.invalidate_commit;
     }
     TimelineScenePort(TimelineScenePort&& other) noexcept
         : module_pin(std::move(other.module_pin)),
+          publish_cue(std::move(other.publish_cue)),
           publish(std::move(other.publish)),
-          observe(std::move(other.observe)) {}
+          observe(std::move(other.observe)),
+          invalidate_commit(std::move(other.invalidate_commit)) {}
     TimelineScenePort& operator=(const TimelineScenePort& other) {
         if (this != &other) {
             TimelineScenePort temp(other);
@@ -109,20 +160,26 @@ struct TimelineScenePort {
         if (this != &other) {
             clear_callbacks();
             module_pin = std::move(other.module_pin);
+            publish_cue = std::move(other.publish_cue);
             publish = std::move(other.publish);
             observe = std::move(other.observe);
+            invalidate_commit = std::move(other.invalidate_commit);
         }
         return *this;
     }
     void clear_callbacks() noexcept {
+        publish_cue = {};
         publish = {};
         observe = {};
+        invalidate_commit = {};
         module_pin.release_handle();
     }
     void swap(TimelineScenePort& other) noexcept {
         std::swap(module_pin.handle, other.module_pin.handle);
+        publish_cue.swap(other.publish_cue);
         publish.swap(other.publish);
         observe.swap(other.observe);
+        invalidate_commit.swap(other.invalidate_commit);
     }
 };
 enum class TimelineStartError {
@@ -155,6 +212,11 @@ public:
         TimelineScenePort scenes,
         const hud::HudScene& template_scene,
         std::unique_ptr<TimelineRuntime>& out);
+
+    [[nodiscard]] bool set_display_policy(TimelineDisplayPolicy policy) noexcept;
+    // Requests an asynchronous re-format of the cached raw cue under the
+    // current policy. Never waits for blocked ports.
+    [[nodiscard]] bool refresh_display_policy() noexcept;
 
     void submit_playback(PlaybackSnapshot snapshot) noexcept;
     [[nodiscard]] TimelineStatus status() const;
