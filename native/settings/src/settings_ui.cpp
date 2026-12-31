@@ -1718,12 +1718,10 @@ void paint_diagnostics_page(
         (runtime.plugin_version.empty()
             ? std::wstring(text.plugin_unavailable)
             : runtime.plugin_version));
-    row_at(text.game_label, runtime.game_version, x, y, width);
-    y += line_pitch;
-    row_at(text.hook_label, runtime.hook_version, x, y, width);
-    y += line_pitch;
-    row_at(text.layer_label, runtime.layer, x, y, width);
-    y += line_pitch + 4.0;
+    const double hook_y = row_at(text.game_label, runtime.game_version, x, y, width);
+    const double layer_y = row_at(text.hook_label, runtime.hook_version, x, hook_y, width);
+    const double environment_end = row_at(text.layer_label, runtime.layer, x, layer_y, width);
+    y = environment_end + 4.0;
 
     section(text.performance_heading);
     const double right_x = x + column_width + column_gap;
