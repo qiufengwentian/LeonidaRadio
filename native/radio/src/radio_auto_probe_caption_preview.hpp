@@ -88,8 +88,13 @@ public:
     [[nodiscard]] AutoProbeCaptionPreviewState state() const;
     [[nodiscard]] bool stop_requested() const;
     // Non-blocking: publishes the stop signal and wakes the pinned cleanup
-    // thread. Safe to call from ViceHook's unload handler.
+    // thread while leaving the wrapper's reference owned by this object.
     void request_stop();
+    // Non-blocking reload handoff for a script fiber that will be deleted
+    // without running this wrapper's destructor. After calling it, the
+    // wrapper must not be used again; the cleanup lifecycle releases the
+    // wrapper's reference exactly once, including when cleanup already ran.
+    void request_unload_cleanup();
     // Empty while the diagnostic overlay is running. Otherwise it holds the
     // ASCII reason code why the overlay is not showing a candidate caption.
     [[nodiscard]] std::string hud_status() const;

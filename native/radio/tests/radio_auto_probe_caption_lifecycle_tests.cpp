@@ -83,6 +83,14 @@ int hud_window_count() {
     return search.count;
 }
 
+DWORD process_handle_count() {
+    DWORD count = 0;
+    if (GetProcessHandleCount(GetCurrentProcess(), &count) == FALSE) {
+        return 0;
+    }
+    return count;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -119,49 +127,98 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    expect(fake_load_plugin(staged_asi.c_str()) != 0,
-           "the candidate ASI loads through the fake ViceHook host");
-    expect(fake_script_registrations() == 1 &&
-               fake_unload_handler_registrations() == 1,
-           "DllMain registers the script and unload handler");
+    constexpr unsigned kLoadCycles = 6;
+    constexpr unsigned kWarmupCycles = 2;
+    bool all_loads_succeeded = true;
+    bool all_huds_started = true;
+    bool all_modules_unloaded = true;
+    bool all_huds_cleared = true;
+    std::uint32_t unload_call_delta = 0;
+    DWORD baseline_handles = 0;
+    DWORD final_handles = 0;
 
-    fake_run_ticks(1);
-    Sleep(1100);
-    fake_run_ticks(1);
+    for (unsigned cycle = 0; cycle < kLoadCycles; ++cycle) {
+        if (fake_load_plugin(staged_asi.c_str()) == 0) {
+            all_loads_succeeded = false;
+            break;
+        }
+        if (cycle == 0) {
+            expect(fake_script_registrations() == 1 &&
+                       fake_unload_handler_registrations() == 1,
+                   "DllMain registers the script and unload handler");
+        }
 
-    const std::string before_reload_logs = host_logs();
-    if (before_reload_logs.find("degraded=hud_unavailable reason=hud_cleanup_unavailable") !=
-        std::string::npos) {
-        std::cerr << "FAIL: cleanup thread unavailable before HUD startup\n";
-        return 1;
-    }
+        fake_run_ticks(1);
+        Sleep(1100);
+        fake_run_ticks(1);
 
-    int windows = hud_window_count();
-    const ULONGLONG window_deadline = GetTickCount64() + 3000;
-    while (windows == 0 && GetTickCount64() < window_deadline) {
-        Sleep(10);
-        windows = hud_window_count();
-    }
-    if (windows == 0 &&
-        before_reload_logs.find("degraded=hud_unavailable reason=hud_start_failed") !=
+        const std::string before_reload_logs = host_logs();
+        if (before_reload_logs.find(
+                "degraded=hud_unavailable reason=hud_cleanup_unavailable") !=
             std::string::npos) {
-        std::cout << "Radio auto probe caption lifecycle test skipped: "
-                     "this desktop cannot start the real HUD backend.\n";
-        return 77;
-    }
-    expect(windows > 0,
-           "the real HUD worker is running and owns its overlay window before reload");
+            std::cerr << "FAIL: cleanup thread unavailable before HUD startup\n";
+            return 1;
+        }
 
-    fake_reload_all();
-    const double unload_handler_ms = fake_max_unload_handler_ms();
-    expect(fake_unload_handler_calls() == 1,
-           "reload runs the registered unload handler exactly once");
-    expect(unload_handler_ms < 100.0,
-           "the unload handler only publishes stop and returns promptly");
-    expect(fake_wait_for_unloads(5000) != 0,
-           "the old ASI unmaps after the HUD worker and pinned cleanup release their references");
-    expect(hud_window_count() == 0,
-           "the old HUD worker has exited and destroyed its overlay window");
+        int windows = hud_window_count();
+        const ULONGLONG window_deadline = GetTickCount64() + 3000;
+        while (windows == 0 && GetTickCount64() < window_deadline) {
+            Sleep(10);
+            windows = hud_window_count();
+        }
+        if (cycle == 0 && windows == 0 &&
+            before_reload_logs.find("degraded=hud_unavailable reason=hud_start_failed") !=
+                std::string::npos) {
+            std::cout << "Radio auto probe caption lifecycle test skipped: "
+                         "this desktop cannot start the real HUD backend.\n";
+            return 77;
+        }
+        if (windows == 0) {
+            all_huds_started = false;
+        }
+
+        const std::uint32_t unload_calls_before = fake_unload_handler_calls();
+        fake_reload_all();
+        unload_call_delta += fake_unload_handler_calls() - unload_calls_before;
+        if (fake_wait_for_unloads(5000) == 0) {
+            all_modules_unloaded = false;
+        }
+
+        const ULONGLONG clear_deadline = GetTickCount64() + 2000;
+        while (hud_window_count() != 0 && GetTickCount64() < clear_deadline) {
+            Sleep(10);
+        }
+        if (hud_window_count() != 0) {
+            all_huds_cleared = false;
+        }
+        Sleep(50);
+        if (cycle + 1 == kWarmupCycles) {
+            baseline_handles = process_handle_count();
+        }
+        if (cycle + 1 == kLoadCycles) {
+            final_handles = process_handle_count();
+        }
+    }
+
+    expect(all_loads_succeeded,
+           "the candidate ASI loads through the fake ViceHook host for every reload");
+    expect(fake_script_registrations() == kLoadCycles &&
+               fake_unload_handler_registrations() == kLoadCycles,
+           "DllMain registers each script and unload handler");
+    expect(all_huds_started,
+           "the real HUD worker owns an overlay window before every reload");
+    expect(unload_call_delta == kLoadCycles,
+           "each reload runs the registered unload handler exactly once");
+    expect(fake_max_unload_handler_ms() < 100.0,
+           "the unload handler only publishes the reload handoff and returns promptly");
+    expect(all_modules_unloaded,
+           "every old ASI unmaps after its HUD worker and cleanup thread release their references");
+    expect(all_huds_cleared,
+           "every old HUD worker exits and destroys its overlay window");
+    expect(baseline_handles != 0 && final_handles != 0,
+           "the process handle count is observable before and after repeated reloads");
+    expect(final_handles <= baseline_handles + 1,
+           "repeated reloads return the Impl stop-event handle without net growth");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d caption lifecycle checks failed\n", failures);

@@ -1726,6 +1726,43 @@ void test_display_state_tracks_song_and_clears_on_off_stale_wrong_entity_and_zer
     expect(true, "caption preview display state regression block completed");
 }
 
+DWORD current_process_handle_count() {
+    DWORD count = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE ? count : 0;
+}
+
+void test_caption_preview_normal_concurrent_stop_and_destruction_leave_no_handles() {
+    const DWORD baseline = current_process_handle_count();
+    expect(baseline != 0, "the normal caption preview lifecycle handle count is observable");
+
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        AutoProbeCaptionPreview preview;
+        std::vector<std::thread> stoppers;
+        for (int worker = 0; worker < 4; ++worker) {
+            stoppers.emplace_back([&preview]() {
+                for (int repeat = 0; repeat < 32; ++repeat) {
+                    preview.request_stop();
+                }
+            });
+        }
+        for (std::thread& stopper : stoppers) {
+            stopper.join();
+        }
+        (void)preview.stop_requested();
+        (void)preview.state();
+        (void)preview.hud_status();
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    DWORD after = current_process_handle_count();
+    while (after > baseline && GetTickCount64() < deadline) {
+        Sleep(10);
+        after = current_process_handle_count();
+    }
+    expect(after != 0 && after <= baseline,
+           "ordinary concurrent request_stop and destructor close the stop-event handle");
+}
+
 }  // namespace
 
 int main() {
@@ -1755,6 +1792,7 @@ int main() {
     test_ready_budget_and_stop_respect_active_native_call_gating();
     test_active_query_missing_exports_and_watch_callback_provenance();
     test_display_state_tracks_song_and_clears_on_off_stale_wrong_entity_and_zero_slot();
+    test_caption_preview_normal_concurrent_stop_and_destruction_leave_no_handles();
     if (failures != 0) {
         std::cerr << failures << " radio auto probe assertion(s) failed\n";
         return 1;

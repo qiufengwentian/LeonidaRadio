@@ -419,6 +419,9 @@ struct AutoProbeCaptionPreview::Impl {
     }
 
     std::atomic<std::uint32_t> references{1};
+    std::atomic<bool> owner_reference_claimed{false};
+    std::atomic<bool> owner_abandoned{false};
+    std::atomic<bool> cleanup_finished{false};
     mutable std::mutex mutex;
     AutoProbeCaptionPreviewState state;
     std::atomic<bool> stop_requested{false};
@@ -444,6 +447,12 @@ struct AutoProbeCaptionPreview::Impl {
     void release() noexcept {
         if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             delete this;
+        }
+    }
+
+    void release_owner_reference() noexcept {
+        if (!owner_reference_claimed.exchange(true, std::memory_order_acq_rel)) {
+            release();
         }
     }
 
@@ -484,6 +493,14 @@ struct AutoProbeCaptionPreview::Impl {
         const HANDLE event = stop_event;
         if (event != nullptr) {
             SetEvent(event);
+        }
+    }
+
+    void abandon_owner_reference() noexcept {
+        owner_abandoned.store(true, std::memory_order_seq_cst);
+        signal_cleanup();
+        if (cleanup_finished.load(std::memory_order_seq_cst)) {
+            release_owner_reference();
         }
     }
 
@@ -533,6 +550,10 @@ struct AutoProbeCaptionPreview::Impl {
             (void)WaitForSingleObject(event, INFINITE);
         }
         self->shutdown_once();
+        self->cleanup_finished.store(true, std::memory_order_seq_cst);
+        if (self->owner_abandoned.load(std::memory_order_seq_cst)) {
+            self->release_owner_reference();
+        }
         self->release();
         if (module != nullptr) {
             FreeLibraryAndExitThread(module, 0);
@@ -699,7 +720,9 @@ AutoProbeCaptionPreviewResolved resolve_auto_probe_caption_preview(
 
 AutoProbeCaptionPreview::AutoProbeCaptionPreview(AutoProbeCaptionPreviewResources resources)
     : impl_(new Impl(std::move(resources))) {
-    (void)impl_->start_cleanup_thread();
+    if (!impl_->start_cleanup_thread()) {
+        impl_->cleanup_finished.store(true, std::memory_order_seq_cst);
+    }
 }
 
 AutoProbeCaptionPreview::~AutoProbeCaptionPreview() {
@@ -709,9 +732,10 @@ AutoProbeCaptionPreview::~AutoProbeCaptionPreview() {
     impl_->signal_cleanup();
     Impl* doomed = impl_;
     impl_ = nullptr;
-    // The pinned cleanup thread holds the other reference and owns the
-    // non-blocking overlay shutdown plus the final module release.
-    doomed->release();
+    // The pinned cleanup thread holds its own reference. Releasing the
+    // wrapper's reference here covers normal destruction after either an
+    // immediate stop or a completed cleanup-thread shutdown.
+    doomed->release_owner_reference();
 }
 
 void AutoProbeCaptionPreview::set_state(const AutoProbeCaptionPreviewState& state) {
@@ -756,6 +780,18 @@ void AutoProbeCaptionPreview::request_stop() {
         return;
     }
     impl_->signal_cleanup();
+}
+
+void AutoProbeCaptionPreview::request_unload_cleanup() {
+    if (impl_ == nullptr) {
+        return;
+    }
+    Impl* abandoned = impl_;
+    impl_ = nullptr;
+    // ViceHook reload terminates the script fiber without running the
+    // wrapper destructor. Hand the wrapper-owned reference to the pinned
+    // cleanup thread instead of leaving it unreachable.
+    abandoned->abandon_owner_reference();
 }
 
 std::string AutoProbeCaptionPreview::hud_status() const {
