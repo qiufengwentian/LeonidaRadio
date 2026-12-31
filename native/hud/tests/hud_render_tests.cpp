@@ -648,6 +648,56 @@ void test_standard_scene_fades_text_and_shadow_together() {
     CHECK(visible_pixels == 0u);
 }
 
+void test_right_aligned_scene_line_keeps_text_inside_the_right_margin() {
+    auto font = load_font();
+    CHECK(font != nullptr);
+    if (!font) {
+        return;
+    }
+    const char* root = std::getenv("LEONIDARADIO_SOURCE_DIR");
+    const auto font_file = std::filesystem::path(root != nullptr ? root : ".") /
+                           "demos" / "hud" / "Maple.ttf";
+    const auto cache = std::make_unique<leonidaradio::hud::TextLayoutCache>(*font, 16);
+    const auto renderer = std::make_unique<leonidaradio::hud::NativeTextRenderer>();
+    leonidaradio::hud::HudScene scene;
+    scene.font_path = font_file.wstring();
+    scene.style = leonidaradio::hud::HudSceneStyle::standard;
+    scene.lines = {
+        {.text = L"诊断候选 · Love On Your Side — THE THOMPSON TWINS · t=138.31s / 191.53s",
+         .design_font_size = 16.0,
+         .design_center_x = 1880.0,
+         .design_baseline_y = 862.0,
+         .color = 0xFFD8E7FFu,
+         .opacity = 0.88,
+         .design_horizontal_alignment =
+             leonidaradio::hud::HudLineSpec::HorizontalAlignment::right},
+        {.text = L"让海风陪你走完这一段，直到下一首歌在电台响起。",
+         .design_font_size = 25.0,
+         .design_center_x = 1880.0,
+         .design_baseline_y = 898.0,
+         .color = 0xFFFFFEF5u,
+         .opacity = 1.0,
+         .design_horizontal_alignment =
+             leonidaradio::hud::HudLineSpec::HorizontalAlignment::right},
+    };
+    const auto frame = renderer->render_scene_offscreen(
+        *cache, scene, 1920, 1080, output_dir() / "right-aligned-caption.pbgra.png");
+    CHECK(!frame.premultiplied_bgra.empty());
+    std::uint32_t min_x = 1920, max_x = 0;
+    for (std::uint32_t y = 840; y < 960; ++y) {
+        for (std::uint32_t x = 0; x < 1920; ++x) {
+            if (alpha_at(frame, x, y) == 0) {
+                continue;
+            }
+            min_x = std::min(min_x, x);
+            max_x = std::max(max_x, x);
+        }
+    }
+    std::fprintf(stderr, "right aligned alpha bounds: x=%u..%u\n", min_x, max_x);
+    CHECK(min_x >= 40u);
+    CHECK(max_x >= 1830u && max_x <= 1890u);
+}
+
 }  // namespace
 
 int main() {
@@ -669,6 +719,7 @@ int main() {
     test_radio_caption_scene_paints_the_demo_caption_box_through_the_normal_entry();
     test_radio_caption_second_line_shadows_keep_their_own_opacity();
     test_standard_scene_fades_text_and_shadow_together();
+    test_right_aligned_scene_line_keeps_text_inside_the_right_margin();
     CoUninitialize();
     if (failures != 0) {
         std::fprintf(stderr, "%d render test checks failed\n", failures);

@@ -15,10 +15,16 @@ struct HudOverlayControl;
 struct HudLineSpec {
     std::wstring text;
     double design_font_size = 25.0;
+    // Anchor coordinate for the selected alignment on the 1920x1080 stage.
     double design_center_x = 960.0;
     double design_baseline_y = 903.0;
     std::uint32_t color = 0xFFFFFEF5u;
     double opacity = 1.0;
+    enum class HorizontalAlignment {
+        center,
+        right,
+    };
+    HorizontalAlignment design_horizontal_alignment = HorizontalAlignment::center;
 };
 
 // The default keeps lyrics and pedestrian captions transparent with the

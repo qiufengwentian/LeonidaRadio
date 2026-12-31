@@ -166,6 +166,34 @@ if(BUILD_TESTING)
     VICEHOOK_BUILDING NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
   target_compile_options(fake_vicehook PRIVATE /W4 /WX /utf-8)
 
+  if(TARGET LeonidaRadioAutoProbeCaptionPreview)
+    add_executable(leonidaradio_radio_auto_probe_caption_lifecycle_tests
+      native/radio/tests/radio_auto_probe_caption_lifecycle_tests.cpp)
+    set_target_properties(leonidaradio_radio_auto_probe_caption_lifecycle_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>")
+    target_include_directories(leonidaradio_radio_auto_probe_caption_lifecycle_tests
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    target_compile_definitions(leonidaradio_radio_auto_probe_caption_lifecycle_tests PRIVATE
+      NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
+      LEONIDARADIO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(leonidaradio_radio_auto_probe_caption_lifecycle_tests
+      PRIVATE /W4 /WX /utf-8)
+    target_link_libraries(leonidaradio_radio_auto_probe_caption_lifecycle_tests
+      PRIVATE fake_vicehook user32)
+    add_dependencies(leonidaradio_radio_auto_probe_caption_lifecycle_tests
+      LeonidaRadioAutoProbeCaptionPreview fake_vicehook)
+    add_test(NAME leonidaradio_radio_auto_probe_caption_lifecycle_tests
+      COMMAND "$<TARGET_FILE:leonidaradio_radio_auto_probe_caption_lifecycle_tests>"
+        "$<TARGET_FILE:LeonidaRadioAutoProbeCaptionPreview>"
+        "${CMAKE_BINARY_DIR}/test-output")
+    set_tests_properties(leonidaradio_radio_auto_probe_caption_lifecycle_tests PROPERTIES
+      TIMEOUT 30
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
+      ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:fake_vicehook>")
+  endif()
+
   add_executable(leonidaradio_lifecycle_tests
     tests/lifecycle_tests.cpp)
   set_target_properties(leonidaradio_lifecycle_tests PROPERTIES

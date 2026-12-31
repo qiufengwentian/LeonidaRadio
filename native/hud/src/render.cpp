@@ -571,6 +571,12 @@ RenderOutcome NativeTextRenderer::draw_scene(
     TextShadowStyle shadow;
     shadow.design_scale = scale;
     RadioCaptionBackdrop backdrop;
+    const auto line_origin_x = [&](const HudLineSpec& line, double width) {
+        const double anchor_x = stage.offset_x + line.design_center_x * scale;
+        return line.design_horizontal_alignment == HudLineSpec::HorizontalAlignment::right
+                   ? anchor_x - width
+                   : anchor_x - width / 2.0;
+    };
     if (scene.style == HudSceneStyle::radio_caption) {
         shadow.offset_x = 0.0;
         shadow.offset_y = 2.0;
@@ -605,8 +611,7 @@ RenderOutcome NativeTextRenderer::draw_scene(
             if (line_layout == nullptr) {
                 continue;
             }
-            const double origin_x =
-                stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
+            const double origin_x = line_origin_x(line, line_layout->width);
             const double origin_y = stage.offset_y + line.design_baseline_y * scale;
             const double font_size = line.design_font_size * scale;
             const double line_box_height = font_size * kRadioLineHeight;
@@ -639,8 +644,7 @@ RenderOutcome NativeTextRenderer::draw_scene(
         if (line_layout == nullptr) {
             continue;
         }
-        const double origin_x =
-            stage.offset_x + line.design_center_x * scale - line_layout->width / 2.0;
+        const double origin_x = line_origin_x(line, line_layout->width);
         const double origin_y = stage.offset_y + line.design_baseline_y * scale;
         const RenderOutcome draw_outcome = draw_glyph_runs(
             target,

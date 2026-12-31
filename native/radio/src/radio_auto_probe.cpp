@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -538,6 +539,10 @@ void RadioAutoProbe::consume_entity_samples(const AutoProbeWatchEvent& event,
     }
     if (event.id == kAutoProbeCandidates[6].id ||
         event.id == kAutoProbeCandidates[11].id) {
+        if (event.id == kAutoProbeCandidates[11].id && event.argc >= 2 && event.retc > 0) {
+            last_radio_on_result_ = event.ret[0];
+            last_radio_on_seen_ = true;
+        }
         AutoProbeRadioTargetSample sample;
         if (event.host_monotonic_ms < active_started_ms_ ||
             event.host_monotonic_ms > now) {
@@ -682,6 +687,13 @@ void RadioAutoProbe::emit_active_query(std::uint64_t now) {
         line.resize(kActiveQueryMaxLineBytes);
     }
     emit(line, false);
+    last_active_query_status_ = query_status;
+    last_track_available_ = available[0];
+    last_play_time_available_ = available[1];
+    last_duration_available_ = available[2];
+    last_track_hash_ = available[0] ? track_hash : 0;
+    last_play_time_ = available[1] ? std::bit_cast<float>(play_time_bits) : 0.0f;
+    last_duration_ = available[2] ? std::bit_cast<float>(duration_bits) : 0.0f;
 }
 
 void RadioAutoProbe::query_player_ped(std::uint64_t now) {
@@ -736,6 +748,68 @@ void RadioAutoProbe::emit_entity_compare(std::uint64_t now) {
     }
 }
 
+void RadioAutoProbe::publish_display_state() {
+    if (config_.display_state == nullptr) {
+        return;
+    }
+    // The published candidate follows the one-second active query cadence.
+    // The diagnostic caption preview reads it from that cadence instead of
+    // re-resolving the catalog on every frame.
+    AutoProbeDisplayState state;
+    state.revision = ++display_revision_;
+    state.active = phase_ == Phase::kActive;
+    state.station_hash = host_.station_hash != nullptr
+                             ? host_.station_hash(host_.context)
+                             : 0;
+    state.track_hash = last_track_hash_;
+    state.play_time = last_play_time_;
+    state.duration = last_duration_;
+    state.candidate_time_valid = last_active_query_status_ != nullptr &&
+                                 std::strcmp(last_active_query_status_, "ok") == 0 &&
+                                 last_track_available_ && last_play_time_available_ &&
+                                 last_duration_available_ &&
+                                 std::isfinite(last_play_time_) && std::isfinite(last_duration_) &&
+                                 last_play_time_ >= 0.0f && last_duration_ > 0.0f &&
+                                 last_play_time_ <= last_duration_;
+    if (state.candidate_time_valid) {
+        state.candidate_elapsed_seconds =
+            static_cast<double>(last_duration_) - static_cast<double>(last_play_time_);
+    }
+
+    const bool ped_fresh = player_ped_sample_.valid &&
+                           player_ped_sample_.host_monotonic_ms <= last_status_ms_ &&
+                           last_status_ms_ - player_ped_sample_.host_monotonic_ms <=
+                               kAutoProbeVehicleWatchStaleMs;
+    const bool vehicle_fresh = vehicle_sample_.valid &&
+                               vehicle_sample_.host_monotonic_ms <= last_status_ms_ &&
+                               last_status_ms_ - vehicle_sample_.host_monotonic_ms <=
+                                   kAutoProbeVehicleWatchStaleMs;
+    const bool radio_fresh = radio_sample_.valid &&
+                             radio_sample_.host_monotonic_ms <= last_status_ms_ &&
+                             last_status_ms_ - radio_sample_.host_monotonic_ms <=
+                                 kAutoProbeVehicleWatchStaleMs;
+    const bool entity_bound = ped_fresh && vehicle_fresh && radio_fresh &&
+                              same_entity(player_ped_sample_.cells, vehicle_sample_.ped) &&
+                              same_entity(vehicle_sample_.vehicle, radio_sample_.entity);
+
+    if (phase_ != Phase::kActive) {
+        state.status = "诊断候选 · 探针停止";
+    } else if (last_radio_on_seen_ && last_radio_on_result_ == 0) {
+        state.status = "诊断候选 · 电台关闭 (ret=0)";
+    } else if (last_active_query_status_ == nullptr ||
+               std::strcmp(last_active_query_status_, "ok") != 0) {
+        state.status = "诊断候选 · 查询未完成";
+    } else if (state.track_hash == 0) {
+        state.status = "诊断候选 · hash0";
+    } else if (!entity_bound) {
+        state.status = "诊断候选 · 实体/新鲜度不足";
+    } else {
+        state.status = "诊断候选";
+        state.show_caption = true;
+    }
+    config_.display_state(&state, config_.display_context);
+}
+
 void RadioAutoProbe::finish(std::uint32_t reason_code, std::uint64_t now) {
     if (phase_ == Phase::kStopped) {
         return;
@@ -754,6 +828,7 @@ void RadioAutoProbe::finish(std::uint32_t reason_code, std::uint64_t now) {
                                        last_state_, last_known_),
              true);
     }
+    publish_display_state();
 }
 
 void RadioAutoProbe::tick() {
@@ -858,6 +933,7 @@ void RadioAutoProbe::tick() {
                                        last_state_, last_known_),
              false);
         emit_entity_compare(now);
+        publish_display_state();
     }
     if (counters_.file_bytes.load(std::memory_order_relaxed) >= event_byte_limit() ||
         counters_.lines.load(std::memory_order_relaxed) >= event_line_limit()) {
