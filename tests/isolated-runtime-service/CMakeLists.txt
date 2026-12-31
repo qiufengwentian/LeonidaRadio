@@ -99,7 +99,7 @@ set(_runtime_service_test_env
     "LEONIDARADIO_RUNTIME_SERVICE_SOURCE_DIR=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_REPO_ROOT=${REPO_ROOT};LEONIDARADIO_RUNTIME_SERVICE_WORKTREE_ROOT=${SERVICE_WORKTREE_ROOT};LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_DIR=${LEONIDARADIO_RUNTIME_SERVICE_OUTPUT_ROOT}")
 set_tests_properties(leonidaradio_language_resource_service_tests PROPERTIES
     ENVIRONMENT "${_runtime_service_test_env}")
-foreach(_scenario IN ITEMS i16-check i16-update i16-interrupt i16-reject i16-remove)
+foreach(_scenario IN ITEMS i16-check i16-update i16-interrupt i16-reject i16-remove i52-override-seam)
     add_test(NAME "leonidaradio_language_resource_service_tests.${_scenario}"
              COMMAND leonidaradio_language_resource_service_tests "${_scenario}")
     set_tests_properties("leonidaradio_language_resource_service_tests.${_scenario}" PROPERTIES

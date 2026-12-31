@@ -34,6 +34,7 @@ namespace leonidaradio::resources {
 namespace {
 
 constexpr std::string_view kStateFileName = "language_pack_state.json";
+constexpr std::string_view kLocalOverridesDirectory = "overrides";
 constexpr std::int64_t kStateSchemaVersion = 1;
 
 std::string path_to_utf8(const std::filesystem::path& path) {
@@ -57,6 +58,23 @@ std::string path_to_utf8(const std::filesystem::path& path) {
     const std::u8string utf8 = path.u8string();
     return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
 #endif
+}
+
+bool is_safe_name_token(const std::string& value) {
+    if (value.empty() || value == "." || value == "..") {
+        return false;
+    }
+    for (const char character : value) {
+        const bool allowed =
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '-' || character == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::filesystem::path path_from_utf8(const std::string& text) {
@@ -953,6 +971,13 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
+        const ManagedPack* selected_pack = find_selected_pack_locked();
+        if (selected_pack != nullptr) {
+            const auto overrides = local_overrides_path(selected_pack->locale);
+            if (!overrides.empty()) {
+                (void)pack->attach_local_overrides(overrides, selected_pack->locale);
+            }
+        }
         const ResourceError error = pack->query_at_time(audio_id, seconds, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -976,6 +1001,13 @@ struct LanguagePackManager::Impl {
         if (SubtitlePack::open(*state.selected_path / (resource_id + ".sqlite"),
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
+        }
+        const ManagedPack* selected_pack = find_selected_pack_locked();
+        if (selected_pack != nullptr) {
+            const auto overrides = local_overrides_path(selected_pack->locale);
+            if (!overrides.empty()) {
+                (void)pack->attach_local_overrides(overrides, selected_pack->locale);
+            }
         }
         const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
         return error == ResourceError::none ? ManagerError::none
@@ -1004,6 +1036,10 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
+        const auto overrides = local_overrides_path(selected->locale);
+        if (!overrides.empty()) {
+            (void)pack->attach_local_overrides(overrides, selected->locale);
+        }
         const ResourceError error = pack->query_at_time(audio_id, seconds, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -1031,6 +1067,10 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
+        const auto overrides = local_overrides_path(selected->locale);
+        if (!overrides.empty()) {
+            (void)pack->attach_local_overrides(overrides, selected->locale);
+        }
         const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -1043,6 +1083,62 @@ struct LanguagePackManager::Impl {
             view.selected_path = state.selected_path;
         }
         return view;
+    }
+
+    const ManagedPack* find_selected_pack_locked() const {
+        if (!state.selected_path.has_value()) {
+            return nullptr;
+        }
+        for (const ManagedPack& pack : packs) {
+            if (pack.selectable && same_path(pack.path, *state.selected_path)) {
+                return &pack;
+            }
+        }
+        return nullptr;
+    }
+
+    std::filesystem::path local_overrides_path(const std::string& locale) const {
+        if (!is_safe_name_token(locale)) {
+            return {};
+        }
+        const std::filesystem::path root =
+            companion_directory / kLocalOverridesDirectory;
+        const std::filesystem::path localized =
+            root / (locale + ".json");
+        if (std::filesystem::is_regular_file(extended_path(localized))) {
+            return localized;
+        }
+        std::error_code error;
+        for (const auto& entry :
+             std::filesystem::directory_iterator(extended_path(root), error)) {
+            if (error) {
+                return {};
+            }
+            std::string text;
+            if (!entry.is_regular_file(error) || error ||
+                !read_text_file(entry.path(), text)) {
+                continue;
+            }
+            JsonValue parsed;
+            if (!JsonParser(text).parse(parsed) ||
+                parsed.kind != JsonKind::object) {
+                continue;
+            }
+            const auto entries = parsed.object.find("overrides");
+            if (entries == parsed.object.end() ||
+                entries->second.kind != JsonKind::array) {
+                continue;
+            }
+            for (const JsonValue& item : entries->second.array) {
+                std::string entry_language;
+                if (item.kind == JsonKind::object &&
+                    parse_string_field(item, "language", entry_language) &&
+                    entry_language == locale) {
+                    return entry.path();
+                }
+            }
+        }
+        return {};
     }
 };
 

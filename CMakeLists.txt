@@ -406,7 +406,7 @@ if(BUILD_TESTING)
   target_compile_options(leonidaradio_production_resource_wiring_tests PRIVATE /W4 /WX /utf-8)
   target_link_libraries(leonidaradio_production_resource_wiring_tests PRIVATE
     leonidaradio_settings leonidaradio_timeline leonidaradio_hud leonidaradio_resources
-    leonidaradio_plugin_release_source)
+    leonidaradio_plugin_release_source ws2_32)
   add_dependencies(leonidaradio_production_resource_wiring_tests
     LeonidaRadio leonidaradio_coordinator_fixture_dll)
   # CTest ENVIRONMENT 字符串按 CMake 转义解析，Windows 反斜杠路径会触发
@@ -425,14 +425,17 @@ if(BUILD_TESTING)
       import-failure-keeps-old
       nonblocking-stop
       real-seam
-      port-fail-closed)
+      port-fail-closed
+      i52-combined
+      i52-retry-restart)
     add_test(
       NAME "LeonidaRadio.ProductionResourceWiring.${production_scenario}"
       COMMAND "$<TARGET_FILE:leonidaradio_production_resource_wiring_tests>"
         "${production_scenario}"
         "$<TARGET_FILE:leonidaradio_coordinator_fixture_dll>")
     if(production_scenario STREQUAL "real-zip" OR
-       production_scenario STREQUAL "nonblocking-stop")
+       production_scenario STREQUAL "nonblocking-stop" OR
+       production_scenario STREQUAL "i52-retry-restart")
       set(production_timeout 900)
     else()
       set(production_timeout 240)

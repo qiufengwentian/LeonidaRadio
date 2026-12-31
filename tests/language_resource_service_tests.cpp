@@ -10,6 +10,8 @@
 
 #include <miniz.h>
 
+#include "support/local_release_server.hpp"
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -54,6 +56,8 @@ using leonidaradio::settings::ResourceSnapshot;
 using leonidaradio::settings::SettingsController;
 using leonidaradio::settings::SettingsOptions;
 using leonidaradio::settings::SettingsState;
+using leonidaradio::test_support::LocalReleaseServer;
+using leonidaradio::test_support::ReleaseBody;
 
 int failures = 0;
 
@@ -1490,227 +1494,6 @@ void test_port_creation_rejects_missing_module_pin() {
 }
 }  // namespace
 
-// 受控发行源：本机 loopback HTTP 服务。真实 socket、真实 HTTP 响应，
-// 索引与完整包都真的从网络上取回，不在内存里伪造“已下载”。
-struct ReleaseBody {
-    std::string bytes;
-    bool from_bytes = true;
-};
-
-class LocalReleaseServer {
-public:
-    LocalReleaseServer() {
-        WSADATA winsock = {};
-        if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) {
-            return;
-        }
-        winsock_ready_ = true;
-        listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listener_ == INVALID_SOCKET) {
-            return;
-        }
-        sockaddr_in address = {};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = 0;
-        if (bind(listener_, reinterpret_cast<sockaddr*>(&address),
-                 sizeof(address)) == SOCKET_ERROR ||
-            listen(listener_, 8) == SOCKET_ERROR) {
-            closesocket(listener_);
-            listener_ = INVALID_SOCKET;
-            return;
-        }
-        int address_length = sizeof(address);
-        if (getsockname(listener_, reinterpret_cast<sockaddr*>(&address),
-                        &address_length) != 0) {
-            closesocket(listener_);
-            listener_ = INVALID_SOCKET;
-            return;
-        }
-        port_ = ntohs(address.sin_port);
-        const SOCKET listener = listener_;
-        worker_ = std::thread([this, listener] { serve_loop(listener); });
-    }
-
-    ~LocalReleaseServer() {
-        stop_.store(true, std::memory_order_release);
-        // 客户端被取消后可能留下一个不再发送数据的连接：析构时只做
-        // shutdown 唤醒阻塞调用，SOCKET 句柄始终由工作线程唯一关闭。
-        // 析构线程若同时 closesocket，会与工作线程并发关闭同一句柄并
-        // 触发 ntdll STATUS_INVALID_HANDLE (0xC0000008)。
-        {
-            std::lock_guard<std::mutex> guard(mutex_);
-            if (client_ != INVALID_SOCKET) {
-                shutdown(client_, SD_BOTH);
-            }
-        }
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        // listener 同样等工作线程停止使用后再关闭，避免与 accept/select 并发。
-        if (listener_ != INVALID_SOCKET) {
-            closesocket(listener_);
-            listener_ = INVALID_SOCKET;
-        }
-        if (winsock_ready_) {
-            WSACleanup();
-        }
-    }
-
-    LocalReleaseServer(const LocalReleaseServer&) = delete;
-    LocalReleaseServer& operator=(const LocalReleaseServer&) = delete;
-
-    [[nodiscard]] int port() const noexcept { return port_; }
-
-    void publish(const std::string& path, ReleaseBody body) {
-        std::lock_guard<std::mutex> guard(mutex_);
-        bodies_[path] = std::move(body);
-    }
-
-    void fail_first(const std::string& path, int count) {
-        std::lock_guard<std::mutex> guard(mutex_);
-        failures_[path] = count;
-    }
-
-    void set_chunk_delay(std::chrono::milliseconds delay) {
-        std::lock_guard<std::mutex> guard(mutex_);
-        chunk_delay_ = delay;
-    }
-
-    [[nodiscard]] int request_count(const std::string& path) const {
-        std::lock_guard<std::mutex> guard(mutex_);
-        const auto located = requests_.find(path);
-        return located == requests_.end() ? 0 : located->second;
-    }
-
-private:
-    void serve_loop(SOCKET listener) {
-        while (!stop_.load(std::memory_order_acquire)) {
-            fd_set readable;
-            FD_ZERO(&readable);
-            FD_SET(listener, &readable);
-            timeval timeout = {};
-            timeout.tv_usec = 50 * 1000;
-            const int ready =
-                select(0, &readable, nullptr, nullptr, &timeout);
-            if (ready == SOCKET_ERROR) {
-                return;
-            }
-            if (ready == 0) {
-                continue;
-            }
-            SOCKET client = accept(listener, nullptr, nullptr);
-            if (client == INVALID_SOCKET) {
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                client_ = client;
-            }
-            if (stop_.load(std::memory_order_acquire)) {
-                close_client(client);
-                return;
-            }
-            std::string request;
-            char buffer[4096];
-            while (request.find("\r\n\r\n") == std::string::npos) {
-                const int received = recv(client, buffer, sizeof(buffer), 0);
-                if (received <= 0) {
-                    break;
-                }
-                request.append(buffer, static_cast<std::size_t>(received));
-            }
-            const std::size_t header_end = request.find("\r\n\r\n");
-            std::string path;
-            if (header_end != std::string::npos) {
-                std::istringstream lines(request.substr(0, header_end));
-                std::string method;
-                std::getline(lines, method, ' ');
-                std::getline(lines, path, ' ');
-            }
-            ReleaseBody body;
-            bool known = false;
-            int status = 200;
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                requests_[path] += 1;
-                const auto located = bodies_.find(path);
-                if (located != bodies_.end()) {
-                    body = located->second;
-                    known = true;
-                }
-                const auto failing = failures_.find(path);
-                if (failing != failures_.end() && failing->second > 0) {
-                    --failing->second;
-                    status = 503;
-                }
-            }
-            if (status != 200 || !known) {
-                const std::string header =
-                    "HTTP/1.1 " + std::to_string(status) + " " +
-                    (status == 503 ? "Service Unavailable" : "Not Found") +
-                    "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                send_all(client, header);
-                close_client(client);
-                continue;
-            }
-            const std::string header =
-                "HTTP/1.1 200 OK\r\nContent-Length: " +
-                std::to_string(body.bytes.size()) +
-                "\r\nConnection: close\r\n\r\n";
-            send_all(client, header);
-            constexpr std::size_t kChunkSize = 512;
-            for (std::size_t offset = 0; offset < body.bytes.size();
-                 offset += kChunkSize) {
-                // 客户端取消后不再需要把剩余内容发完：停止标志必须能打断发送。
-                if (stop_.load(std::memory_order_acquire)) {
-                    break;
-                }
-                const std::chrono::milliseconds delay = [&]() {
-                    std::lock_guard<std::mutex> guard(mutex_);
-                    return chunk_delay_;
-                }();
-                if (delay.count() > 0) {
-                    std::this_thread::sleep_for(delay);
-                }
-                send_all(client, body.bytes.substr(offset, kChunkSize));
-            }
-            close_client(client);
-        }
-    }
-
-    void close_client(SOCKET client) {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (client_ == client) {
-            client_ = INVALID_SOCKET;
-        }
-        closesocket(client);
-    }
-
-    static void send_all(SOCKET client, const std::string& bytes) {
-        std::size_t offset = 0;
-        while (offset < bytes.size()) {
-            const int sent = send(client, bytes.data() + offset,
-                                  static_cast<int>(bytes.size() - offset), 0);
-            if (sent <= 0) {
-                return;
-            }
-            offset += static_cast<std::size_t>(sent);
-        }
-    }
-
-    std::map<std::string, ReleaseBody> bodies_;
-    std::map<std::string, int> failures_;
-    std::map<std::string, int> requests_;
-    mutable std::mutex mutex_;
-    std::chrono::milliseconds chunk_delay_{30};
-    SOCKET listener_ = INVALID_SOCKET;
-    SOCKET client_ = INVALID_SOCKET;
-    int port_ = 0;
-    bool winsock_ready_ = false;
-    std::atomic<bool> stop_{false};
-    std::thread worker_;
-};
 
 struct ControlledRelease {
     std::filesystem::path companion;
@@ -1786,8 +1569,8 @@ void test_online_release_source_end_to_end() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     LanguageResourceServiceOptions options;
     options.companion_directory = release.companion;
@@ -1884,8 +1667,8 @@ void test_issue16_update_check_only() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     const auto options = [&]() {
         LanguageResourceServiceOptions value;
@@ -1946,8 +1729,8 @@ void test_issue16_update_pack_survives_restart() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     const auto options = [&]() {
         LanguageResourceServiceOptions value;
@@ -2008,8 +1791,8 @@ void test_issue16_real_interruption_restart_keeps_old_revision() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     const auto options = [&]() {
         LanguageResourceServiceOptions value;
@@ -2153,7 +1936,7 @@ void test_issue16_corrupt_and_version_rejection_keeps_old_revision() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
     write_file(
         external / "pack.json",
         "{\"schema_version\":1,\"locale\":\"es-419\",\"native_name\":\"Espa" "\xC3\xB1" "ol\","
@@ -2165,8 +1948,8 @@ void test_issue16_corrupt_and_version_rejection_keeps_old_revision() {
         std::filesystem::file_size(release.zip_path));
     release.zip_sha256 = sha256_file_hex(release.zip_path);
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     LanguageResourceServiceOptions options;
     options.companion_directory = release.companion;
@@ -2188,7 +1971,7 @@ void test_issue16_corrupt_and_version_rejection_keeps_old_revision() {
             old_path = port.snapshot().packs.front().path;
         }
         server.publish(release.bundle_path,
-                       ReleaseBody{std::string(1024, 'X'), true});
+                       ReleaseBody{std::string(1024, 'X')});
         port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
         CHECK(wait_until(30000, [&]() {
             const ResourceSnapshot view = port.snapshot();
@@ -2200,7 +1983,7 @@ void test_issue16_corrupt_and_version_rejection_keeps_old_revision() {
         CHECK(port.snapshot().packs.front().path == old_path);
 
         server.publish(release.bundle_path,
-                       ReleaseBody{read_file(release.zip_path), true});
+                       ReleaseBody{read_file(release.zip_path)});
         port.submit({ResourceRequestKind::update_pack, L"", "es-419"});
         CHECK(wait_until(30000, [&]() {
             return !port.snapshot().download.running &&
@@ -2236,8 +2019,8 @@ void test_issue16_reinstall_and_remove() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     const auto options = [&]() {
         LanguageResourceServiceOptions value;
@@ -2337,8 +2120,8 @@ void test_online_release_retry_after_failure() {
     release.bundle_prefix = base + "/" + release.release_tag + "/";
     release.index_url = base + release.index_path;
     release.index_text = controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
     server.fail_first(release.bundle_path, 1);
 
     LanguageResourceServiceOptions options;
@@ -2399,6 +2182,46 @@ void test_online_release_retry_after_failure() {
               "Estás escuchando el turno nocturno.");
 }
 
+// #52 第一条公开端口红：个人修订文件只写在伴随目录，真实只读部分包
+// 保持不变；生产 LanguageResourceService 查询必须使用有效个人译文，
+// 失效 source_rev 则保留官方译文与文件字节。
+void test_issue52_personal_override_in_production_service() {
+    const std::filesystem::path external = fixture_directory("i52-override-external");
+    const std::filesystem::path companion = companion_directory("i52-override");
+    std::filesystem::remove_all(companion);
+    std::filesystem::create_directories(companion);
+    const std::filesystem::path overrides = companion / "overrides" / "radio.json";
+    const std::string before_radio = read_file(external / "radio.sqlite");
+    write_file(overrides,
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":["
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,"
+        "\"translated_text\":\"I52_PERSONAL_REV1\"},"
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":2,"
+        "\"translated_text\":\"I52_STALE_REV2\"}]}");
+    const std::string overrides_before = read_file(overrides);
+
+    LanguageResourceServiceOptions options;
+    options.companion_directory = companion;
+    options.expected_by_resource = fixture_expected();
+    LanguageResourceService service(options);
+    ResourceServicePort port = service.create_port(GetModuleHandleW(nullptr));
+    port.submit({ResourceRequestKind::select_directory,
+                 external.wstring(), "es-419"});
+    const ResourceSnapshot selected = port.snapshot();
+    CHECK(selected.selected_locale.has_value() &&
+          *selected.selected_locale == "es-419");
+
+    leonidaradio::resources::QueryResult result;
+    CHECK(service.query_selected_at_time(
+              "radio", "fictional_demo_radio_01", 1.0, result) ==
+          ManagerError::none);
+    CHECK(result.ok() && result.cue->translated_text == "I52_PERSONAL_REV1");
+    CHECK(read_file(overrides) == overrides_before);
+    CHECK(read_file(external / "radio.sqlite") == before_radio);
+}
+
 // 在线纵切（损坏包）：受控源返回与发行索引声明不一致的完整包字节，
 // 服务必须通过公开请求显露“语言包校验失败”，保留既有选择，旧 cue 仍可查。
 void test_online_release_corrupt_bundle_keeps_selection() {
@@ -2412,14 +2235,14 @@ void test_online_release_corrupt_bundle_keeps_selection() {
     release.index_url = base + release.index_path;
     release.index_text =
         controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
 
     // 字节数与发行索引一致，只有内容被破坏：失败必须落在完整性校验上。
     std::string corrupt_bytes = read_file(release.zip_path);
     CHECK(!corrupt_bytes.empty());
     corrupt_bytes[corrupt_bytes.size() / 2] =
         static_cast<char>(corrupt_bytes[corrupt_bytes.size() / 2] ^ 0xff);
-    server.publish(release.bundle_path, ReleaseBody{corrupt_bytes, true});
+    server.publish(release.bundle_path, ReleaseBody{corrupt_bytes});
 
     LanguageResourceServiceOptions options;
     options.companion_directory = release.companion;
@@ -2485,9 +2308,9 @@ void test_online_release_version_mismatch_keeps_selection() {
     release.index_url = base + release.index_path;
     release.index_text =
         controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
     // 字节与摘要都与索引一致，失败只能来自导入阶段的版本核对。
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     LanguageResourceServiceOptions options;
     options.companion_directory = release.companion;
@@ -2543,7 +2366,7 @@ void test_online_stop_during_inflight_download() {
     release.index_url = base + release.index_path;
     release.index_text =
         controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
 
     // 大体积在途传输：确认停止确实发生在网络请求进行中。
     const std::filesystem::path large_path =
@@ -2554,8 +2377,8 @@ void test_online_stop_during_inflight_download() {
     release.zip_sha256 = sha256_file_hex(large_path);
     release.index_text =
         controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(large_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(large_path)});
 
     std::atomic<int> wake_count{0};
     const ULONGLONG started_at = GetTickCount64();
@@ -2616,8 +2439,8 @@ void test_online_stop_race_before_release_job_start() {
     release.index_url = base + release.index_path;
     release.index_text =
         controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     LanguageResourceServiceOptions options;
     options.companion_directory = release.companion;
@@ -2746,8 +2569,8 @@ void test_online_stop_race_before_persistent_commit() {
     release.index_url = base + release.index_path;
     release.index_text =
         controlled_index_text(release, release.bundle_prefix + "pack.es-419.zip");
-    server.publish(release.index_path, ReleaseBody{release.index_text, true});
-    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path), true});
+    server.publish(release.index_path, ReleaseBody{release.index_text});
+    server.publish(release.bundle_path, ReleaseBody{read_file(release.zip_path)});
 
     LanguageResourceServiceOptions options;
     options.companion_directory = release.companion;
@@ -2870,6 +2693,10 @@ int main(int argc, char** argv) {
         }
         if (scenario == "i16-interrupt") {
             test_issue16_real_interruption_restart_keeps_old_revision();
+            return failures != 0 ? 1 : 0;
+        }
+        if (scenario == "i52-override-seam") {
+            test_issue52_personal_override_in_production_service();
             return failures != 0 ? 1 : 0;
         }
         if (scenario == "i16-reject") {
