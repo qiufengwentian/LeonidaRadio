@@ -973,10 +973,7 @@ struct LanguagePackManager::Impl {
         }
         const ManagedPack* selected_pack = find_selected_pack_locked();
         if (selected_pack != nullptr) {
-            const auto overrides = local_overrides_path(selected_pack->locale);
-            if (!overrides.empty()) {
-                (void)pack->attach_local_overrides(overrides, selected_pack->locale);
-            }
+            attach_personal_overrides(*pack, resource_id, selected_pack->locale);
         }
         const ResourceError error = pack->query_at_time(audio_id, seconds, result);
         return error == ResourceError::none ? ManagerError::none
@@ -1004,10 +1001,7 @@ struct LanguagePackManager::Impl {
         }
         const ManagedPack* selected_pack = find_selected_pack_locked();
         if (selected_pack != nullptr) {
-            const auto overrides = local_overrides_path(selected_pack->locale);
-            if (!overrides.empty()) {
-                (void)pack->attach_local_overrides(overrides, selected_pack->locale);
-            }
+            attach_personal_overrides(*pack, resource_id, selected_pack->locale);
         }
         const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
         return error == ResourceError::none ? ManagerError::none
@@ -1036,10 +1030,7 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
-        const auto overrides = local_overrides_path(selected->locale);
-        if (!overrides.empty()) {
-            (void)pack->attach_local_overrides(overrides, selected->locale);
-        }
+        attach_personal_overrides(*pack, resource_id, selected->locale);
         const ResourceError error = pack->query_at_time(audio_id, seconds, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -1067,10 +1058,7 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
-        const auto overrides = local_overrides_path(selected->locale);
-        if (!overrides.empty()) {
-            (void)pack->attach_local_overrides(overrides, selected->locale);
-        }
+        attach_personal_overrides(*pack, resource_id, selected->locale);
         const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -1097,48 +1085,88 @@ struct LanguagePackManager::Impl {
         return nullptr;
     }
 
-    std::filesystem::path local_overrides_path(const std::string& locale) const {
-        if (!is_safe_name_token(locale)) {
-            return {};
+    // 个人覆盖文件按 resource_id + locale 联合选择：文件顶层 resource_id 必须
+    // 与查询资源一致，且至少含一条该 locale 的条目。绑定其它资源的文件、
+    // 非法 JSON 与缺少必填字段的文件都不参与选择。
+    bool overrides_file_matches(const std::filesystem::path& path,
+                                const std::string& resource_id,
+                                const std::string& locale) const {
+        std::string text;
+        if (!read_text_file(path, text)) {
+            return false;
+        }
+        JsonValue parsed;
+        if (!JsonParser(text).parse(parsed) ||
+            parsed.kind != JsonKind::object) {
+            return false;
+        }
+        std::string file_resource;
+        if (!parse_string_field(parsed, "resource_id", file_resource) ||
+            file_resource != resource_id) {
+            return false;
+        }
+        const auto entries = parsed.object.find("overrides");
+        if (entries == parsed.object.end() ||
+            entries->second.kind != JsonKind::array) {
+            return false;
+        }
+        for (const JsonValue& item : entries->second.array) {
+            std::string entry_language;
+            if (item.kind == JsonKind::object &&
+                parse_string_field(item, "language", entry_language) &&
+                entry_language == locale) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<std::filesystem::path> local_overrides_candidates(
+        const std::string& resource_id, const std::string& locale) const {
+        std::vector<std::filesystem::path> candidates;
+        if (resource_id.empty() || !is_safe_name_token(locale)) {
+            return candidates;
         }
         const std::filesystem::path root =
             companion_directory / kLocalOverridesDirectory;
-        const std::filesystem::path localized =
-            root / (locale + ".json");
-        if (std::filesystem::is_regular_file(extended_path(localized))) {
-            return localized;
+        const std::filesystem::path localized = root / (locale + ".json");
+        if (std::filesystem::is_regular_file(extended_path(localized)) &&
+            overrides_file_matches(localized, resource_id, locale)) {
+            candidates.push_back(localized);
         }
         std::error_code error;
         for (const auto& entry :
              std::filesystem::directory_iterator(extended_path(root), error)) {
             if (error) {
-                return {};
+                return candidates;
             }
-            std::string text;
-            if (!entry.is_regular_file(error) || error ||
-                !read_text_file(entry.path(), text)) {
+            if (entry.path().filename().string() ==
+                localized.filename().string()) {
                 continue;
             }
-            JsonValue parsed;
-            if (!JsonParser(text).parse(parsed) ||
-                parsed.kind != JsonKind::object) {
+            std::error_code entry_error;
+            if (!entry.is_regular_file(entry_error) || entry_error) {
                 continue;
             }
-            const auto entries = parsed.object.find("overrides");
-            if (entries == parsed.object.end() ||
-                entries->second.kind != JsonKind::array) {
-                continue;
-            }
-            for (const JsonValue& item : entries->second.array) {
-                std::string entry_language;
-                if (item.kind == JsonKind::object &&
-                    parse_string_field(item, "language", entry_language) &&
-                    entry_language == locale) {
-                    return entry.path();
-                }
+            if (overrides_file_matches(entry.path(), resource_id, locale)) {
+                candidates.push_back(entry.path());
             }
         }
-        return {};
+        return candidates;
+    }
+
+    // 依次尝试候选覆盖文件：加载失败的文件不遮挡后续有效文件，全部失败时
+    // 保留官方译文回退。
+    void attach_personal_overrides(SubtitlePack& pack,
+                                   const std::string& resource_id,
+                                   const std::string& locale) const {
+        for (const auto& candidate :
+             local_overrides_candidates(resource_id, locale)) {
+            if (pack.attach_local_overrides(candidate, locale) ==
+                ResourceError::none) {
+                return;
+            }
+        }
     }
 };
 
