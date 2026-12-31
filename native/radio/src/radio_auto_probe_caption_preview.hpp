@@ -41,6 +41,9 @@ struct AutoProbeCaptionPreviewResolved {
     std::wstring source_text;
 };
 
+// Invoked after Impl resources and handles close on the cleanup thread.
+using AutoProbeCaptionPreviewCleanupObserver = void (*)(void* context);
+
 [[nodiscard]] AutoProbeCaptionPreviewResources
 default_auto_probe_caption_preview_resources(const std::filesystem::path& asi_path);
 
@@ -78,7 +81,10 @@ find_auto_probe_caption_preview_track(const std::filesystem::path& resource_json
 
 class AutoProbeCaptionPreview {
 public:
-    explicit AutoProbeCaptionPreview(AutoProbeCaptionPreviewResources resources = {});
+    explicit AutoProbeCaptionPreview(
+        AutoProbeCaptionPreviewResources resources = {},
+        AutoProbeCaptionPreviewCleanupObserver cleanup_observer = nullptr,
+        void* cleanup_context = nullptr);
     ~AutoProbeCaptionPreview();
     AutoProbeCaptionPreview(const AutoProbeCaptionPreview&) = delete;
     AutoProbeCaptionPreview& operator=(const AutoProbeCaptionPreview&) = delete;
@@ -88,12 +94,14 @@ public:
     [[nodiscard]] AutoProbeCaptionPreviewState state() const;
     [[nodiscard]] bool stop_requested() const;
     // Non-blocking: publishes the stop signal and wakes the pinned cleanup
-    // thread while leaving the wrapper's reference owned by this object.
+    // thread. Impl stays alive until ordinary destruction or reload handoff,
+    // and the cleanup thread remains its sole deleter.
     void request_stop();
     // Non-blocking reload handoff for a script fiber that will be deleted
     // without running this wrapper's destructor. After calling it, the
-    // wrapper must not be used again; the cleanup lifecycle releases the
-    // wrapper's reference exactly once, including when cleanup already ran.
+    // wrapper must not be used again. The callback only signals shutdown and
+    // ownership handoff; the background cleanup thread destroys Impl even if
+    // shutdown completed before this late handoff.
     void request_unload_cleanup();
     // Empty while the diagnostic overlay is running. Otherwise it holds the
     // ASCII reason code why the overlay is not showing a candidate caption.
@@ -102,6 +110,7 @@ public:
 private:
     struct Impl;
     Impl* impl_;
+    bool cleanup_unavailable_ = false;
 };
 
 }  // namespace leonidaradio::radio

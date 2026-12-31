@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -1731,26 +1732,58 @@ DWORD current_process_handle_count() {
     return GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE ? count : 0;
 }
 
+struct CleanupObservation {
+    std::atomic<int> calls{0};
+    std::atomic<DWORD> thread_id{0};
+};
+
+void observe_cleanup(void* raw) {
+    auto* observation = static_cast<CleanupObservation*>(raw);
+    if (observation == nullptr) {
+        return;
+    }
+    observation->thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+    observation->calls.fetch_add(1, std::memory_order_release);
+}
+
+bool wait_for_cleanup(const CleanupObservation& observation, std::uint32_t timeout_ms) {
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while (observation.calls.load(std::memory_order_acquire) == 0 &&
+           GetTickCount64() < deadline) {
+        Sleep(5);
+    }
+    return observation.calls.load(std::memory_order_acquire) == 1;
+}
+
 void test_caption_preview_normal_concurrent_stop_and_destruction_leave_no_handles() {
     const DWORD baseline = current_process_handle_count();
+    const DWORD caller_thread = GetCurrentThreadId();
+    bool all_destroyed_on_background_thread = true;
     expect(baseline != 0, "the normal caption preview lifecycle handle count is observable");
 
     for (int iteration = 0; iteration < 16; ++iteration) {
-        AutoProbeCaptionPreview preview;
-        std::vector<std::thread> stoppers;
-        for (int worker = 0; worker < 4; ++worker) {
-            stoppers.emplace_back([&preview]() {
-                for (int repeat = 0; repeat < 32; ++repeat) {
-                    preview.request_stop();
-                }
-            });
+        CleanupObservation observation;
+        {
+            AutoProbeCaptionPreview preview({}, &observe_cleanup, &observation);
+            std::vector<std::thread> stoppers;
+            for (int worker = 0; worker < 4; ++worker) {
+                stoppers.emplace_back([&preview]() {
+                    for (int repeat = 0; repeat < 32; ++repeat) {
+                        preview.request_stop();
+                    }
+                });
+            }
+            for (std::thread& stopper : stoppers) {
+                stopper.join();
+            }
+            (void)preview.stop_requested();
+            (void)preview.state();
+            (void)preview.hud_status();
         }
-        for (std::thread& stopper : stoppers) {
-            stopper.join();
+        if (!wait_for_cleanup(observation, 2000) ||
+            observation.thread_id.load(std::memory_order_acquire) == caller_thread) {
+            all_destroyed_on_background_thread = false;
         }
-        (void)preview.stop_requested();
-        (void)preview.state();
-        (void)preview.hud_status();
     }
 
     const ULONGLONG deadline = GetTickCount64() + 5000;
@@ -1761,6 +1794,53 @@ void test_caption_preview_normal_concurrent_stop_and_destruction_leave_no_handle
     }
     expect(after != 0 && after <= baseline,
            "ordinary concurrent request_stop and destructor close the stop-event handle");
+    expect(all_destroyed_on_background_thread,
+           "ordinary destruction always releases Impl on the cleanup background thread");
+}
+
+void test_caption_preview_unload_cleanup_is_background_owned() {
+    const DWORD caller_thread = GetCurrentThreadId();
+
+    {
+        CleanupObservation observation;
+        alignas(AutoProbeCaptionPreview)
+            unsigned char storage[sizeof(AutoProbeCaptionPreview)];
+        auto* preview = new (storage) AutoProbeCaptionPreview(
+            {}, &observe_cleanup, &observation);
+        preview->request_unload_cleanup();
+        const bool observed = wait_for_cleanup(observation, 2000);
+        expect(observed &&
+                   observation.thread_id.load(std::memory_order_acquire) != caller_thread,
+               "unload handoff destroys Impl on the background thread");
+    }
+
+    {
+        CleanupObservation observation;
+        alignas(AutoProbeCaptionPreview)
+            unsigned char storage[sizeof(AutoProbeCaptionPreview)];
+        auto* preview = new (storage) AutoProbeCaptionPreview(
+            {}, &observe_cleanup, &observation);
+        preview->request_stop();
+
+        bool cleanup_published = false;
+        const ULONGLONG deadline = GetTickCount64() + 2000;
+        while (GetTickCount64() < deadline) {
+            if (preview->state().status.find("探针停止") != std::string::npos) {
+                cleanup_published = true;
+                break;
+            }
+            Sleep(5);
+        }
+        expect(cleanup_published,
+               "request_stop lets the cleanup worker publish its completed state");
+        Sleep(100);
+
+        preview->request_unload_cleanup();
+        const bool observed = wait_for_cleanup(observation, 2000);
+        expect(observed &&
+                   observation.thread_id.load(std::memory_order_acquire) != caller_thread,
+               "late unload after completed cleanup still destroys Impl on the background thread");
+    }
 }
 
 }  // namespace
@@ -1793,6 +1873,7 @@ int main() {
     test_active_query_missing_exports_and_watch_callback_provenance();
     test_display_state_tracks_song_and_clears_on_off_stale_wrong_entity_and_zero_slot();
     test_caption_preview_normal_concurrent_stop_and_destruction_leave_no_handles();
+    test_caption_preview_unload_cleanup_is_background_owned();
     if (failures != 0) {
         std::cerr << failures << " radio auto probe assertion(s) failed\n";
         return 1;

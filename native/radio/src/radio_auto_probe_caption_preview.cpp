@@ -402,8 +402,13 @@ std::optional<AutoProbeCaptionPreviewCatalogTrack> find_auto_probe_caption_previ
 }
 
 struct AutoProbeCaptionPreview::Impl {
-    explicit Impl(AutoProbeCaptionPreviewResources initial_resources)
-        : resources(std::move(initial_resources)) {}
+    explicit Impl(
+        AutoProbeCaptionPreviewResources initial_resources,
+        AutoProbeCaptionPreviewCleanupObserver initial_cleanup_observer,
+        void* initial_cleanup_context)
+        : cleanup_observer(initial_cleanup_observer),
+          cleanup_context(initial_cleanup_context),
+          resources(std::move(initial_resources)) {}
 
     ~Impl() noexcept {
         if (overlay != nullptr) {
@@ -416,19 +421,25 @@ struct AutoProbeCaptionPreview::Impl {
             CloseHandle(stop_event);
             stop_event = nullptr;
         }
+        if (owner_handoff_event != nullptr) {
+            CloseHandle(owner_handoff_event);
+            owner_handoff_event = nullptr;
+        }
+        if (cleanup_observer != nullptr) {
+            cleanup_observer(cleanup_context);
+        }
     }
 
-    std::atomic<std::uint32_t> references{1};
-    std::atomic<bool> owner_reference_claimed{false};
-    std::atomic<bool> owner_abandoned{false};
-    std::atomic<bool> cleanup_finished{false};
     mutable std::mutex mutex;
     AutoProbeCaptionPreviewState state;
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> shutting_down{false};
     std::atomic<bool> cleanup_thread_started{false};
     HANDLE stop_event = nullptr;
+    HANDLE owner_handoff_event = nullptr;
     HMODULE cleanup_module = nullptr;
+    AutoProbeCaptionPreviewCleanupObserver cleanup_observer = nullptr;
+    void* cleanup_context = nullptr;
     std::unique_ptr<HudOverlay> overlay;
     AutoProbeCaptionPreviewResources resources;
     std::optional<SubtitlePack> pack;
@@ -440,25 +451,15 @@ struct AutoProbeCaptionPreview::Impl {
     std::string hud_status;
     std::string overlay_start_failure;
 
-    void retain() noexcept {
-        references.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void release() noexcept {
-        if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            delete this;
-        }
-    }
-
-    void release_owner_reference() noexcept {
-        if (!owner_reference_claimed.exchange(true, std::memory_order_acq_rel)) {
-            release();
-        }
-    }
-
     bool start_cleanup_thread() noexcept {
         stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (stop_event == nullptr) {
+            return false;
+        }
+        owner_handoff_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (owner_handoff_event == nullptr) {
+            CloseHandle(stop_event);
+            stop_event = nullptr;
             return false;
         }
         HMODULE module = nullptr;
@@ -469,18 +470,20 @@ struct AutoProbeCaptionPreview::Impl {
             module == nullptr) {
             CloseHandle(stop_event);
             stop_event = nullptr;
+            CloseHandle(owner_handoff_event);
+            owner_handoff_event = nullptr;
             return false;
         }
         cleanup_module = module;
-        retain();
         const HANDLE thread =
             CreateThread(nullptr, 0, &Impl::thread_entry, this, 0, nullptr);
         if (thread == nullptr) {
             cleanup_module = nullptr;
             FreeLibrary(module);
-            release();
             CloseHandle(stop_event);
             stop_event = nullptr;
+            CloseHandle(owner_handoff_event);
+            owner_handoff_event = nullptr;
             return false;
         }
         CloseHandle(thread);
@@ -496,11 +499,24 @@ struct AutoProbeCaptionPreview::Impl {
         }
     }
 
-    void abandon_owner_reference() noexcept {
-        owner_abandoned.store(true, std::memory_order_seq_cst);
-        signal_cleanup();
-        if (cleanup_finished.load(std::memory_order_seq_cst)) {
-            release_owner_reference();
+    void signal_owner_handoff() noexcept {
+        const HANDLE event = owner_handoff_event;
+        if (event != nullptr) {
+            SetEvent(event);
+        }
+    }
+
+    void signal_unload_cleanup() noexcept {
+        stop_requested.store(true, std::memory_order_release);
+        const HANDLE stop = stop_event;
+        const HANDLE handoff = owner_handoff_event;
+        if (stop != nullptr) {
+            SetEvent(stop);
+        }
+        if (handoff != nullptr) {
+            // This is the final object access. The cleanup thread is the sole
+            // owner allowed to delete Impl after observing this handoff.
+            SetEvent(handoff);
         }
     }
 
@@ -546,15 +562,15 @@ struct AutoProbeCaptionPreview::Impl {
         }
         const HMODULE module = self->cleanup_module;
         const HANDLE event = self->stop_event;
+        const HANDLE handoff = self->owner_handoff_event;
         if (event != nullptr) {
             (void)WaitForSingleObject(event, INFINITE);
         }
         self->shutdown_once();
-        self->cleanup_finished.store(true, std::memory_order_seq_cst);
-        if (self->owner_abandoned.load(std::memory_order_seq_cst)) {
-            self->release_owner_reference();
+        if (handoff != nullptr) {
+            (void)WaitForSingleObject(handoff, INFINITE);
         }
-        self->release();
+        delete self;
         if (module != nullptr) {
             FreeLibraryAndExitThread(module, 0);
         }
@@ -718,10 +734,16 @@ AutoProbeCaptionPreviewResolved resolve_auto_probe_caption_preview(
     return resolve_auto_probe_caption_preview(current, resources, pack, catalog);
 }
 
-AutoProbeCaptionPreview::AutoProbeCaptionPreview(AutoProbeCaptionPreviewResources resources)
-    : impl_(new Impl(std::move(resources))) {
+AutoProbeCaptionPreview::AutoProbeCaptionPreview(
+    AutoProbeCaptionPreviewResources resources,
+    AutoProbeCaptionPreviewCleanupObserver cleanup_observer,
+    void* cleanup_context)
+    : impl_(new Impl(
+          std::move(resources), cleanup_observer, cleanup_context)) {
     if (!impl_->start_cleanup_thread()) {
-        impl_->cleanup_finished.store(true, std::memory_order_seq_cst);
+        delete impl_;
+        impl_ = nullptr;
+        cleanup_unavailable_ = true;
     }
 }
 
@@ -732,10 +754,9 @@ AutoProbeCaptionPreview::~AutoProbeCaptionPreview() {
     impl_->signal_cleanup();
     Impl* doomed = impl_;
     impl_ = nullptr;
-    // The pinned cleanup thread holds its own reference. Releasing the
-    // wrapper's reference here covers normal destruction after either an
-    // immediate stop or a completed cleanup-thread shutdown.
-    doomed->release_owner_reference();
+    // The cleanup thread is the sole deleter. The handoff event is the final
+    // Impl access and records that the wrapper will never touch it again.
+    doomed->signal_owner_handoff();
 }
 
 void AutoProbeCaptionPreview::set_state(const AutoProbeCaptionPreviewState& state) {
@@ -788,13 +809,16 @@ void AutoProbeCaptionPreview::request_unload_cleanup() {
     }
     Impl* abandoned = impl_;
     impl_ = nullptr;
-    // ViceHook reload terminates the script fiber without running the
-    // wrapper destructor. Hand the wrapper-owned reference to the pinned
-    // cleanup thread instead of leaving it unreachable.
-    abandoned->abandon_owner_reference();
+    // ViceHook reload terminates the script fiber without running this
+    // destructor. Transfer ownership to the pinned cleanup thread without
+    // deleting or touching Impl after the final SetEvent.
+    abandoned->signal_unload_cleanup();
 }
 
 std::string AutoProbeCaptionPreview::hud_status() const {
+    if (cleanup_unavailable_) {
+        return "hud_cleanup_unavailable";
+    }
     if (impl_ == nullptr) {
         return {};
     }
