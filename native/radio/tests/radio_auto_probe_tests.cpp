@@ -1,4 +1,5 @@
 #include "leonidaradio/radio/radio_auto_probe.hpp"
+#include "radio_auto_probe_caption_preview.hpp"
 
 #include <atomic>
 #include <bit>
@@ -256,6 +257,44 @@ void start_active(FakeHost& fake, RadioAutoProbe& probe, std::uint64_t now_ms = 
     fake.now_ms = now_ms;
     mark_ready(fake);
     probe.tick();
+}
+
+struct DisplayCapture {
+    int calls = 0;
+    AutoProbeCaptionPreviewState last;
+};
+
+void capture_display_state(const void* state, void* context) {
+    auto* capture = static_cast<DisplayCapture*>(context);
+    if (state == nullptr || capture == nullptr) {
+        return;
+    }
+    ++capture->calls;
+    capture->last = *static_cast<const AutoProbeCaptionPreviewState*>(state);
+}
+
+std::uint32_t float_bits(float value) {
+    return std::bit_cast<std::uint32_t>(value);
+}
+
+void apply_bound_entity_chain(FakeHost& fake, RadioAutoProbe& probe, std::uint64_t now_ms,
+                              std::uint64_t radio_on_result = 1) {
+    constexpr std::uint64_t kPedA = 0xCD1D4C0A6B0982A5ull;
+    constexpr std::uint64_t kPedB = 0x200036B35A368ull;
+    constexpr std::uint64_t kVehicleA = 0xCD1D4C0A6B0982A5ull;
+    constexpr std::uint64_t kVehicleB = 0x2006B6B35A36Bull;
+    set_player_ped_result(fake, kPedA, kPedB);
+    const std::uint64_t vehicle_args[3] = {kPedA, kPedB, 0};
+    const std::uint64_t vehicle_ret[2] = {kVehicleA, kVehicleB};
+    const std::uint64_t radio_args[3] = {kVehicleA, kVehicleB, 0};
+    const std::uint64_t radio_ret[1] = {radio_on_result};
+    fake.callbacks[kAutoProbeCandidates.size()](kAutoProbeNativeVehiclePedIsUsing,
+                                                vehicle_args, 3, vehicle_ret);
+    fake.callbacks[11](candidate(11).id, radio_args, 3, radio_ret);
+    fake.now_ms = now_ms;
+    fake.in_tick = true;
+    probe.tick();
+    fake.in_tick = false;
 }
 
 bool has_line(const FakeHost& fake, const char* needle) {
@@ -1568,6 +1607,125 @@ void test_active_query_missing_exports_and_watch_callback_provenance() {
            "watch and active probe lines distinguish provenance");
 }
 
+void test_display_state_tracks_song_and_clears_on_off_stale_wrong_entity_and_zero_slot() {
+    auto describe = [](const DisplayCapture& capture) {
+        return "calls=" + std::to_string(capture.calls) +
+               " active=" + std::to_string(capture.last.active) +
+               " show=" + std::to_string(capture.last.show_caption) +
+               " hash=" + std::to_string(capture.last.track_hash) +
+               " elapsed=" + std::to_string(capture.last.candidate_elapsed_seconds) +
+               " status=" + capture.last.status;
+    };
+    {
+        FakeHost fake;
+        AutoProbeCounters counters;
+        DisplayCapture capture;
+        AutoProbeConfig config = roomy_config();
+        config.status_interval_ms = 1000;
+        config.display_state = &capture_display_state;
+        config.display_context = &capture;
+        RadioAutoProbe probe(host_api(fake), config, counters);
+        start_active(fake, probe);
+        set_native_call_results(fake, 220012015u, 0x697187F7u,
+                                float_bits(53.179840f), float_bits(191.488998f));
+        apply_bound_entity_chain(fake, probe, 3000);
+
+        expect(capture.last.show_caption && capture.last.active &&
+                   capture.last.track_hash == 0x697187F7u &&
+                   capture.last.station_hash == 220012015u &&
+                   std::abs(capture.last.candidate_elapsed_seconds - 138.309158) < 0.01,
+               ("connected entity and active query publish the full 32-bit song hash and candidate elapsed time: " +
+                describe(capture)).c_str());
+
+        const std::uint64_t radio_args[3] = {0xCD1D4C0A6B0982A5ull, 0x2006B6B35A36Bull, 0};
+        const std::uint64_t radio_off_ret[1] = {0};
+        fake.callbacks[11](candidate(11).id, radio_args, 3, radio_off_ret);
+        fake.now_ms = 4000;
+        fake.in_tick = true;
+        probe.tick();
+        fake.in_tick = false;
+        expect(!capture.last.show_caption &&
+                   capture.last.status.find("ret=0") != std::string::npos,
+               "radio_on ret=0 clears the caption with an explicit reason");
+
+        const std::uint64_t radio_on_ret[1] = {1};
+        fake.callbacks[11](candidate(11).id, radio_args, 3, radio_on_ret);
+        fake.now_ms = 5000;
+        fake.in_tick = true;
+        probe.tick();
+        fake.in_tick = false;
+        expect(capture.last.show_caption, "radio_on ret=1 restores the diagnostic caption");
+
+        fake.now_ms = 10001;
+        fake.in_tick = true;
+        probe.tick();
+        fake.in_tick = false;
+        expect(!capture.last.show_caption &&
+                   capture.last.status.find("新鲜度") != std::string::npos,
+               "expired vehicle and radio entity samples clear the caption");
+    }
+    {
+        FakeHost fake;
+        AutoProbeCounters counters;
+        DisplayCapture capture;
+        AutoProbeConfig config = roomy_config();
+        config.status_interval_ms = 1000;
+        config.display_state = &capture_display_state;
+        config.display_context = &capture;
+        RadioAutoProbe probe(host_api(fake), config, counters);
+        start_active(fake, probe);
+        set_native_call_results(fake, 220012015u, 0x697187F7u,
+                                float_bits(53.179840f), float_bits(191.488998f));
+        apply_bound_entity_chain(fake, probe, 3000);
+        expect(capture.last.show_caption,
+               "the wrong-entity baseline displays a candidate caption");
+
+        constexpr std::uint64_t kPedA = 0xCD1D4C0A6B0982A5ull;
+        constexpr std::uint64_t kPedB = 0x200036B35A368ull;
+        const std::uint64_t wrong_vehicle_args[3] = {kPedA, kPedB, 0};
+        const std::uint64_t wrong_vehicle_ret[2] = {0xCD1D4C0A6B0982A5ull, 0xDEADBEEFull};
+        fake.callbacks[kAutoProbeCandidates.size()](kAutoProbeNativeVehiclePedIsUsing,
+                                                    wrong_vehicle_args, 3, wrong_vehicle_ret);
+        fake.now_ms = 4000;
+        fake.in_tick = true;
+        probe.tick();
+        fake.in_tick = false;
+        expect(!capture.last.show_caption &&
+                   capture.last.status.find("实体") != std::string::npos,
+               "mismatched entity cells clear the caption");
+
+        apply_bound_entity_chain(fake, probe, 5000);
+        expect(capture.last.show_caption, "restored entity chain allows caption again");
+        set_native_call_results(fake, 220012015u, 0, 0, 0);
+        fake.now_ms = 6000;
+        fake.in_tick = true;
+        probe.tick();
+        fake.in_tick = false;
+        expect(!capture.last.show_caption && capture.last.track_hash == 0 &&
+                   capture.last.status.find("hash0") != std::string::npos,
+               "hash0 clears the caption without keeping the previous song");
+    }
+    {
+        FakeHost fake;
+        AutoProbeCounters counters;
+        DisplayCapture capture;
+        AutoProbeConfig config = roomy_config();
+        config.status_interval_ms = 1000;
+        config.display_state = &capture_display_state;
+        config.display_context = &capture;
+        RadioAutoProbe probe(host_api(fake), config, counters);
+        start_active(fake, probe);
+        set_native_call_results(fake, 220012015u, 0x697187F7u,
+                                float_bits(53.179840f), float_bits(191.488998f));
+        apply_bound_entity_chain(fake, probe, 3000);
+        probe.stop();
+        expect(!capture.last.active && !capture.last.show_caption &&
+                   capture.last.status.find("停止") != std::string::npos,
+               "stopping the probe clears the caption");
+    }
+    expect(true, "caption preview display state regression block completed");
+}
+
 }  // namespace
 
 int main() {
@@ -1596,6 +1754,7 @@ int main() {
     test_station_change_reads_next_hash_and_off_still_retains_station();
     test_ready_budget_and_stop_respect_active_native_call_gating();
     test_active_query_missing_exports_and_watch_callback_provenance();
+    test_display_state_tracks_song_and_clears_on_off_stale_wrong_entity_and_zero_slot();
     if (failures != 0) {
         std::cerr << failures << " radio auto probe assertion(s) failed\n";
         return 1;

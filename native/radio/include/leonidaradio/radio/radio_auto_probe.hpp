@@ -110,6 +110,8 @@ struct AutoProbeConfig {
     std::uint32_t status_interval_ms = kAutoProbeStatusIntervalMs;
     std::size_t session_max_lines = kAutoProbeSessionLines;
     std::size_t session_max_bytes = kAutoProbeSessionMaxBytes;
+    void (*display_state)(const void* state, void* context) = nullptr;
+    void* display_context = nullptr;
 };
 
 struct AutoProbeCounters {
@@ -231,6 +233,7 @@ private:
     void emit_active_query(std::uint64_t now);
     void query_player_ped(std::uint64_t now);
     void emit_entity_compare(std::uint64_t now);
+    void publish_display_state();
     void discard_pending();
     void finish(std::uint32_t reason_code, std::uint64_t now);
 
@@ -247,6 +250,16 @@ private:
     std::uint32_t last_known_ = 0;
     std::uint32_t finish_reason_code_ = 0;
     bool event_budget_exhausted_ = false;
+    std::uint64_t display_revision_ = 0;
+    const char* last_active_query_status_ = nullptr;
+    bool last_track_available_ = false;
+    bool last_play_time_available_ = false;
+    bool last_duration_available_ = false;
+    std::uint32_t last_track_hash_ = 0;
+    float last_play_time_ = 0.0f;
+    float last_duration_ = 0.0f;
+    std::uint64_t last_radio_on_result_ = 1;
+    bool last_radio_on_seen_ = false;
     AutoProbePlayerPedSample player_ped_sample_;
     AutoProbeVehicleWatchSample vehicle_sample_;
     AutoProbeRadioTargetSample radio_sample_;

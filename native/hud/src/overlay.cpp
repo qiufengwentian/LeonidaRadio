@@ -81,6 +81,7 @@ bool same_scene(const HudScene& left, const HudScene& right) noexcept {
             first.design_font_size != second.design_font_size ||
             first.design_center_x != second.design_center_x ||
             first.design_baseline_y != second.design_baseline_y ||
+            first.design_horizontal_alignment != second.design_horizontal_alignment ||
             first.color != second.color ||
             first.opacity != second.opacity) {
             return false;
@@ -177,6 +178,8 @@ bool valid_start_scene(const HudScene& scene) noexcept {
         if (!std::isfinite(line.design_font_size) || line.design_font_size <= 0.0 ||
             !std::isfinite(line.design_center_x) ||
             !std::isfinite(line.design_baseline_y) ||
+            (line.design_horizontal_alignment != HudLineSpec::HorizontalAlignment::center &&
+             line.design_horizontal_alignment != HudLineSpec::HorizontalAlignment::right) ||
             !std::isfinite(line.opacity) || line.opacity < 0.0 || line.opacity > 1.0) {
             return false;
         }
