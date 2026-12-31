@@ -41,7 +41,8 @@ struct AutoProbeCaptionPreviewResolved {
     std::wstring source_text;
 };
 
-// Invoked after Impl resources and handles close on the cleanup thread.
+// Invoked inside the Impl destructor body, before its members are destroyed: on the cleanup
+// thread when one started, else on the constructing thread when it could not start; the context must remain valid for that later callback.
 using AutoProbeCaptionPreviewCleanupObserver = void (*)(void* context);
 
 [[nodiscard]] AutoProbeCaptionPreviewResources
