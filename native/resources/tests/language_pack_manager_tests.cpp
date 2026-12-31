@@ -1190,6 +1190,118 @@ void test_concurrent_retry_and_crash_temp_state_never_become_selection() {
            "recovered commit persists the requested selection");
 }
 
+// 个人覆盖文件按 resource_id + locale 联合选择：同一目录同一 locale 下其它
+// 资源的文件、条目损坏的文件与非法 JSON 文件都不得遮挡本资源的有效文件。
+void test_local_overrides_select_file_by_resource_and_locale() {
+    const std::filesystem::path companion = test_output() / "local-overrides-companion";
+    const std::filesystem::path pack = test_output() / "local-overrides-pack";
+    remove_fixture_tree(companion);
+    remove_fixture_tree(pack);
+    prepare_external_directory(pack);
+
+    const std::filesystem::path overrides = companion / "overrides";
+    // 语言名文件绑定的是另一个资源：只按 locale 查表会命中这份文件。
+    write_file(overrides / "es-419.json",
+        "{\"schema_version\":1,\"resource_id\":\"music\",\"overrides\":["
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_music_01\","
+        "\"cue_id\":\"demo_music_01_c001\",\"source_rev\":1,"
+        "\"translated_text\":\"Personal music override.\"}]}");
+    // 同 locale 的另一个资源文件，条目内容与语言名文件一致。
+    write_file(overrides / "00-music.json",
+        "{\"schema_version\":1,\"resource_id\":\"music\",\"overrides\":["
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_music_01\","
+        "\"cue_id\":\"demo_music_01_c001\",\"source_rev\":1,"
+        "\"translated_text\":\"Personal music override.\"}]}");
+    // 同一资源但条目缺必填字段：不得遮挡后续有效文件。
+    write_file(overrides / "broken-radio.json",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":["
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1}]}");
+    // 非法 JSON：不得遮挡后续有效文件。
+    write_file(overrides / "broken.json", "{\"schema_version\":1,\"resource_id\":");
+    write_file(overrides / "99-radio.json",
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":["
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":1,"
+        "\"translated_text\":\"Personal radio override.\"},"
+        "{\"language\":\"es-419\",\"audio_id\":\"fictional_demo_radio_01\","
+        "\"cue_id\":\"demo_radio_01_c001\",\"source_rev\":5,"
+        "\"translated_text\":\"Stale revision override.\"}]}");
+
+    const std::string radio_file_before = read_file(overrides / "99-radio.json");
+    const std::string music_file_before = read_file(overrides / "00-music.json");
+    const std::string locale_file_before = read_file(overrides / "es-419.json");
+    const std::string broken_file_before = read_file(overrides / "broken.json");
+    const std::string broken_radio_before = read_file(overrides / "broken-radio.json");
+    const std::string pack_sqlite_before = read_file(pack / "radio.sqlite");
+    const std::string pack_manifest_before = read_file(pack / "pack.json");
+
+    LanguagePackManager manager(companion, valid_expected());
+    expect(manager.associate_directory(pack) == ManagerError::none,
+           "language pack with personal overrides is associated");
+    expect(manager.select_pack(pack) == ManagerError::none,
+           "language pack with personal overrides is selected");
+
+    QueryResult radio;
+    expect(manager.query_at_time("radio", "fictional_demo_radio_01", 1.0, radio) ==
+               ManagerError::none,
+           "selected radio time query succeeds");
+    expect(radio.ok() && radio.cue->translated_text == "Personal radio override.",
+           "selected radio query uses the radio personal override file");
+    expect(radio.ok() &&
+               radio.cue->source_text == "You're listening to the night shift." &&
+               radio.cue->source_rev == 1 && radio.cue->cue_id == "demo_radio_01_c001",
+           "radio personal override keeps official source, identity and revision");
+
+    QueryResult radio_by_cue;
+    expect(manager.query_by_cue_id("radio", "fictional_demo_radio_01",
+                                   "demo_radio_01_c001", radio_by_cue) ==
+               ManagerError::none &&
+               radio_by_cue.ok() &&
+               radio_by_cue.cue->translated_text == "Personal radio override.",
+           "selected radio cue_id query uses the radio personal override file");
+
+    QueryResult radio_by_locale;
+    expect(manager.query_at_time_by_locale("es-419", "radio",
+                                           "fictional_demo_radio_01", 1.0,
+                                           radio_by_locale) == ManagerError::none &&
+               radio_by_locale.ok() &&
+               radio_by_locale.cue->translated_text == "Personal radio override.",
+           "explicit locale query uses the radio personal override file");
+
+    QueryResult radio_by_path;
+    expect(manager.query_by_cue_id_by_path(pack, "radio", "fictional_demo_radio_01",
+                                           "demo_radio_01_c001", radio_by_path) ==
+               ManagerError::none &&
+               radio_by_path.ok() &&
+               radio_by_path.cue->translated_text == "Personal radio override.",
+           "explicit path query uses the radio personal override file");
+
+    QueryResult music;
+    expect(manager.query_at_time("music", "fictional_demo_music_01", 1.0, music) ==
+               ManagerError::none && music.ok() &&
+               music.cue->translated_text == "Personal music override.",
+           "music query uses the music personal override file");
+
+    QueryResult official_fallback;
+    expect(manager.query_by_cue_id("radio", "fictional_demo_radio_01",
+                                   "demo_radio_01_c002", official_fallback) ==
+               ManagerError::none && official_fallback.ok() &&
+               official_fallback.cue->translated_text ==
+                   "Llámanos cuando vuelvan a abrir el puente.",
+           "official translation is kept when no personal override applies");
+
+    expect(read_file(overrides / "99-radio.json") == radio_file_before &&
+               read_file(overrides / "00-music.json") == music_file_before &&
+               read_file(overrides / "es-419.json") == locale_file_before &&
+               read_file(overrides / "broken.json") == broken_file_before &&
+               read_file(overrides / "broken-radio.json") == broken_radio_before,
+           "personal override files stay byte-for-byte unchanged");
+    expect(read_file(pack / "radio.sqlite") == pack_sqlite_before &&
+               read_file(pack / "pack.json") == pack_manifest_before,
+           "external language pack stays byte-for-byte read-only");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1224,6 +1336,7 @@ int main(int argc, char** argv) {
 #endif
     test_multiple_instances_merge_state_and_concurrent_selection();
     test_concurrent_retry_and_crash_temp_state_never_become_selection();
+    test_local_overrides_select_file_by_resource_and_locale();
     if (failures != 0) {
         std::cerr << failures << " language pack manager assertion(s) failed\n";
         return EXIT_FAILURE;

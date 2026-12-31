@@ -4,13 +4,20 @@
 #include "leonidaradio/resources/language_pack_manager.hpp"
 #include "leonidaradio/settings/resource_service_port.hpp"
 #include "leonidaradio/settings/settings.hpp"
+#include "leonidaradio/timeline/timeline_runtime.hpp"
+
+#include "support/local_release_server.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <bcrypt.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,8 +26,12 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include "leonidaradio/hud/overlay.hpp"
+#include <miniz.h>
 
 namespace {
 
@@ -31,7 +42,10 @@ using leonidaradio::resources::QueryResult;
 using leonidaradio::runtime::HudPresentationCoordinator;
 using leonidaradio::runtime::LanguageResourceService;
 using leonidaradio::runtime::LanguageResourceServiceOptions;
+using leonidaradio::runtime::ReleaseSourceOptions;
 using leonidaradio::runtime::supported_v142_expected_identities;
+using leonidaradio::test_support::LocalReleaseServer;
+using leonidaradio::test_support::ReleaseBody;
 
 int failures = 0;
 
@@ -101,7 +115,8 @@ void require_desktop_environment() {
     }
 }
 
-void activate_window(HWND window) noexcept {
+void activate_window(
+    HWND window, std::uint32_t wait_ms = 1200) noexcept {
     const HWND foreground = GetForegroundWindow();
     const DWORD foreground_thread = foreground != nullptr
         ? GetWindowThreadProcessId(foreground, nullptr) : 0;
@@ -110,23 +125,18 @@ void activate_window(HWND window) noexcept {
     if (foreground_thread != 0 && foreground_thread != current_thread) {
         attached = AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
     }
+    (void)AllowSetForegroundWindow(ASFW_ANY);
     ShowWindow(window, SW_SHOWNORMAL);
     SetWindowPos(
         window, HWND_TOPMOST, 100, 100, 800, 600, SWP_SHOWWINDOW);
-    BringWindowToTop(window);
-    INPUT keyboard[4]{};
-    for (int index = 0; index < 4; ++index) {
-        keyboard[index].type = INPUT_KEYBOARD;
-        keyboard[index].ki.wVk = VK_MENU;
-        keyboard[index].ki.dwFlags = index == 0 ? 0 : KEYEVENTF_KEYUP;
-    }
-    keyboard[0].ki.dwFlags = 0;
-    keyboard[1].ki.dwFlags = 0;
-    keyboard[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    keyboard[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    (void)SendInput(4, keyboard, sizeof(INPUT));
     (void)SetForegroundWindow(window);
+    BringWindowToTop(window);
     (void)SetFocus(window);
+    const ULONGLONG deadline = GetTickCount64() + wait_ms;
+    while (GetForegroundWindow() != window &&
+           GetTickCount64() < deadline) {
+        Sleep(5);
+    }
     if (attached) {
         (void)AttachThreadInput(current_thread, foreground_thread, FALSE);
     }
@@ -144,6 +154,25 @@ bool wait_until(std::uint32_t timeout_ms, Predicate&& predicate) {
         }
         Sleep(5);
     }
+}
+
+template <typename Predicate>
+bool wait_until_in_foreground(
+    std::uint32_t timeout_ms,
+    HWND host_window,
+    Predicate&& predicate) {
+    ULONGLONG last_activation_attempt = 0;
+    return wait_until(timeout_ms, [&]() {
+        if (host_window != nullptr &&
+            GetForegroundWindow() != host_window) {
+            const ULONGLONG now = GetTickCount64();
+            if (now - last_activation_attempt >= 100) {
+                last_activation_attempt = now;
+                activate_window(host_window, 0);
+            }
+        }
+        return predicate();
+    });
 }
 
 struct CoordinatorSession {
@@ -182,7 +211,7 @@ struct CoordinatorSession {
                   initial, options, overlay, 5000) ==
               leonidaradio::hud::OverlayError::none);
         CHECK(overlay != nullptr);
-        CHECK(wait_until(5000, [&]() {
+        CHECK(wait_until_in_foreground(5000, window, [&]() {
             return overlay->diagnostics().running && overlay->diagnostics().visible;
         }));
     }
@@ -340,11 +369,12 @@ const ResourcePackSnapshot* find_selected_pack(
 std::unique_ptr<HudPresentationCoordinator> start_production_coordinator(
     RealProductionNode& node,
     const std::shared_ptr<leonidaradio::hud::HudOverlay>& overlay,
-    LogCapture* logs) {
+    LogCapture* logs,
+    const ReleaseSourceOptions& release_source = {}) {
     auto coordinator = std::make_unique<HudPresentationCoordinator>();
     const bool started = coordinator->start_with_production_resources(
         node.module, overlay,
-        logs != nullptr ? &capture_log : nullptr, logs);
+        logs != nullptr ? &capture_log : nullptr, logs, release_source);
     CHECK(started);
     if (!started) {
         return nullptr;
@@ -374,11 +404,346 @@ std::unique_ptr<HudPresentationCoordinator> start_production_coordinator(
     return coordinator;
 }
 
+void write_i52_override_entries(const fs::path& file,
+                                const std::vector<std::string>& entries) {
+    std::string json =
+        "{\"schema_version\":1,\"resource_id\":\"radio\",\"overrides\":[";
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        if (index > 0) {
+            json += ",";
+        }
+        json += entries[index];
+    }
+    write_file(file, json + "]}");
+}
+
+struct I52TimelineHarness {
+    std::unique_ptr<leonidaradio::timeline::TimelineRuntime> runtime;
+    leonidaradio::hud::HudScene template_scene;
+    HudPresentationCoordinator* coordinator = nullptr;
+    HWND host_window = nullptr;
+
+    ~I52TimelineHarness() noexcept {
+        stop();
+    }
+
+    void stop() noexcept {
+        if (runtime != nullptr) {
+            runtime->request_stop();
+            (void)runtime->wait_until_stopped(5000);
+            runtime.reset();
+        }
+    }
+
+    void start(HudPresentationCoordinator& owner,
+               HWND host,
+               const fs::path& font,
+               const leonidaradio::resources::ExpectedIdentity& expected) {
+        coordinator = &owner;
+        host_window = host;
+        template_scene = leonidaradio::hud::HudScene::first_screen(font);
+        template_scene.lines.clear();
+        auto query = owner.timeline_query_port();
+        auto scenes = owner.timeline_port();
+        CHECK(static_cast<bool>(query.query_at_seconds_for_policy));
+        CHECK(static_cast<bool>(scenes.publish_cue));
+        CHECK(static_cast<bool>(query.bind_display_policy));
+        playback_revision = expected.audio_revision;
+        CHECK(leonidaradio::timeline::TimelineRuntime::start(
+                  expected, std::move(query), std::move(scenes),
+                  template_scene, runtime) ==
+              leonidaradio::timeline::TimelineStartError::none);
+        CHECK(runtime != nullptr);
+    }
+
+    void play(const std::string& audio_id, std::int64_t position_ms) {
+        if (host_window != nullptr) {
+            activate_window(host_window);
+        }
+        runtime->submit_playback(
+            leonidaradio::timeline::PlaybackSnapshot{
+                .audio_id = audio_id,
+                .audio_revision = playback_revision,
+                .position_ms = position_ms,
+                .playing = true});
+        CHECK(runtime->wait_until_settled(5000));
+    }
+
+    bool wait_for_text(const std::wstring& expected, std::uint32_t timeout_ms) {
+        return wait_until_in_foreground(timeout_ms, host_window, [&]() {
+            const auto status = runtime->status();
+            const auto scene = coordinator->current_scene();
+            return status.showing() && scene.visible &&
+                   scene.lines.size() == 1 &&
+                   scene.lines[0].text == expected;
+        });
+    }
+
+    std::wstring last_text() const {
+        const auto scene = coordinator->current_scene();
+        if (scene.lines.size() != 1) {
+            return {};
+        }
+        return scene.lines[0].text;
+    }
+
+private:
+    std::string playback_revision;
+};
+
+void write_i52_settings(const fs::path& config, const std::string& global_locale) {
+    write_file(config,
+        "{\"schema_version\":1,\"ui_language\":\"zh-CN\","
+        "\"han_spacing_percent\":-40,\"lyrics_mode\":\"bilingual\","
+        "\"bottom_caption_mode\":\"translation\","
+        "\"bilingual_order\":\"translation_first\","
+        "\"subtitle_language_manual\":true,"
+        "\"subtitle_language\":\"" + global_locale + "\","
+        "\"missing_translation_policy\":\"fallback_original\"}\n");
+}
+
+std::string read_text_file_for_i52(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return {};
+    }
+    return std::string(
+        std::istreambuf_iterator<char>(input),
+        std::istreambuf_iterator<char>());
+}
+
+std::string hash_file_for_i52(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return {};
+    }
+    std::string content(
+        (std::istreambuf_iterator<char>(input)),
+        std::istreambuf_iterator<char>());
+    unsigned long long hash = 14695981039346656037ULL;
+    for (const char character : content) {
+        hash = (hash ^ static_cast<unsigned char>(character)) * 1099511628211ULL;
+    }
+    return std::to_string(content.size()) + ":" + std::to_string(hash);
+}
+
 bool request_and_wait(
     HudPresentationCoordinator& coordinator,
     const ResourceRequest& request,
     ResourceSnapshot& snapshot,
-    std::uint32_t timeout_ms = 15000) {
+    std::uint32_t timeout_ms = 15000);
+
+void stop_and_wait(
+    HudPresentationCoordinator& coordinator,
+    std::uint32_t timeout_ms = 15000);
+
+
+std::string i52_sha256_file(const fs::path& path) {
+    HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_READ,
+                              FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE handle = nullptr;
+    bool ok = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM,
+                                           nullptr, 0) == 0;
+    if (ok) {
+        ok = BCryptCreateHash(algorithm, &handle, nullptr, 0, nullptr, 0, 0) == 0;
+    }
+    std::vector<unsigned char> buffer(65536);
+    while (ok) {
+        DWORD read_bytes = 0;
+        if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()),
+                      &read_bytes, nullptr) || read_bytes == 0) {
+            break;
+        }
+        ok = BCryptHashData(handle, buffer.data(), read_bytes, 0) == 0;
+    }
+    unsigned char digest[32]{};
+    if (ok) {
+        ok = BCryptFinishHash(handle, digest, sizeof(digest), 0) == 0;
+    }
+    if (handle != nullptr) {
+        BCryptDestroyHash(handle);
+    }
+    if (algorithm != nullptr) {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+    CloseHandle(file);
+    if (!ok) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string result;
+    for (const unsigned char value : digest) {
+        result += kHex[value >> 4];
+        result += kHex[value & 0x0f];
+    }
+    return result;
+}
+
+// 受控语言包 ZIP：与官方发行包同样的“语言目录/资源”布局，
+// 导入侧才能按既有契约校验 manifest、资源身份与目录清单。
+fs::path i52_make_zip(const fs::path& directory, const fs::path& zip_path,
+                       const std::string& locale) {
+    fs::create_directories(zip_path.parent_path());
+    mz_zip_archive archive{};
+    if (!mz_zip_writer_init_file(&archive, zip_path.string().c_str(), 0)) {
+        return {};
+    }
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string name =
+            (fs::path(locale) / entry.path().filename()).generic_string();
+        if (!mz_zip_writer_add_file(&archive, name.c_str(),
+                                    entry.path().string().c_str(), nullptr, 0,
+                                    MZ_NO_COMPRESSION)) {
+            mz_zip_writer_end(&archive);
+            return {};
+        }
+    }
+    if (!mz_zip_writer_finalize_archive(&archive)) {
+        mz_zip_writer_end(&archive);
+        return {};
+    }
+    mz_zip_writer_end(&archive);
+    return zip_path;
+}
+
+std::string i52_release_index(const std::string& repository,
+                              const std::string& release_tag,
+                              const std::string& bundle_url,
+                              const std::string& sha256,
+                              std::uint64_t bytes) {
+    return "{\"schema_version\":1,\"generated_at\":\"2026-12-31T00:00:00Z\","
+           "\"repository\":\"" + repository + "\",\"release_tag\":\"" + release_tag +
+           "\",\"packs\":[{\"locale\":\"zh-Hans\",\"native_name\":\"简体中文\","
+           "\"resource_id\":\"radio\",\"audio_revision\":"
+           "\"e7501f3622d07935732d6fb06067d975eab410ca4851ff2672329b38d91024e7\","
+           "\"subtitle_revision\":\"1.4.2\",\"tier\":\"approved\","
+           "\"bundle_zip\":{\"filename\":\"pack.zh-Hans.zip\",\"url\":\"" +
+           bundle_url + "\",\"sha256\":\"" + sha256 + "\",\"bytes\":" +
+           std::to_string(bytes) + "},\"sqlite\":null,\"srt_zip\":null,"
+           "\"resource_revision\":1}]}";
+}
+
+void test_issue52_combined_visible_subtitle(const fs::path& dll_path) {
+    const fs::path real_root = production_official_root();
+    const fs::path v130_root = real_root / L"upstream-v1.3.0";
+    const fs::path zh_hans = real_root / L"upstream-v1.4.2-bundle-check" / L"allowed" / L"zh-Hans";
+    const fs::path zh_radio = zh_hans / L"radio.sqlite";
+    const fs::path zh_music = zh_hans / L"music.sqlite";
+    const fs::path ru_radio = v130_root / L"subtitles.radio.ru.1.sqlite";
+    if (!fs::is_regular_file(zh_radio) || !fs::is_regular_file(zh_music) ||
+        !fs::is_regular_file(ru_radio)) {
+        throw EnvironmentPending("real upstream v1.4.2 and v1.3.0 fixtures unavailable");
+    }
+
+    RealProductionNode node("i52-combined", dll_path);
+    const fs::path overrides = node.companion / L"overrides" / L"radio.json";
+    const fs::path partial_zh = node.root / L"partial-zh-Hans";
+    const fs::path ru_pack = node.root / L"partial-ru";
+    fs::create_directories(partial_zh);
+    fs::create_directories(ru_pack);
+    fs::copy_file(zh_hans / L"pack.json", partial_zh / L"pack.json", fs::copy_options::overwrite_existing);
+    fs::copy_file(zh_radio, partial_zh / L"radio.sqlite", fs::copy_options::overwrite_existing);
+    fs::copy_file(zh_music, partial_zh / L"music.sqlite", fs::copy_options::overwrite_existing);
+    fs::copy_file(ru_radio, ru_pack / L"radio.sqlite", fs::copy_options::overwrite_existing);
+    write_file(ru_pack / L"pack.json",
+        "{\"schema_version\":1,\"locale\":\"ru\",\"native_name\":\"Russian\","
+        "\"pack_tier\":\"approved\",\"subtitle_revision\":\"1.4.2\","
+        "\"updated_at\":\"2026-12-31T00:00:00Z\"}\n");
+
+    const std::string radio_audio = "audio_1141c7000_00000000_007e6f88";
+    const std::string radio_cue = "radio_audio_1141c7000_00000000_007e6f88_c0001";
+    const std::string second_audio = "audio_1141e8000_00000000_0e490b1d";
+    const std::string second_cue = "radio_audio_1141e8000_00000000_0e490b1d_c0001";
+    const std::string missing_audio = "audio_114d74000_00000000_1629b2c7";
+    const std::string missing_cue = "radio_audio_114d74000_00000000_1629b2c7_c0001";
+    const std::string music_audio = "37153765";
+    const std::string music_cue = "music_37153765_c0010";
+
+    write_i52_override_entries(overrides, {
+        "{\"language\":\"zh-Hans\",\"audio_id\":\"" + radio_audio +
+            "\",\"cue_id\":\"" + radio_cue +
+            "\",\"source_rev\":1,\"translated_text\":\"I52_PERSONAL_ZH\"}",
+        "{\"language\":\"zh-Hans\",\"audio_id\":\"" + radio_audio +
+            "\",\"cue_id\":\"" + radio_cue +
+            "\",\"source_rev\":2,\"translated_text\":\"I52_STALE_REV2\"}",
+    });
+    write_i52_settings(node.config, "zh-Hans");
+    const std::string overrides_before = read_text_file_for_i52(overrides);
+    const std::string zh_radio_before = hash_file_for_i52(zh_radio);
+
+    {
+        CoordinatorSession session(node.font);
+        auto coordinator =
+            start_production_coordinator(node, session.shared(), nullptr);
+        if (coordinator == nullptr) {
+            return;
+        }
+        ResourceSnapshot snapshot;
+        CHECK(request_and_wait(
+            *coordinator,
+            {ResourceRequestKind::select_directory,
+             path_to_wide(partial_zh), ""},
+            snapshot, 60000));
+        CHECK(snapshot.availability == ResourceServiceAvailability::ready);
+        CHECK(snapshot.packs.size() == 1 && snapshot.packs[0].selected);
+        CHECK(snapshot.packs[0].locale == "zh-Hans");
+
+        auto settings_port = coordinator->settings_port();
+        SettingsState settings = default_settings();
+        settings.subtitle_language_manual = true;
+        settings.subtitle_language = "zh-Hans";
+        settings.missing_translation_policy = MissingTranslationPolicy::fallback_original;
+        settings.channel_languages[static_cast<std::size_t>(CaptionChannel::lyrics)] = "ru";
+        settings.channel_languages[static_cast<std::size_t>(CaptionChannel::pedestrian)] = "zh-Hans";
+        settings.channel_languages[static_cast<std::size_t>(CaptionChannel::police)] = "zh-Hans";
+        leonidaradio::hud::HudScene applied;
+        CHECK(settings_port.apply(settings, applied));
+        settings_port.apply = nullptr;
+        settings_port.module_pin.release_handle();
+        CHECK(coordinator->active_caption_locale(
+                  leonidaradio::timeline::TimelineCaptionChannel::bottom_caption) == "zh-Hans");
+        CHECK(coordinator->active_caption_locale(
+                  leonidaradio::timeline::TimelineCaptionChannel::lyrics) == "ru");
+        CHECK(coordinator->active_caption_locale(
+                  leonidaradio::timeline::TimelineCaptionChannel::police) == "zh-Hans");
+
+        I52TimelineHarness timeline;
+        timeline.start(*coordinator, session.window, node.font,
+                       supported_v142_expected_identities().at("radio"));
+        timeline.play(radio_audio, 1000);
+        CHECK(timeline.wait_for_text(L"I52_PERSONAL_ZH", 5000));
+
+        timeline.play(second_audio, 1000);
+        CHECK(timeline.wait_for_text(L"从非洲故土一路来到罪恶城，非洲乐行。", 5000));
+
+        timeline.play(radio_audio, 1000);
+        CHECK(timeline.wait_for_text(L"I52_PERSONAL_ZH", 5000));
+
+        timeline.stop();
+        timeline.start(*coordinator, session.window, node.font,
+                       supported_v142_expected_identities().at("music"));
+        timeline.play(music_audio, 41000);
+        CHECK(timeline.wait_for_text(L"你不知道，你不知道", 5000));
+        timeline.stop();
+        stop_and_wait(*coordinator);
+    }
+    CHECK(read_text_file_for_i52(overrides) == overrides_before);
+    CHECK(hash_file_for_i52(zh_radio) == zh_radio_before);
+}
+
+bool request_and_wait(
+    HudPresentationCoordinator& coordinator,
+    const ResourceRequest& request,
+    ResourceSnapshot& snapshot,
+    std::uint32_t timeout_ms) {
     if (!coordinator.request_resource(request)) {
         return false;
     }
@@ -390,9 +755,172 @@ bool request_and_wait(
 
 void stop_and_wait(
     HudPresentationCoordinator& coordinator,
-    std::uint32_t timeout_ms = 15000) {
+    std::uint32_t timeout_ms) {
     coordinator.request_stop();
     CHECK(coordinator.wait_until_exited(timeout_ms));
+}
+
+void test_issue52_retry_offline_restart_visible_subtitle(const fs::path& dll_path) {
+    const fs::path real_root = production_official_root();
+    const fs::path zh_hans = real_root / L"upstream-v1.4.2-bundle-check" / L"allowed" / L"zh-Hans";
+    const fs::path zh_radio = zh_hans / L"radio.sqlite";
+    if (!fs::is_regular_file(zh_radio)) {
+        throw EnvironmentPending("real upstream v1.4.2 zh-Hans fixtures unavailable");
+    }
+
+    LocalReleaseServer server;
+    CHECK(server.port() > 0);
+    if (server.port() <= 0) {
+        return;
+    }
+    server.set_chunk_delay(std::chrono::milliseconds(0));
+    const std::string repository = "i52-offline/controlled-release";
+    const std::string release_tag = "v52.0.0";
+    const std::string bundle_path = "/" + release_tag + "/pack.zh-Hans.zip";
+    const std::string index_path = "/" + release_tag + "/index.json";
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    const std::string bundle_url = base + bundle_path;
+
+    RealProductionNode node("i52-retry-restart", dll_path);
+    const fs::path overrides = node.companion / L"overrides" / L"radio.json";
+    const fs::path pack_dir = node.root / L"retry-zh-Hans";
+    fs::create_directories(pack_dir);
+    fs::copy_file(zh_hans / L"pack.json", pack_dir / L"pack.json",
+                  fs::copy_options::overwrite_existing);
+    fs::copy_file(zh_radio, pack_dir / L"radio.sqlite",
+                  fs::copy_options::overwrite_existing);
+    const fs::path zip_path = i52_make_zip(
+        pack_dir, node.root / L"zips" / L"pack.zh-Hans.zip", "zh-Hans");
+    CHECK(!zip_path.empty());
+    if (zip_path.empty()) {
+        return;
+    }
+    const std::string zip_sha256 = i52_sha256_file(zip_path);
+    CHECK(!zip_sha256.empty());
+    const std::string index_json = i52_release_index(
+        repository, release_tag, bundle_url, zip_sha256,
+        static_cast<std::uint64_t>(fs::file_size(zip_path)));
+    server.publish(index_path, ReleaseBody{index_json});
+    server.publish(bundle_path, ReleaseBody{read_text_file_for_i52(zip_path)});
+
+    const std::string radio_audio = "audio_1141c7000_00000000_007e6f88";
+    const std::string radio_cue = "radio_audio_1141c7000_00000000_007e6f88_c0001";
+    const std::string second_audio = "audio_1141e8000_00000000_0e490b1d";
+    const std::string second_cue = "radio_audio_1141e8000_00000000_0e490b1d_c0001";
+    // 有效修订（source_rev 1）覆盖首条字幕；失效修订（source_rev 2，
+    // 官方库该条仍是 1）必须被忽略并回退官方译文。
+    write_i52_override_entries(overrides, {
+        "{\"language\":\"zh-Hans\",\"audio_id\":\"" + radio_audio +
+            "\",\"cue_id\":\"" + radio_cue +
+            "\",\"source_rev\":1,\"translated_text\":\"I52_RESTART_PERSONAL_ZH\"}",
+        "{\"language\":\"zh-Hans\",\"audio_id\":\"" + second_audio +
+            "\",\"cue_id\":\"" + second_cue +
+            "\",\"source_rev\":2,\"translated_text\":\"I52_STALE_REV2\"}",
+    });
+    write_i52_settings(node.config, "zh-Hans");
+    const std::string overrides_before = read_text_file_for_i52(overrides);
+    const std::string zh_radio_before = hash_file_for_i52(zh_radio);
+
+    ReleaseSourceOptions release_source;
+    release_source.index_url = base + index_path;
+    release_source.repository = repository;
+    release_source.release_tag = release_tag;
+    release_source.bundle_url_prefix = base + "/" + release_tag + "/";
+
+    {
+        CoordinatorSession session(node.font);
+        auto coordinator =
+            start_production_coordinator(node, session.shared(), nullptr,
+                                         release_source);
+        if (coordinator == nullptr) {
+            return;
+        }
+        ResourceSnapshot snapshot;
+        CHECK(request_and_wait(
+            *coordinator,
+            {ResourceRequestKind::select_directory,
+             path_to_wide(pack_dir), "zh-Hans"},
+            snapshot, 60000));
+        CHECK(snapshot.selected_locale.has_value() &&
+              *snapshot.selected_locale == "zh-Hans");
+
+        auto settings_port = coordinator->settings_port();
+        SettingsState settings = default_settings();
+        settings.subtitle_language_manual = true;
+        settings.subtitle_language = "zh-Hans";
+        settings.missing_translation_policy = MissingTranslationPolicy::fallback_original;
+        settings.startup_update_check = false;
+        leonidaradio::hud::HudScene applied;
+        CHECK(settings_port.apply(settings, applied));
+        settings_port.apply = nullptr;
+        settings_port.module_pin.release_handle();
+
+        // 第一次下载：受控中断。服务看到的是真实的不完整传输。
+        server.interrupt_next_request(bundle_path, 64 * 1024);
+        const auto failures_before = snapshot.task.failed_count;
+        CHECK(request_and_wait(
+            *coordinator,
+            {ResourceRequestKind::update_pack, L"", "zh-Hans"},
+            snapshot, 15000));
+        CHECK(snapshot.task.failed_count > failures_before);
+        CHECK(snapshot.download.retry_available);
+        CHECK(snapshot.download.stage == ResourceDownloadStage::failed);
+        // 中断发生在完整包传输途中：完整包确已被请求过。
+        CHECK(server.request_count(bundle_path) >= 1);
+        const ResourcePackSnapshot* kept = find_selected_pack(snapshot);
+        CHECK(kept != nullptr && kept->external_readonly);
+
+        // 同一入口重试：完整包真的取回、校验并装入受管快照。
+        const int bundle_requests = server.request_count(bundle_path);
+        CHECK(request_and_wait(
+            *coordinator,
+            {ResourceRequestKind::update_pack, L"", "zh-Hans"},
+            snapshot, 15000));
+        CHECK(server.request_count(bundle_path) > bundle_requests);
+        CHECK(snapshot.download.stage != ResourceDownloadStage::failed);
+        CHECK(snapshot.download.stage == ResourceDownloadStage::succeeded);
+        const ResourcePackSnapshot* after_retry = find_selected_pack(snapshot);
+        CHECK(after_retry != nullptr && !after_retry->external_readonly);
+
+        stop_and_wait(*coordinator);
+    }
+
+    // 离线重启：不再注入发行源，服务重启后只靠已持久化的受管快照。
+    {
+        CoordinatorSession session(node.font);
+        auto coordinator =
+            start_production_coordinator(node, session.shared(), nullptr);
+        if (coordinator == nullptr) {
+            return;
+        }
+        ResourceSnapshot snapshot = coordinator->resource_snapshot();
+        const ResourcePackSnapshot* offline = find_selected_pack(snapshot);
+        CHECK(offline != nullptr && !offline->external_readonly);
+
+        auto settings_port = coordinator->settings_port();
+        SettingsState settings = default_settings();
+        settings.subtitle_language_manual = true;
+        settings.subtitle_language = "zh-Hans";
+        settings.missing_translation_policy = MissingTranslationPolicy::fallback_original;
+        leonidaradio::hud::HudScene applied;
+        CHECK(settings_port.apply(settings, applied));
+        settings_port.apply = nullptr;
+        settings_port.module_pin.release_handle();
+
+        I52TimelineHarness timeline;
+        timeline.start(*coordinator, session.window, node.font,
+                       supported_v142_expected_identities().at("radio"));
+        timeline.play(radio_audio, 1000);
+        CHECK(timeline.wait_for_text(L"I52_RESTART_PERSONAL_ZH", 5000));
+        timeline.play(second_audio, 1000);
+        CHECK(timeline.wait_for_text(L"从非洲故土一路来到罪恶城，非洲乐行。", 5000));
+        CHECK(!timeline.last_text().empty());
+        CHECK(timeline.last_text() != L"I52_STALE_REV2");
+        timeline.stop();
+        stop_and_wait(*coordinator);
+    }
+    CHECK(read_text_file_for_i52(overrides) == overrides_before);
+    CHECK(hash_file_for_i52(zh_radio) == zh_radio_before);
 }
 
 void test_empty_requests(const fs::path& dll_path) {
@@ -942,7 +1470,9 @@ int main(int argc, char** argv) {
             scenario == "import-failure-keeps-old" ||
             scenario == "nonblocking-stop" ||
             scenario == "real-seam" ||
-            scenario == "port-fail-closed";
+            scenario == "port-fail-closed" ||
+            scenario == "i52-combined" ||
+            scenario == "i52-retry-restart";
         if (!known) {
             std::cerr << "unknown scenario: " << scenario << "\n";
             return 2;
@@ -968,6 +1498,10 @@ int main(int argc, char** argv) {
             test_real_seam(dll_path);
         } else if (scenario == "port-fail-closed") {
             test_port_fail_closed(dll_path);
+        } else if (scenario == "i52-combined") {
+            test_issue52_combined_visible_subtitle(dll_path);
+        } else if (scenario == "i52-retry-restart") {
+            test_issue52_retry_offline_restart_visible_subtitle(dll_path);
         }
         if (failures == 0) {
             std::cout << "PASS: production-resource-wiring " << scenario << "\n";

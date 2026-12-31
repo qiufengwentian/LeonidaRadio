@@ -584,6 +584,7 @@ struct HudPresentationCoordinator::Impl {
     bool use_owner_sample_scene = false;
     bool use_hidden_scene = false;
     bool production_resources = false;
+    ReleaseSourceOptions release_source;
     hud::HudScene timeline_scene;
     std::optional<resources::SubtitleCue> cached_cue;
     std::atomic<std::uint64_t> commit_epoch{0};
@@ -1377,6 +1378,8 @@ struct HudPresentationCoordinator::Impl {
                     preferred_locale_from_system();
                 resource_options.startup_update_check =
                     startup_settings.startup_update_check;
+                // 发行源在工作线程启动前写入，其后只读，无需再加锁。
+                resource_options.release_source = release_source;
                 service = std::make_shared<LanguageResourceService>(
                     std::move(resource_options));
             } catch (...) {
@@ -1872,7 +1875,8 @@ bool HudPresentationCoordinator::start_with_production_resources(
     HMODULE module,
     std::shared_ptr<hud::HudOverlay> overlay,
     LogSink log_sink,
-    void* log_context) noexcept {
+    void* log_context,
+    const ReleaseSourceOptions& release_source) noexcept {
     if (impl_ == nullptr || module == nullptr || overlay == nullptr) {
         return false;
     }
@@ -1953,6 +1957,7 @@ bool HudPresentationCoordinator::start_with_production_resources(
             impl->font_path = font;
             impl->log_sink = log_sink;
             impl->log_context = log_context;
+            impl->release_source = release_source;
             impl->overlay = std::move(owned_overlay);
             impl->diagnostics = CoordinatorDiagnostics{};
             impl->query_count = 0;

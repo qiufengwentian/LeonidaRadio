@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/language_resource_service.hpp"
 #include "leonidaradio/hud/overlay.hpp"
 #include "leonidaradio/resources/language_pack_manager.hpp"
 #include "leonidaradio/settings/settings.hpp"
@@ -83,11 +84,14 @@ public:
     // 生产入口：后台创建真实 LanguageResourceService 与唯一 SettingsController。
     // companion_directory 固定为 <ASI 目录>/LeonidaRadio，ExpectedIdentity 固定为
     // 官方 v1.4.2 独立 profile；不在此线程执行目录扫描或 ZIP 解压。
+    // release_source 为空时逐项使用官方仓库发行索引；受控测试源注入同样的
+    // 来源身份（索引地址、仓库、发行标签与完整包地址前缀），生产默认值不变。
     [[nodiscard]] bool start_with_production_resources(
         HMODULE module,
         std::shared_ptr<hud::HudOverlay> overlay,
         LogSink log_sink = nullptr,
-        void* log_context = nullptr) noexcept;
+        void* log_context = nullptr,
+        const ReleaseSourceOptions& release_source = {}) noexcept;
 
     [[nodiscard]] timeline::TimelineScenePort timeline_port() noexcept;
     // Supplies the TimelineRuntime's localized query port using the same

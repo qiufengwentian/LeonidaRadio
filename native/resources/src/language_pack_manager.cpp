@@ -34,6 +34,7 @@ namespace leonidaradio::resources {
 namespace {
 
 constexpr std::string_view kStateFileName = "language_pack_state.json";
+constexpr std::string_view kLocalOverridesDirectory = "overrides";
 constexpr std::int64_t kStateSchemaVersion = 1;
 
 std::string path_to_utf8(const std::filesystem::path& path) {
@@ -57,6 +58,23 @@ std::string path_to_utf8(const std::filesystem::path& path) {
     const std::u8string utf8 = path.u8string();
     return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
 #endif
+}
+
+bool is_safe_name_token(const std::string& value) {
+    if (value.empty() || value == "." || value == "..") {
+        return false;
+    }
+    for (const char character : value) {
+        const bool allowed =
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '-' || character == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::filesystem::path path_from_utf8(const std::string& text) {
@@ -953,6 +971,10 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
+        const ManagedPack* selected_pack = find_selected_pack_locked();
+        if (selected_pack != nullptr) {
+            attach_personal_overrides(*pack, resource_id, selected_pack->locale);
+        }
         const ResourceError error = pack->query_at_time(audio_id, seconds, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -976,6 +998,10 @@ struct LanguagePackManager::Impl {
         if (SubtitlePack::open(*state.selected_path / (resource_id + ".sqlite"),
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
+        }
+        const ManagedPack* selected_pack = find_selected_pack_locked();
+        if (selected_pack != nullptr) {
+            attach_personal_overrides(*pack, resource_id, selected_pack->locale);
         }
         const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
         return error == ResourceError::none ? ManagerError::none
@@ -1004,6 +1030,7 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
+        attach_personal_overrides(*pack, resource_id, selected->locale);
         const ResourceError error = pack->query_at_time(audio_id, seconds, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -1031,6 +1058,7 @@ struct LanguagePackManager::Impl {
                                expected->second, pack) != ResourceError::none) {
             return ManagerError::pack_incomplete;
         }
+        attach_personal_overrides(*pack, resource_id, selected->locale);
         const ResourceError error = pack->query_by_cue_id(audio_id, cue_id, result);
         return error == ResourceError::none ? ManagerError::none
                                             : ManagerError::query_failed;
@@ -1043,6 +1071,102 @@ struct LanguagePackManager::Impl {
             view.selected_path = state.selected_path;
         }
         return view;
+    }
+
+    const ManagedPack* find_selected_pack_locked() const {
+        if (!state.selected_path.has_value()) {
+            return nullptr;
+        }
+        for (const ManagedPack& pack : packs) {
+            if (pack.selectable && same_path(pack.path, *state.selected_path)) {
+                return &pack;
+            }
+        }
+        return nullptr;
+    }
+
+    // 个人覆盖文件按 resource_id + locale 联合选择：文件顶层 resource_id 必须
+    // 与查询资源一致，且至少含一条该 locale 的条目。绑定其它资源的文件、
+    // 非法 JSON 与缺少必填字段的文件都不参与选择。
+    bool overrides_file_matches(const std::filesystem::path& path,
+                                const std::string& resource_id,
+                                const std::string& locale) const {
+        std::string text;
+        if (!read_text_file(path, text)) {
+            return false;
+        }
+        JsonValue parsed;
+        if (!JsonParser(text).parse(parsed) ||
+            parsed.kind != JsonKind::object) {
+            return false;
+        }
+        std::string file_resource;
+        if (!parse_string_field(parsed, "resource_id", file_resource) ||
+            file_resource != resource_id) {
+            return false;
+        }
+        const auto entries = parsed.object.find("overrides");
+        if (entries == parsed.object.end() ||
+            entries->second.kind != JsonKind::array) {
+            return false;
+        }
+        for (const JsonValue& item : entries->second.array) {
+            std::string entry_language;
+            if (item.kind == JsonKind::object &&
+                parse_string_field(item, "language", entry_language) &&
+                entry_language == locale) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<std::filesystem::path> local_overrides_candidates(
+        const std::string& resource_id, const std::string& locale) const {
+        std::vector<std::filesystem::path> candidates;
+        if (resource_id.empty() || !is_safe_name_token(locale)) {
+            return candidates;
+        }
+        const std::filesystem::path root =
+            companion_directory / kLocalOverridesDirectory;
+        const std::filesystem::path localized = root / (locale + ".json");
+        if (std::filesystem::is_regular_file(extended_path(localized)) &&
+            overrides_file_matches(localized, resource_id, locale)) {
+            candidates.push_back(localized);
+        }
+        std::error_code error;
+        for (const auto& entry :
+             std::filesystem::directory_iterator(extended_path(root), error)) {
+            if (error) {
+                return candidates;
+            }
+            if (entry.path().filename().string() ==
+                localized.filename().string()) {
+                continue;
+            }
+            std::error_code entry_error;
+            if (!entry.is_regular_file(entry_error) || entry_error) {
+                continue;
+            }
+            if (overrides_file_matches(entry.path(), resource_id, locale)) {
+                candidates.push_back(entry.path());
+            }
+        }
+        return candidates;
+    }
+
+    // 依次尝试候选覆盖文件：加载失败的文件不遮挡后续有效文件，全部失败时
+    // 保留官方译文回退。
+    void attach_personal_overrides(SubtitlePack& pack,
+                                   const std::string& resource_id,
+                                   const std::string& locale) const {
+        for (const auto& candidate :
+             local_overrides_candidates(resource_id, locale)) {
+            if (pack.attach_local_overrides(candidate, locale) ==
+                ResourceError::none) {
+                return;
+            }
+        }
     }
 };
 
