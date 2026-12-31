@@ -56,6 +56,14 @@ struct CoordinatorDiagnostics {
     std::string last_error;
 };
 
+struct QueryDiagnostics {
+    std::uint64_t query_count = 0;
+    std::uint64_t hit_count = 0;
+    double last_latency_ms = 0.0;
+    double average_latency_ms = 0.0;
+    double max_latency_ms = 0.0;
+};
+
 class HudPresentationCoordinator final {
 public:
     using LogSink = void (*)(void* context, const char* line) noexcept;
@@ -130,6 +138,7 @@ public:
         const std::string& cue_id,
         resources::QueryResult& result) const noexcept;
     [[nodiscard]] CoordinatorDiagnostics diagnostics() const noexcept;
+    [[nodiscard]] QueryDiagnostics query_diagnostics() const noexcept;
     [[nodiscard]] hud::HudScene current_scene() const noexcept;
     // 返回内部唯一控制器的弱引用，不延长其生命周期。
     [[nodiscard]] std::weak_ptr<settings::SettingsController>

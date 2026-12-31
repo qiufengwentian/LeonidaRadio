@@ -1783,6 +1783,38 @@ SettingsDiagnostics SettingsController::diagnostics() const noexcept {
     return result;
 }
 
+RuntimeDiagnosticsSnapshot SettingsController::runtime_diagnostics() const noexcept {
+    if (control_ == nullptr) {
+        return empty_runtime_diagnostics();
+    }
+    std::lock_guard lock(control_->mutex);
+    return control_->diagnostics.runtime_diagnostics;
+}
+
+void SettingsController::publish_runtime_diagnostics(
+    RuntimeDiagnosticsSnapshot snapshot) noexcept {
+    if (control_ == nullptr) {
+        return;
+    }
+    try {
+        bool redraw = false;
+        {
+            std::lock_guard lock(control_->mutex);
+            control_->diagnostics.runtime_diagnostics = std::move(snapshot);
+            redraw = control_->open &&
+                control_->page == SettingsPage::diagnostics;
+        }
+        if (redraw) {
+            const HWND window =
+                control_->window.load(std::memory_order_acquire);
+            if (window != nullptr) {
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
+    } catch (...) {
+    }
+}
+
 HudScene SettingsController::hud_scene() const noexcept {
     if (control_ == nullptr) {
         return {};

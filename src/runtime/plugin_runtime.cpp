@@ -2,6 +2,7 @@
 
 #include "runtime/hud_owner.hpp"
 #include "runtime/hud_presentation_coordinator.hpp"
+#include "runtime/runtime_diagnostics_sampler.hpp"
 #include "leonidaradio/radio/radio_playback.hpp"
 #include "runtime/lifecycle_log.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +25,7 @@ namespace leonidaradio::runtime {
 namespace {
 
 constexpr uint64_t kCapabilityRefreshIntervalMs = 250;
+constexpr uint64_t kDiagnosticsRefreshIntervalMs = 500;
 constexpr uint64_t kRadioRefreshIntervalMs = 250;
 constexpr size_t kMaximumCapabilityFailures = 3;
 constexpr DWORD kWorkerAppendRetryMs = 500;
@@ -70,6 +73,7 @@ std::unique_ptr<HudOwner> g_hud;
 bool g_hud_started = false;
 std::unique_ptr<HudPresentationCoordinator> g_coordinator;
 bool g_coordinator_started = false;
+RuntimeDiagnosticsSampler g_diagnostics_sampler;
 std::unique_ptr<radio::RadioProvider> g_radio_provider;
 uint64_t g_next_radio_retry = 0;
 uint64_t g_radio_sample_sequence = 0;
@@ -77,6 +81,7 @@ uint32_t g_radio_last_station = 0;
 bool g_radio_had_sample = false;
 bool g_radio_was_available = false;
 uint64_t g_next_capability_retry = 0;
+uint64_t g_next_diagnostics_refresh = 0;
 bool g_capability_failure_reported = false;
 size_t g_capability_failures = 0;
 
@@ -332,6 +337,45 @@ void start_shared_presentation_once(HMODULE module) noexcept {
     }
 }
 
+void refresh_runtime_diagnostics_on_tick() noexcept {
+    if (g_state.load(std::memory_order_acquire) != State::running ||
+        g_coordinator == nullptr) {
+        return;
+    }
+    try {
+        const uint64_t now = platform::monotonic_milliseconds();
+        if (now < g_next_diagnostics_refresh) {
+            return;
+        }
+        g_next_diagnostics_refresh = now + kDiagnosticsRefreshIntervalMs;
+        std::shared_ptr<settings::SettingsController> controller =
+            g_coordinator->settings_controller().lock();
+        if (controller == nullptr) {
+            return;
+        }
+
+        RuntimeDiagnosticsInputs inputs;
+        if (g_capabilities) {
+            inputs.capabilities = &g_capabilities->report();
+        }
+        std::optional<hud::HudOverlayDiagnostics> hud;
+        if (g_hud) {
+            hud = g_hud->diagnostics().overlay;
+            inputs.hud = &*hud;
+        }
+        const QueryDiagnostics queries =
+            g_coordinator->query_diagnostics();
+        inputs.queries = &queries;
+        const settings::ResourceSnapshot resources =
+            g_coordinator->resource_snapshot();
+        inputs.resources = &resources;
+
+        controller->publish_runtime_diagnostics(
+            g_diagnostics_sampler.sample(now, inputs));
+    } catch (...) {
+    }
+}
+
 void report_failed_initialization(
     const HostApi& host,
     std::string_view reason,
@@ -546,6 +590,7 @@ void run_script(HMODULE module) noexcept {
         start_production_hud_once(module);
         start_shared_presentation_once(module);
         refresh_radio_on_tick(g_host);
+        refresh_runtime_diagnostics_on_tick();
     }
 }
 
@@ -567,6 +612,8 @@ void shutdown() noexcept {
     g_next_radio_retry = 0;
     g_radio_sample_sequence = 0;
     g_radio_was_available = false;
+    g_diagnostics_sampler = RuntimeDiagnosticsSampler{};
+    g_next_diagnostics_refresh = 0;
     g_capabilities.reset();
     g_capability_failure_reported = false;
     g_capability_failures = 0;

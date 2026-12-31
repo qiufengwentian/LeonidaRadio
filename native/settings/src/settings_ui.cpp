@@ -1,4 +1,6 @@
 #include "leonidaradio/settings/detail/runtime_control.hpp"
+#include "leonidaradio/settings/detail/diagnostics_ui_text.hpp"
+
 #include "leonidaradio/settings/detail/resource_ui_text.hpp"
 
 #include "leonidaradio/hud/render.hpp"
@@ -314,7 +316,7 @@ const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept
         L"调整右侧歌词高亮与进度显示，即时同步至画面。",
         L"调整画面中的警频战术板与材质。",
         L"查看已安装语言包，选择目录或导入离线 ZIP。",
-        L"运行诊断由后续设置票接入。",
+        L"实时环境、分路状态、资源与已测量性能。",
         L"设置全局字幕语言与四路通道语言，未覆盖的通道继承全局。",
         L"录入组合键、解绑或恢复默认；冲突时保留原绑定。"};
     static constexpr const wchar_t* traditional[8] = {
@@ -323,7 +325,7 @@ const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept
         L"調整右側歌詞高亮與進度顯示，即時同步至畫面。",
         L"調整畫面中的警頻戰術板與材質。",
         L"檢視已安裝語言包，選擇目錄或匯入離線 ZIP。",
-        L"執行診斷由後續設定票接入。",
+        L"即時環境、分路狀態、資源與已量測效能。",
         L"設定全域字幕語言與四路通道語言，未覆蓋的通道繼承全域。",
         L"錄入組合鍵、解綁或恢復預設；衝突時保留原綁定。"};
     static constexpr const wchar_t* english[8] = {
@@ -332,7 +334,7 @@ const wchar_t* page_description(UiLanguage language, SettingsPage page) noexcept
         L"Adjust lyric highlights and progress display live.",
         L"Adjust the police dispatch board and its material.",
         L"Inspect installed language packs, choose a directory, or import an offline ZIP.",
-        L"Runtime diagnostics are provided by their own settings ticket.",
+        L"Live environment, channel status, resources and measured performance.",
         L"Set the global subtitle language and each channel language. Channels without an override inherit the global one.",
         L"Record key combinations, unbind, or restore defaults. Conflicts keep the existing binding."};
     if (language == UiLanguage::english) {
@@ -1601,6 +1603,207 @@ void record_resource_page_ink(
     }
 }
 
+namespace {
+
+constexpr std::array<std::string_view, 4> kChannelNames{{
+    "car_radio", "songs", "pedestrians", "police_radio"}};
+
+std::wstring diagnostic_reason(
+    const DiagnosticsUiText& text,
+    std::string_view reason) {
+    const std::size_t index = diagnostic_reason_index(reason);
+    if (index < text.reasons.size()) {
+        return std::wstring(text.reasons[index]);
+    }
+    return reason.empty() ? std::wstring()
+                          : to_wide(std::string(reason));
+}
+
+std::wstring diagnostic_line(
+    const DiagnosticsUiText& text,
+    std::wstring_view label,
+    const DiagnosticValue& value) {
+    std::wstring line(label);
+    line += L"  ";
+    if (value.availability == DiagnosticAvailability::available) {
+        line += value.text;
+        if (!value.reason.empty()) {
+            line += L" (" + diagnostic_reason(text, value.reason) + L")";
+        }
+        return line;
+    }
+    line += value.availability == DiagnosticAvailability::no_samples
+        ? text.no_samples
+        : text.unmeasurable;
+    if (!value.reason.empty()) {
+        line += L": " + diagnostic_reason(text, value.reason);
+    }
+    return line;
+}
+
+std::wstring localized_state(
+    const DiagnosticsUiText& text,
+    std::string_view state) {
+    if (state == "available") {
+        return std::wstring(text.available);
+    }
+    if (state == "unavailable") {
+        return std::wstring(text.unavailable);
+    }
+    if (state == "unknown") {
+        return std::wstring(text.unknown);
+    }
+    if (state == "failed") {
+        return std::wstring(text.failed);
+    }
+    return to_wide(std::string(state));
+}
+
+void paint_diagnostics_page(
+    UiResources& ui,
+    const SettingsDiagnostics& d) {
+    const DiagnosticsUiText text = diagnostics_ui_text(d.state.ui_language);
+    const RuntimeDiagnosticsSnapshot& runtime = d.runtime_diagnostics;
+    const double x = kContentX + 16.0;
+    const double width = kContentWidth - 32.0;
+    const double column_gap = 14.0;
+    const double column_width = (width - column_gap) / 2.0;
+    const double line_pitch = 18.0;
+    double y = kPanelY + 178.0;
+    const auto section = [&](std::wstring_view title) {
+        draw_ui_text(ui, *ui.ui_layouts, std::wstring(title).c_str(),
+            10.0, x, y, 0xFF8CE5E8u);
+        y += 17.0;
+    };
+    const auto row_at = [&](std::wstring_view label,
+                            const DiagnosticValue& value,
+                            double left,
+                            double baseline,
+                            double available_width) -> double {
+        std::wstring primary(label);
+        primary += L"  ";
+        if (value.availability == DiagnosticAvailability::available) {
+            primary += value.text;
+        } else {
+            primary += value.availability ==
+                    DiagnosticAvailability::no_samples
+                ? text.no_samples
+                : text.unmeasurable;
+        }
+        const double size = 8.2;
+        draw_ui_text(ui, *ui.ui_layouts,
+            fit_text(*ui.ui_layouts, primary, size, available_width).c_str(),
+            size, left, baseline,
+            value.availability == DiagnosticAvailability::available
+                ? 0xFFE1E8EDu : 0xFF98A8B1u);
+        if (value.reason.empty()) {
+            return baseline + 14.0;
+        }
+        const std::wstring detail = diagnostic_reason(text, value.reason);
+        draw_ui_text(ui, *ui.ui_layouts,
+            fit_text(*ui.ui_layouts, detail, 7.6, available_width).c_str(),
+            7.6, left + 10.0, baseline + 12.0, 0xFF82939Du);
+        return baseline + 24.0;
+    };
+    const auto plain = [&](const std::wstring& line) {
+        const double size = 9.0;
+        draw_ui_text(ui, *ui.ui_layouts,
+            fit_text(*ui.ui_layouts, line, size, width).c_str(),
+            size, x, y, 0xFF98A8B1u);
+        y += 17.0;
+    };
+
+    section(text.environment_heading);
+    plain(std::wstring(text.plugin_label) + L"  " +
+        (runtime.plugin_version.empty()
+            ? std::wstring(text.plugin_unavailable)
+            : runtime.plugin_version));
+    const double hook_y = row_at(text.game_label, runtime.game_version, x, y, width);
+    const double layer_y = row_at(text.hook_label, runtime.hook_version, x, hook_y, width);
+    const double environment_end = row_at(text.layer_label, runtime.layer, x, layer_y, width);
+    y = environment_end + 4.0;
+
+    section(text.performance_heading);
+    const double right_x = x + column_width + column_gap;
+    double left_y = y;
+    double right_y = y;
+    left_y = row_at(text.process_cpu_label, runtime.process_cpu,
+        x, left_y, column_width);
+    right_y = row_at(text.host_private_memory_label, runtime.host_private_bytes,
+        right_x, right_y, column_width);
+    left_y = row_at(text.game_thread_extra_label, runtime.game_thread_extra_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.hud_render_label, runtime.hud_render_time,
+        right_x, right_y, column_width);
+    left_y = row_at(text.gpu_extra_label, runtime.gpu_extra_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.frame_rate_loss_label, runtime.frame_rate_loss_percent,
+        right_x, right_y, column_width);
+    left_y = row_at(text.query_latency_label, runtime.query_latency_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.hit_rate_label, runtime.query_hit_rate,
+        right_x, right_y, column_width);
+    left_y = row_at(text.font_cache_entries_label, runtime.font_cache_entries,
+        x, left_y, column_width);
+    right_y = row_at(text.font_cache_bytes_label, runtime.font_cache_bytes,
+        right_x, right_y, column_width);
+    left_y = row_at(text.sync_error_label, runtime.sync_error_ms,
+        x, left_y, column_width);
+    right_y = row_at(text.plugin_cpu_label, runtime.plugin_cpu,
+        right_x, right_y, column_width);
+    y = std::max(left_y, right_y) + 2.0;
+
+    section(text.resources_heading);
+    const ResourceSnapshot& resources = runtime.resources;
+    std::wstring resource_line =
+        resources.availability == ResourceServiceAvailability::ready
+            ? std::wstring(text.available)
+            : resources.availability == ResourceServiceAvailability::failed
+                ? std::wstring(text.failed)
+                : std::wstring(text.unavailable);
+    resource_line += L"  ·  " + std::to_wstring(resources.packs.size()) +
+        (resources.selected_locale.has_value()
+            ? L"  ·  " + to_wide(*resources.selected_locale)
+            : L"");
+    if (!resources.task.last_error.empty()) {
+        resource_line += L"  ·  " + resources.task.last_error;
+    }
+    plain(fit_text(*ui.ui_layouts, resource_line, 10.0, width));
+    y += 4.0;
+
+    section(text.channels_heading);
+    const double channels_top = y;
+    for (std::size_t index = 0; index < 4; ++index) {
+        std::wstring channel_line =
+            std::wstring(text.channel_names[index]) + L"  ";
+        const DiagnosticChannelState* found = nullptr;
+        for (const DiagnosticChannelState& channel : runtime.channels) {
+            if (channel.channel == kChannelNames[index]) {
+                found = &channel;
+                break;
+            }
+        }
+        if (found == nullptr || found->state.empty()) {
+            channel_line += text.unmeasurable;
+        } else {
+            channel_line += localized_state(text, found->state);
+            if (!found->reason.empty()) {
+                channel_line += L": " + diagnostic_reason(text, found->reason);
+            }
+        }
+        const double baseline =
+            channels_top + static_cast<double>(index) * line_pitch;
+        const double size = 8.8;
+        draw_ui_text(ui, *ui.ui_layouts,
+            fit_text(*ui.ui_layouts, channel_line, size, width).c_str(),
+            size, x, baseline,
+            found != nullptr && found->state == "available"
+                ? 0xFFE1E8EDu : 0xFF98A8B1u);
+    }
+}
+
+}  // namespace
+
 void paint_window(HWND window) noexcept {
     auto* control = reinterpret_cast<SettingsControl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (control == nullptr || control->ui == nullptr) return;
@@ -2316,6 +2519,9 @@ void paint_window(HWND window) noexcept {
                         visible_feedback, plugin_rect);
                 }
             }
+        } else if (active_page == SettingsPage::diagnostics) {
+            card(kPanelY + 158.0, 404.0);
+            paint_diagnostics_page(ui, d);
         } else if (active_page == SettingsPage::hotkeys) {
             card(kPanelY + 158.0, 420.0);
             const double row_top = kPanelY + 174.0;

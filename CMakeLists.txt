@@ -73,6 +73,7 @@ add_library(LeonidaRadio SHARED
   src/runtime/hud_presentation_coordinator.cpp
   src/runtime/language_resource_service.cpp
   src/runtime/lifecycle_log.cpp
+  src/runtime/runtime_diagnostics_sampler.cpp
   src/runtime/supported_resource_identity.cpp
   src/platform/environment_capabilities.cpp
   src/platform/hook_version.cpp
@@ -127,6 +128,28 @@ if(BUILD_TESTING)
     COMMAND leonidaradio_plugin_release_source_tests)
   set_tests_properties(LeonidaRadio.PluginReleaseSource PROPERTIES
     ENVIRONMENT "LEONIDARADIO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR};LEONIDARADIO_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/plugin-release-source-output"
+    RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
+    TIMEOUT 30)
+
+  add_executable(leonidaradio_runtime_diagnostics_sampler_tests
+    tests/runtime_diagnostics_sampler_tests.cpp
+    src/runtime/runtime_diagnostics_sampler.cpp
+    src/platform/hook_version.cpp)
+  target_include_directories(leonidaradio_runtime_diagnostics_sampler_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/settings/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/hud/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/timeline/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/resources/include")
+  target_compile_definitions(leonidaradio_runtime_diagnostics_sampler_tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(leonidaradio_runtime_diagnostics_sampler_tests PRIVATE
+    /W4 /WX /utf-8)
+  target_link_libraries(leonidaradio_runtime_diagnostics_sampler_tests PRIVATE
+    leonidaradio_settings)
+  add_test(NAME LeonidaRadio.RuntimeDiagnosticsSampler
+    COMMAND leonidaradio_runtime_diagnostics_sampler_tests)
+  set_tests_properties(LeonidaRadio.RuntimeDiagnosticsSampler PROPERTIES
     RESOURCE_LOCK [[Local\LeonidaRadio.AgentDesktopTests]]
     TIMEOUT 30)
 
