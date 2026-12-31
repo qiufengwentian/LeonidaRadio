@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -404,10 +405,27 @@ struct AutoProbeCaptionPreview::Impl {
     explicit Impl(AutoProbeCaptionPreviewResources initial_resources)
         : resources(std::move(initial_resources)) {}
 
+    ~Impl() noexcept {
+        if (overlay != nullptr) {
+            overlay->request_stop();
+            while (!overlay->wait_until_exited(1000)) {
+            }
+            overlay.reset();
+        }
+        if (stop_event != nullptr) {
+            CloseHandle(stop_event);
+            stop_event = nullptr;
+        }
+    }
+
+    std::atomic<std::uint32_t> references{1};
     mutable std::mutex mutex;
     AutoProbeCaptionPreviewState state;
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> shutting_down{false};
+    std::atomic<bool> cleanup_thread_started{false};
+    HANDLE stop_event = nullptr;
+    HMODULE cleanup_module = nullptr;
     std::unique_ptr<HudOverlay> overlay;
     AutoProbeCaptionPreviewResources resources;
     std::optional<SubtitlePack> pack;
@@ -418,6 +436,109 @@ struct AutoProbeCaptionPreview::Impl {
     std::wstring loaded_font_path;
     std::string hud_status;
     std::string overlay_start_failure;
+
+    void retain() noexcept {
+        references.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void release() noexcept {
+        if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
+
+    bool start_cleanup_thread() noexcept {
+        stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (stop_event == nullptr) {
+            return false;
+        }
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Impl::thread_entry),
+                &module) ||
+            module == nullptr) {
+            CloseHandle(stop_event);
+            stop_event = nullptr;
+            return false;
+        }
+        cleanup_module = module;
+        retain();
+        const HANDLE thread =
+            CreateThread(nullptr, 0, &Impl::thread_entry, this, 0, nullptr);
+        if (thread == nullptr) {
+            cleanup_module = nullptr;
+            FreeLibrary(module);
+            release();
+            CloseHandle(stop_event);
+            stop_event = nullptr;
+            return false;
+        }
+        CloseHandle(thread);
+        cleanup_thread_started.store(true, std::memory_order_release);
+        return true;
+    }
+
+    void signal_cleanup() noexcept {
+        stop_requested.store(true, std::memory_order_release);
+        const HANDLE event = stop_event;
+        if (event != nullptr) {
+            SetEvent(event);
+        }
+    }
+
+    void shutdown_once() noexcept {
+        shutting_down.store(true, std::memory_order_release);
+        std::unique_ptr<HudOverlay> owned_overlay;
+        {
+            const std::lock_guard lock(mutex);
+            try {
+                AutoProbeCaptionPreviewState cleared;
+                cleared.revision = last_revision + 1;
+                cleared.active = false;
+                cleared.show_caption = false;
+                cleared.status = "诊断候选 · 探针停止";
+                state = cleared;
+                if (overlay != nullptr && overlay_started &&
+                    !loaded_font_path.empty()) {
+                    const HudScene clear_scene =
+                        make_scene(loaded_font_path, cleared, {}, {});
+                    (void)overlay->set_scene(clear_scene);
+                }
+                owned_overlay = std::move(overlay);
+            } catch (...) {
+                owned_overlay = std::move(overlay);
+            }
+            overlay_started = false;
+        }
+        // Do not hold the render mutex while stopping and destroying the
+        // overlay. The worker may call back into objects owned by this Impl.
+        if (owned_overlay != nullptr) {
+            owned_overlay->request_stop();
+            while (!owned_overlay->wait_until_exited(1000)) {
+            }
+            owned_overlay.reset();
+        }
+        pack.reset();
+    }
+
+    static DWORD WINAPI thread_entry(void* raw) noexcept {
+        auto* self = static_cast<Impl*>(raw);
+        if (self == nullptr) {
+            return 0;
+        }
+        const HMODULE module = self->cleanup_module;
+        const HANDLE event = self->stop_event;
+        if (event != nullptr) {
+            (void)WaitForSingleObject(event, INFINITE);
+        }
+        self->shutdown_once();
+        self->release();
+        if (module != nullptr) {
+            FreeLibraryAndExitThread(module, 0);
+        }
+        return 0;
+    }
 
     void fail_with_reason(const char* code, const std::string& reason) {
         hud_status = code;
@@ -440,6 +561,11 @@ struct AutoProbeCaptionPreview::Impl {
         state = resolved_result.state;
 
         if (!overlay_started) {
+            if (!cleanup_thread_started.load(std::memory_order_acquire)) {
+                fail_with_reason("hud_cleanup_unavailable",
+                                 "HUD 清理线程不可用");
+                return;
+            }
             if (!overlay_start_failure.empty()) {
                 // The overlay start already failed. Retrying every second would
                 // block the script thread on a diagnostic that cannot recover.
@@ -572,24 +698,20 @@ AutoProbeCaptionPreviewResolved resolve_auto_probe_caption_preview(
 }
 
 AutoProbeCaptionPreview::AutoProbeCaptionPreview(AutoProbeCaptionPreviewResources resources)
-    : impl_(new Impl(std::move(resources))) {}
+    : impl_(new Impl(std::move(resources))) {
+    (void)impl_->start_cleanup_thread();
+}
 
 AutoProbeCaptionPreview::~AutoProbeCaptionPreview() {
-    request_stop();
-    Impl* doomed = nullptr;
-    {
-        const std::lock_guard lock(impl_->mutex);
-        impl_->shutting_down.store(true, std::memory_order_release);
-        doomed = impl_;
-        impl_ = nullptr;
+    if (impl_ == nullptr) {
+        return;
     }
-    // The overlay worker is released outside the lock so it never waits on a
-    // mutex that is destroyed together with the object it guards.
-    if (doomed->overlay != nullptr) {
-        doomed->overlay->request_stop();
-        doomed->overlay.reset();
-    }
-    delete doomed;
+    impl_->signal_cleanup();
+    Impl* doomed = impl_;
+    impl_ = nullptr;
+    // The pinned cleanup thread holds the other reference and owns the
+    // non-blocking overlay shutdown plus the final module release.
+    doomed->release();
 }
 
 void AutoProbeCaptionPreview::set_state(const AutoProbeCaptionPreviewState& state) {
@@ -633,7 +755,7 @@ void AutoProbeCaptionPreview::request_stop() {
     if (impl_ == nullptr) {
         return;
     }
-    impl_->stop_requested.store(true, std::memory_order_release);
+    impl_->signal_cleanup();
 }
 
 std::string AutoProbeCaptionPreview::hud_status() const {

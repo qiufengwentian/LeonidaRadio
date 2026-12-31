@@ -190,6 +190,9 @@ void auto_probe_caption_preview_main() {
 
 void unload_handler() {
     g_unloaded.store(true, std::memory_order_release);
+    if (g_preview != nullptr) {
+        g_preview->request_stop();
+    }
 }
 
 }  // namespace

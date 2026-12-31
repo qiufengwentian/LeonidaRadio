@@ -15,21 +15,7 @@ inline constexpr char kAutoProbeCatalogResourceId[] = "music";
 inline constexpr char kAutoProbeCatalogAudioRevision[] =
     "9b01fa1d9e953562a1a4ae23781e4aef63c2fef4512b3164ccfd41fd130b7821";
 
-struct AutoProbeCaptionPreviewState {
-    std::uint64_t revision = 0;
-    bool active = false;
-    bool show_caption = false;
-    std::uint32_t station_hash = 0;
-    std::uint32_t track_hash = 0;
-    float play_time = 0.0f;
-    float duration = 0.0f;
-    bool candidate_time_valid = false;
-    double candidate_elapsed_seconds = 0.0;
-    std::string title;
-    std::string translated_text;
-    std::string source_text;
-    std::string status;
-};
+using AutoProbeCaptionPreviewState = AutoProbeDisplayState;
 
 struct AutoProbeCaptionPreviewCatalogTrack {
     std::string audio_id;
@@ -101,6 +87,8 @@ public:
     void clear_for_shutdown();
     [[nodiscard]] AutoProbeCaptionPreviewState state() const;
     [[nodiscard]] bool stop_requested() const;
+    // Non-blocking: publishes the stop signal and wakes the pinned cleanup
+    // thread. Safe to call from ViceHook's unload handler.
     void request_stop();
     // Empty while the diagnostic overlay is running. Otherwise it holds the
     // ASCII reason code why the overlay is not showing a candidate caption.

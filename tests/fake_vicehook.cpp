@@ -136,6 +136,20 @@ VH_API void unloadHandlerRegister(HMODULE module, void (*handler)()) {
     }
 }
 
+VH_API BOOL nativeWatch(uint64_t, NativeWatcher watcher) {
+    if (g_current_script == nullptr || watcher == nullptr) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+VH_API uint32_t gameState(uint32_t* known) {
+    if (known != nullptr) {
+        *known = VH_STATE_LOADING;
+    }
+    return 0;
+}
+
 VH_API void logLine(const char* utf8) {
     AcquireSRWLockExclusive(&g_host_log_lock);
     g_host_logs.emplace_back(utf8 != nullptr ? utf8 : "");
@@ -143,6 +157,11 @@ VH_API void logLine(const char* utf8) {
     if (g_host_log_observer != nullptr) {
         g_host_log_observer(g_host_log_observer_context);
     }
+}
+
+VH_API BOOL modLog(const char* utf8) {
+    logLine(utf8);
+    return TRUE;
 }
 
 VH_API uint32_t getHookVersion() {

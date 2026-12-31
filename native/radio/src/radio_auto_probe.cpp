@@ -1,5 +1,4 @@
 #include "leonidaradio/radio/radio_auto_probe.hpp"
-#include "radio_auto_probe_caption_preview.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -756,7 +755,7 @@ void RadioAutoProbe::publish_display_state() {
     // The published candidate follows the one-second active query cadence.
     // The diagnostic caption preview reads it from that cadence instead of
     // re-resolving the catalog on every frame.
-    AutoProbeCaptionPreviewState state;
+    AutoProbeDisplayState state;
     state.revision = ++display_revision_;
     state.active = phase_ == Phase::kActive;
     state.station_hash = host_.station_hash != nullptr

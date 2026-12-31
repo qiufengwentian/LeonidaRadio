@@ -103,6 +103,22 @@ struct AutoProbeHost {
     void* context = nullptr;
 };
 
+struct AutoProbeDisplayState {
+    std::uint64_t revision = 0;
+    bool active = false;
+    bool show_caption = false;
+    std::uint32_t station_hash = 0;
+    std::uint32_t track_hash = 0;
+    float play_time = 0.0f;
+    float duration = 0.0f;
+    bool candidate_time_valid = false;
+    double candidate_elapsed_seconds = 0.0;
+    std::string title;
+    std::string translated_text;
+    std::string source_text;
+    std::string status;
+};
+
 struct AutoProbeConfig {
     std::uint32_t ready_timeout_ms = kAutoProbeReadyTimeoutMs;
     std::uint32_t active_duration_ms = kAutoProbeActiveDurationMs;
